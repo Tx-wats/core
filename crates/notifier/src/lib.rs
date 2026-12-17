@@ -1258,6 +1258,34 @@ mod tests {
         );
     }
 
+    /// Issue #594: PKCS#1, SEC1 and PKCS#8 private keys are all accepted by
+    /// the PEM reader used for mTLS identities.
+    #[test]
+    fn accepts_pkcs1_sec1_and_pkcs8_private_keys() {
+        for fixture in [
+            include_str!("../tests/fixtures/client.key"),
+            include_str!("../tests/fixtures/client_pkcs1.key"),
+            include_str!("../tests/fixtures/client_sec1.key"),
+        ] {
+            let pem = format!("{}\n{}", tls_fixture().0, fixture);
+            reqwest::Identity::from_pem(pem.as_bytes())
+                .unwrap_or_else(|e| panic!("key should be accepted: {}", e));
+        }
+    }
+
+    /// Issue #594: encrypted private keys produce a specific error message.
+    #[test]
+    fn encrypted_private_key_reports_specific_error() {
+        let encrypted = include_str!("../tests/fixtures/client_encrypted.key");
+        let pem = format!("{}\n{}", tls_fixture().0, encrypted);
+        let err = reqwest::Identity::from_pem(pem.as_bytes()).unwrap_err();
+        assert!(
+            err.to_string().to_lowercase().contains("encrypt"),
+            "error should mention encryption, got: {}",
+            err
+        );
+    }
+
     #[tokio::test]
     async fn batch_rejects_empty_and_oversized_batches() {
         let client = build_client().unwrap();

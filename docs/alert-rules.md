@@ -419,13 +419,18 @@ Each `data` matcher is a table:
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `pointer` | string | yes | JSON pointer into the decoded data (e.g. `"/0"`, `"/amount"`, `""` for the whole value) |
-| `eq` | scalar | one of | Match when the value at `pointer` equals this value |
-| `gte` | scalar | one of | Match when the value at `pointer` is ≥ this value |
-| `lte` | scalar | one of | Match when the value at `pointer` is ≤ this value |
+| `op` | string | yes | Comparison operator: `"eq"`, `"gte"`, or `"lte"` |
+| `value` | scalar | yes | Value to compare the value at `pointer` against |
 
-Exactly one of `eq`, `gte`, `lte` must be set per matcher. Pointers and comparison types are
-validated at load time: a malformed JSON pointer, or a comparison whose type is incompatible
-with the value it is compared against, is a configuration error.
+Exactly one comparison is performed per matcher: `op = "eq"` matches when the value at
+`pointer` equals `value`, `op = "gte"` when it is ≥ `value`, and `op = "lte"` when it is ≤
+`value`. Pointers and comparison types are validated at load time: a malformed JSON pointer, or
+a comparison whose type is incompatible with the value it is compared against, is a
+configuration error.
+
+**Legacy alias:** for backward compatibility, the older form that sets one of `eq`, `gte`, or
+`lte` directly on the matcher (instead of `op` + `value`) is still accepted and is treated as
+the equivalent `op`/`value` pair. New configurations should use `op` + `value`.
 
 **Integer comparison:** `i128` and `u128` values (decoded as decimal strings) are compared as
 integers, not lexicographically, so `"100" ≥ "20"` holds. Other scalars are compared by their
@@ -464,7 +469,8 @@ type   = "EventEmitted"
 topic  = "transfer"
 [[contracts.rules.data]]
 pointer = "/2"
-gte     = "1000"
+op      = "gte"
+value   = "1000"
 
 # admin_changed whose data is a specific address
 [[contracts.rules]]
@@ -472,7 +478,8 @@ type   = "EventEmitted"
 topic  = "admin_changed"
 [[contracts.rules.data]]
 pointer = ""
-eq      = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
+op      = "eq"
+value   = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
 ```
 
 ### ContractUpgraded

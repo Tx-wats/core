@@ -115,6 +115,111 @@ pub struct ContractEvent {
 /// comparison and `value` is the expected value as a string.
 pub use txwatch_config::DataMatcher;
 
+/// Deserialize a [`DataMatcher`], accepting both the canonical
+/// `{"pointer": …, "op": …, "value": …}` form and the documented shorthand
+/// `{"pointer": …, "eq"|"gte"|"lte": …}` form (issue #591).
+///
+/// The shorthand is normalized into the canonical `op`/`value` fields. The
+/// `Exists` operator takes no value. Unknown keys, duplicate/conflicting
+/// forms, and missing fields are rejected with a clear error.
+fn deserialize_data_matcher<'de, D>(deserializer: D) -> Result<DataMatcher, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawDataMatcher {
+        #[serde(default)]
+        pointer: Option<String>,
+        #[serde(default)]
+        op: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        eq: Option<String>,
+        #[serde(default)]
+        gte: Option<String>,
+        #[serde(default)]
+        lte: Option<String>,
+    }
+
+    let raw = RawDataMatcher::deserialize(deserializer)?;
+
+    let mut shorthand: Vec<(&str, String)> = Vec::new();
+    if let Some(v) = raw.eq {
+        shorthand.push(("eq", v));
+    }
+    if let Some(v) = raw.gte {
+        shorthand.push(("gte", v));
+    }
+    if let Some(v) = raw.lte {
+        shorthand.push(("lte", v));
+    }
+
+    if shorthand.len() > 1 {
+        return Err(D::Error::custom(
+            "data matcher: specify at most one of `eq`, `gte` or `lte`",
+        ));
+    }
+
+    let (op, value) = match (raw.op, raw.value, shorthand.pop()) {
+        // Canonical form.
+        (Some(op), value, None) => (op, value),
+        // Shorthand form: `eq`/`gte`/`lte` implies `op` and `value`.
+        (None, None, Some((op, value))) => (op.to_owned(), Some(value)),
+        // Conflicting or incomplete combinations.
+        (Some(_), _, Some(_)) => {
+            return Err(D::Error::custom(
+                "data matcher: `op`/`value` cannot be combined with `eq`, `gte` or `lte`",
+            ));
+        }
+        (None, Some(_), Some(_)) => {
+            return Err(D::Error::custom(
+                "data matcher: `value` cannot be combined with `eq`, `gte` or `lte`",
+            ));
+        }
+        (None, Some(_), None) => {
+            return Err(D::Error::custom(
+                "data matcher: `value` requires `op`",
+            ));
+        }
+        (None, None, None) => {
+            return Err(D::Error::custom(
+                "data matcher: missing `op` (or one of `eq`, `gte`, `lte`)",
+            ));
+        }
+    };
+
+    let pointer = raw.pointer.unwrap_or_default();
+
+    if op == "exists" {
+        if value.is_some() {
+            return Err(D::Error::custom(
+                "data matcher: `exists` operator does not take a value",
+            ));
+        }
+        return Ok(DataMatcher {
+            pointer,
+            op,
+            value: String::new(),
+        });
+    }
+
+    let Some(value) = value else {
+        return Err(D::Error::custom(format!(
+            "data matcher: operator `{op}` requires a `value`"
+        )));
+    };
+
+    Ok(DataMatcher {
+        pointer,
+        op,
+        value,
+    })
+}
+
 /// Internal helper trait adding a `matches` method to [`DataMatcher`].
 ///
 /// This exists only to attach the method to the re-exported config type, so
@@ -4630,6 +4735,24 @@ mod suppressor_tests {
     }
 
     #[test]
+    fn event_emitted_data_matcher_documented_shorthand() {
+        // Issue #591: the documented `eq`/`gte`/`lte` form must parse and match.
+        let tx = make_tx(true, &[], None).with_events(vec![transfer_event()]);
+        let rule = |json: &str| {
+            let m: DataMatcher = serde_json::from_str(json).unwrap();
+            AlertRule::EventEmitted {
+                topic: "transfer".into(),
+                topics: vec![],
+                data: vec![m],
+            }
+        };
+        assert_eq!(run(&[rule(r#"{"pointer": "", "gte": "1000"}"#)], &tx).len(), 1);
+        assert!(run(&[rule(r#"{"pointer": "", "gte": "1001"}"#)], &tx).is_empty());
+        assert_eq!(run(&[rule(r#"{"pointer": "", "eq": "1000"}"#)], &tx).len(), 1);
+        assert!(run(&[rule(r#"{"pointer": "", "lte": "999"}"#)], &tx).is_empty());
+    }
+
+    #[test]
     fn data_matcher_pointer_and_integer_compare() {
         let data = serde_json::json!({"amount": {"i128": "10000000000"}});
         assert!(DataMatcher {
@@ -4650,6 +4773,67 @@ mod suppressor_tests {
             value: "1".into(),
         }
         .matches(&data));
+    }
+
+    // ── Issue #591: documented `eq`/`gte`/`lte` data matcher syntax ──────────
+
+    #[test]
+    fn data_matcher_accepts_documented_shorthand() {
+        let eq: DataMatcher =
+            serde_json::from_str(r#"{"pointer": "/amount", "eq": "1000"}"#).unwrap();
+        assert_eq!(eq.pointer, "/amount");
+        assert_eq!(eq.op, "eq");
+        assert_eq!(eq.value, "1000");
+
+        let gte: DataMatcher =
+            serde_json::from_str(r#"{"pointer": "/amount", "gte": "1000"}"#).unwrap();
+        assert_eq!(gte.op, "gte");
+        assert_eq!(gte.value, "1000");
+
+        let lte: DataMatcher =
+            serde_json::from_str(r#"{"pointer": "/amount", "lte": "1000"}"#).unwrap();
+        assert_eq!(lte.op, "lte");
+        assert_eq!(lte.value, "1000");
+    }
+
+    #[test]
+    fn data_matcher_accepts_canonical_form_and_exists() {
+        let canonical: DataMatcher =
+            serde_json::from_str(r#"{"pointer": "/amount", "op": "gte", "value": "1000"}"#)
+                .unwrap();
+        assert_eq!(canonical.op, "gte");
+        assert_eq!(canonical.value, "1000");
+
+        let exists: DataMatcher =
+            serde_json::from_str(r#"{"pointer": "/amount", "op": "exists"}"#).unwrap();
+        assert_eq!(exists.op, "exists");
+        assert_eq!(exists.value, "");
+    }
+
+    #[test]
+    fn data_matcher_rejects_conflicting_and_unknown_forms() {
+        // Both canonical and shorthand.
+        assert!(serde_json::from_str::<DataMatcher>(
+            r#"{"pointer": "/a", "op": "eq", "value": "1", "eq": "1"}"#
+        )
+        .is_err());
+        // Two shorthands.
+        assert!(serde_json::from_str::<DataMatcher>(
+            r#"{"pointer": "/a", "eq": "1", "gte": "1"}"#
+        )
+        .is_err());
+        // Unknown key.
+        assert!(serde_json::from_str::<DataMatcher>(
+            r#"{"pointer": "/a", "gt": "1"}"#
+        )
+        .is_err());
+        // Missing operator.
+        assert!(serde_json::from_str::<DataMatcher>(r#"{"pointer": "/a"}"#).is_err());
+        // `exists` with a value.
+        assert!(serde_json::from_str::<DataMatcher>(
+            r#"{"pointer": "/a", "op": "exists", "value": "1"}"#
+        )
+        .is_err());
     }
 
     #[test]

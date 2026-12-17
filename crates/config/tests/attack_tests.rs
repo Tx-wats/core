@@ -442,4 +442,110 @@ data = [{{ pointer = "/amount", op = "gte", value = "100", note = "x" }}]
         "expected an unknown-field error mentioning 'note', got: {err}"
     );
 }
+
+// ── Issue #592: Top-Level RuleConfig overrides must be validated ────────────
+
+fn contract_with_rules(rules: Vec<RuleConfig>) -> WatchedContract {
+    WatchedContract {
+        label: "Override Contract".into(),
+        contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        network: txwatch_config::Network::Testnet,
+        rules,
+        webhook_url: Some("https://example.com/webhook".into()),
+        webhook_secret: None,
+        webhook_format: Default::default(),
+        webhook_headers: Default::default(),
+        webhook_routing_key: None,
+        webhooks: vec![],
+        poll_interval_seconds: None,
+        enabled: true,
+        soroban_rpc_url: None,
+        batch_alerts: false,
+        horizon_base_url_override: None,
+    }
+}
+
+#[test]
+fn test_attack_top_level_rule_invalid_webhook_url_rejected() {
+    let contract = contract_with_rules(vec![RuleConfig {
+        rule: AlertRule::AnyTransaction,
+        cooldown_seconds: None,
+        cooldown_summary: false,
+        webhook_url: Some("not a url".into()),
+        webhook_secret: None,
+    }]);
+    let err = contract.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("webhook_url"),
+        "expected an error mentioning webhook_url, got: {err}"
+    );
+    assert!(
+        err.contains("rule 0") || err.contains("rules[0]") || err.contains("0"),
+        "expected the rule index in the error, got: {err}"
+    );
+}
+
+#[test]
+fn test_attack_top_level_rule_invalid_webhook_secret_rejected() {
+    let contract = contract_with_rules(vec![
+        RuleConfig {
+            rule: AlertRule::AnyTransaction,
+            cooldown_seconds: None,
+            cooldown_summary: false,
+            webhook_url: None,
+            webhook_secret: None,
+        },
+        RuleConfig {
+            rule: AlertRule::AnyTransaction,
+            cooldown_seconds: None,
+            cooldown_summary: false,
+            webhook_url: None,
+            webhook_secret: Some("bad secret\r\n".into()),
+        },
+    ]);
+    let err = contract.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("webhook_secret"),
+        "expected an error mentioning webhook_secret, got: {err}"
+    );
+    assert!(
+        err.contains("rule 1") || err.contains("rules[1]") || err.contains("1"),
+        "expected the rule index in the error, got: {err}"
+    );
+}
+
+#[test]
+fn test_top_level_rule_valid_webhook_overrides_accepted() {
+    let contract = contract_with_rules(vec![RuleConfig {
+        rule: AlertRule::AnyTransaction,
+        cooldown_seconds: None,
+        cooldown_summary: false,
+        webhook_url: Some("https://example.com/override".into()),
+        webhook_secret: Some("a-valid-secret".into()),
+    }]);
+    contract
+        .validate()
+        .expect("valid top-level webhook overrides must pass validation");
+}
+
+#[test]
+fn test_nested_rule_entry_invalid_webhook_overrides_rejected() {
+    let nested = Box::new(RuleEntry {
+        enabled: true,
+        webhook_url: Some("not a url".into()),
+        webhook_secret: Some("bad secret\r\n".into()),
+        severity: None,
+        rule: AlertRule::AnyTransaction,
+    });
+    let mut rule = AlertRule::Rate {
+        rule: nested,
+        count: 5,
+        window_seconds: 60,
+    };
+    let err = rule.validate("attack-target").unwrap_err().to_string();
+    assert!(
+        err.contains("webhook_url") || err.contains("webhook_secret"),
+        "expected nested override validation error, got: {err}"
+    );
+}
 }

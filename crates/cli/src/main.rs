@@ -162,6 +162,11 @@ enum Command {
         /// are also passed.
         #[arg(long, value_enum, default_value = "text")]
         format: OutputFormat,
+
+        /// Treat mTLS key permission warnings (e.g. a group-readable key) as
+        /// validation errors instead of warnings
+        #[arg(long)]
+        strict_key_permissions: bool,
     },
 
     /// Send a test webhook payload to a URL and exit
@@ -367,9 +372,10 @@ async fn main() -> Result<()> {
             format: OutputFormat::Json,
             check_webhooks,
             check_horizon,
+            strict_key_permissions,
         } => {
-            let cfg = match AppConfig::from_file(&required_config(&cli.config)?) {
-                Ok(cfg) => cfg,
+            let (cfg, warnings) = match load_config_with_warnings(&cli, strict_key_permissions) {
+                Ok(result) => result,
                 Err(e) => {
                     let error = serde_json::json!({ "valid": false, "error": format!("{:#}", e) });
                     println!("{}", serde_json::to_string_pretty(&error)?);
@@ -377,6 +383,9 @@ async fn main() -> Result<()> {
                 }
             };
             let mut summary = config_summary_json(&cfg);
+            if !warnings.is_empty() {
+                summary["warnings"] = serde_json::Value::from(warnings.clone());
+            }
             // #474: run every requested check, then print once and set the exit
             // code, so a failing webhook check never suppresses horizon results.
             let mut any_failed = false;
@@ -482,10 +491,14 @@ async fn main() -> Result<()> {
         Command::Validate {
             check_webhooks,
             check_horizon,
+            strict_key_permissions,
             ..
         } => {
-            let cfg = load_config(&cli)?;
+            let (cfg, warnings) = load_config_with_warnings(&cli, strict_key_permissions)?;
             println!("Config is valid.");
+            for warning in &warnings {
+                println!("  warning: {}", warning);
+            }
             println!("  poll_interval_seconds : {}", cfg.poll_interval_seconds);
             println!("  contracts             : {}", cfg.contracts.len());
             // #410: report how many files each include pattern matched.
@@ -1067,7 +1080,10 @@ async fn main() -> Result<()> {
             metrics_addr,
         } => {
             let config_path = required_config(&cli.config)?;
-            let cfg = load_config(&cli)?;
+            let (cfg, warnings) = load_config_with_warnings(&cli, false)?;
+            for warning in &warnings {
+                warn!(warning = %warning, "config warning");
+            }
             // An explicit --concurrency wins; otherwise use the config value.
             let concurrency = match concurrency {
                 Some(n) => n.max(1),
@@ -1644,6 +1660,9 @@ fn reload_config(path: &Path, horizon_url: Option<&str>) -> Option<AppConfig> {
     match AppConfig::from_file(path) {
         Ok(mut cfg) => {
             warn_empty_include_globs(&cfg);
+            for warning in cfg.warnings() {
+                warn!(warning = %warning, "config warning");
+            }
             if let Some(url) = horizon_url {
                 let url = url.trim_end_matches('/');
                 for c in &mut cfg.contracts {
@@ -1721,6 +1740,13 @@ fn warn_empty_include_globs(cfg: &AppConfig) {
 
 /// Load the config and apply `--horizon-url`, if given, to every contract.
 fn load_config(cli: &Cli) -> Result<AppConfig> {
+    Ok(load_config_with_warnings(cli, false)?.0)
+}
+
+/// Load the config, apply `--horizon-url` if given, and return the config
+/// together with its non-fatal warnings. When `strict_key_permissions` is set,
+/// mTLS key permission warnings are promoted to validation errors.
+fn load_config_with_warnings(cli: &Cli, strict_key_permissions: bool) -> Result<(AppConfig, Vec<String>)> {
     let mut cfg = AppConfig::from_file(&required_config(&cli.config)?)?;
     warn_empty_include_globs(&cfg);
     if let Some(url) = &cli.horizon_url {
@@ -1729,7 +1755,24 @@ fn load_config(cli: &Cli) -> Result<AppConfig> {
             c.horizon_base_url_override = Some(url.to_string());
         }
     }
-    Ok(cfg)
+    let warnings = cfg.warnings();
+    if strict_key_permissions {
+        let key_warnings: Vec<&String> = warnings
+            .iter()
+            .filter(|w| w.to_ascii_lowercase().contains("permission"))
+            .collect();
+        if !key_warnings.is_empty() {
+            bail!(
+                "strict key permission check failed: {}",
+                key_warnings
+                    .iter()
+                    .map(|w| w.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+    }
+    Ok((cfg, warnings))
 }
 
 /// The Horizon base URL actually used to poll `contract`: the per-contract
@@ -2377,5 +2420,76 @@ mod cursors_lock_tests {
         std::fs::write(txwatch_poller::state_lock_path(&state), "424242\n").unwrap();
         let lock = cursors_state_lock(Some(&state), false).unwrap();
         assert!(lock.is_some_and(|l| l.is_held()));
+    }
+}
+
+#[cfg(test)]
+mod key_permission_warning_tests {
+    use super::*;
+
+    /// #593: a group-readable (0640) mTLS key must only warn, not fail validation.
+    #[cfg(unix)]
+    #[test]
+    fn group_readable_key_is_a_warning_not_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "txwatch_cli_keyperm_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let key_path = dir.join("client.key");
+        fs::write(&key_path, "dummy-key").unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let cert_path = dir.join("client.crt");
+        fs::write(&cert_path, "dummy-cert").unwrap();
+
+        let config_path = dir.join("txwatch.toml");
+        let toml = format!(
+            r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label = "Test"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+network = "testnet"
+webhook_url = "https://example.com/hook"
+
+[contracts.webhooks.mtls]
+client_cert = "{}"
+client_key = "{}"
+"#,
+            cert_path.display(),
+            key_path.display()
+        );
+        fs::write(&config_path, toml).unwrap();
+
+        let cli = Cli::parse_from([
+            "txwatch",
+            "--config",
+            config_path.to_str().unwrap(),
+            "validate",
+        ]);
+
+        // Default: warnings only, config still loads.
+        let (cfg, warnings) = load_config_with_warnings(&cli, false).unwrap();
+        assert_eq!(cfg.contracts.len(), 1);
+        assert!(
+            warnings.iter().any(|w| w.to_ascii_lowercase().contains("permission")),
+            "expected a key permission warning, got: {:?}",
+            warnings
+        );
+
+        // Strict mode: the same warning becomes an error.
+        let err = load_config_with_warnings(&cli, true).unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("permission"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

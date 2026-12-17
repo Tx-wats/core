@@ -503,3 +503,112 @@ fn muxed_address_bad_checksum_is_rejected() {
     txwatch_config::validate_stellar_address(bad)
         .expect_err("muxed address with bad checksum should be rejected");
 }
+
+#[test]
+fn top_level_rule_invalid_webhook_url_is_rejected_with_rule_index() {
+    let toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "AnyTransaction"
+webhook_url = "not a url"
+"#,
+        header = CONTRACT_HEADER
+    );
+    let path = write_temp_config("rule-bad-webhook-url", &toml);
+    let err = AppConfig::from_file(&path).expect_err("invalid rule webhook_url should be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("rules[0]") || msg.contains("rule 0") || msg.contains("index 0"),
+        "expected the rule index in the error, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn top_level_rule_valid_webhook_url_is_accepted() {
+    let toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "AnyTransaction"
+webhook_url = "https://example.com/hook"
+"#,
+        header = CONTRACT_HEADER
+    );
+    let path = write_temp_config("rule-good-webhook-url", &toml);
+    AppConfig::from_file(&path).expect("valid rule webhook_url should be accepted");
+}
+
+#[test]
+fn group_readable_mtls_key_warns_but_does_not_fail_validation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "txwatch-config-it-{}-mtls-0640",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let key_path = dir.join("client.key");
+    std::fs::write(&key_path, "dummy-key-material").expect("write key");
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640))
+        .expect("set key permissions");
+
+    let toml = format!(
+        r#"{header}
+[mtls]
+enabled = true
+client_cert_path = "{cert}"
+client_key_path = "{key}"
+"#,
+        header = CONTRACT_HEADER,
+        cert = dir.join("client.crt").display(),
+        key = key_path.display(),
+    );
+    let path = write_temp_config("mtls-0640", &toml);
+
+    let cfg = AppConfig::from_file(&path)
+        .expect("group-readable mTLS key should not fail validation by default");
+    let warnings = cfg
+        .validate_with_warnings()
+        .expect("validation should succeed with warnings");
+    assert!(
+        warnings.iter().any(|w| w.to_lowercase().contains("permission")),
+        "expected a permission warning, got: {:?}",
+        warnings
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn group_readable_mtls_key_fails_in_strict_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "txwatch-config-it-{}-mtls-0640-strict",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let key_path = dir.join("client.key");
+    std::fs::write(&key_path, "dummy-key-material").expect("write key");
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640))
+        .expect("set key permissions");
+
+    let toml = format!(
+        r#"{header}
+[mtls]
+enabled = true
+client_cert_path = "{cert}"
+client_key_path = "{key}"
+"#,
+        header = CONTRACT_HEADER,
+        cert = dir.join("client.crt").display(),
+        key = key_path.display(),
+    );
+    let path = write_temp_config("mtls-0640-strict", &toml);
+
+    let cfg = AppConfig::from_file(&path).expect("config should parse");
+    cfg.validate_strict()
+        .expect_err("strict mode should reject a group-readable mTLS key");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

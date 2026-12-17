@@ -45,7 +45,7 @@ webhook_url = "https://hooks.example.com/my-webhook"
 
   # Match a SEP-41 `transfer` event with an amount >= 1000 (i128 compared as an
   # integer). `data` matchers use JSON pointers into the decoded event data and
-  # support `eq`, `gte` and `lte`.
+  # support `op` values `eq`, `gte` and `lte`.
   [[contracts.rules]]
   type = "EventEmitted"
   # topic 0 may be any scalar ScVal; typed patterns like "address:G...",
@@ -53,7 +53,8 @@ webhook_url = "https://hooks.example.com/my-webhook"
   topic = ["symbol:transfer"]
     [[contracts.rules.data]]
     pointer = "/amount"
-    gte     = 1000
+    op      = "gte"
+    value   = 1000
 
   # Match an `admin_changed` event whose data is a specific address.
   [[contracts.rules]]
@@ -61,7 +62,8 @@ webhook_url = "https://hooks.example.com/my-webhook"
   topic = ["symbol:admin_changed"]
     [[contracts.rules.data]]
     pointer = "/admin"
-    eq      = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWNA"
+    op      = "eq"
+    value   = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWNA"
 
   # A composite rule; its nested entries are `RuleEntry`, which supports the
   # per-rule `webhook_url` / `severity` / `enabled` overrides.

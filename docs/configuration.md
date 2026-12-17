@@ -774,14 +774,16 @@ and a comparison:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `pointer` | yes | [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901) JSON pointer into the decoded data, e.g. `""` for the whole value, `/0` for the first element, `/amount` for a field. |
-| `eq`  | one of | Value must equal the given value. |
-| `gte` | one of | Value must be ≥ the given value. |
-| `lte` | one of | Value must be ≤ the given value. |
+| `op` | yes | Comparison operator: `eq` (equal), `gte` (greater than or equal) or `lte` (less than or equal). |
+| `value` | yes | The value to compare against. |
 
-Exactly one of `eq`, `gte` or `lte` must be set per entry. Values are TOML strings, integers or booleans;
-`i128`/`u128` numbers are compared as integers, so `gte = "1000000000"` works for a token amount. Pointers and
-comparison types are validated at load time: a malformed pointer, an unknown field, or a comparison that cannot
-apply to the value's type is a startup error.
+Exactly one comparison is performed per entry. Values are TOML strings, integers or booleans;
+`i128`/`u128` numbers are compared as integers, so `value = "1000000000"` with `op = "gte"` works for a token
+amount. Pointers and comparison types are validated at load time: a malformed pointer, an unknown field, or a
+comparison that cannot apply to the value's type is a startup error.
+
+For convenience, the older shorthand fields `eq`, `gte` and `lte` are still accepted as aliases for
+`op = "eq"`, `op = "gte"` and `op = "lte"` respectively; they are mutually exclusive with `op`/`value`.
 
 ```toml
 [[contracts.rules]]
@@ -792,11 +794,13 @@ topics = ["*", "GDESTINATION..."]   # optional: topic 1 = any, topic 2 = this ad
   # SEP-41 transfer: data is {"from": …, "to": …, "amount": …}
   [[contracts.rules.data]]
   pointer = "/amount"
-  gte     = "1000000000"            # at least 100 tokens (7 decimals)
+  op      = "gte"
+  value   = "1000000000"            # at least 100 tokens (7 decimals)
 
   [[contracts.rules.data]]
   pointer = "/to"
-  eq      = "GDESTINATION..."
+  op      = "eq"
+  value   = "GDESTINATION..."
 
 [[contracts.rules]]
 type  = "EventEmitted"
@@ -805,7 +809,8 @@ topic = "admin_changed"
   # data is the new admin address itself
   [[contracts.rules.data]]
   pointer = ""
-  eq      = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
+  op      = "eq"
+  value   = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
 
 [[contracts.rules]]
 type   = "EventEmitted"

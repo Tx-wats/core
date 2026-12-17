@@ -4572,6 +4572,64 @@ mod tests {
         assert!(err.contains("rule webhook_url"), "got: {}", err);
     }
 
+    // ── #592: top-level rule override validation ─────────────────────────────
+
+    #[test]
+    fn top_level_rule_invalid_webhook_url_is_rejected() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            [[contracts]]
+            label       = "C"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network     = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type        = "AnyTransaction"
+            webhook_url = "not a url"
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("rule webhook_url"), "got: {}", err);
+        assert!(err.contains("rules[0]"), "error must name the rule index: {}", err);
+    }
+
+    #[test]
+    fn top_level_rule_invalid_webhook_secret_is_rejected() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            [[contracts]]
+            label       = "C"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network     = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type           = "AnyTransaction"
+            webhook_secret = "short"
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("webhook_secret"), "got: {}", err);
+        assert!(err.contains("rules[0]"), "error must name the rule index: {}", err);
+    }
+
+    #[test]
+    fn top_level_rule_valid_overrides_are_accepted() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            [[contracts]]
+            label       = "C"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network     = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type           = "AnyTransaction"
+            webhook_url    = "https://pagerduty.example.com/alert"
+            webhook_secret = "a-sufficiently-long-secret-value"
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        cfg.validate().unwrap();
+    }
+
     // ── #52: composite rules ─────────────────────────────────────────────────
 
     #[test]
@@ -6373,5 +6431,38 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.concurrency, None);
         assert_eq!(cfg.state_file, None);
+    }
+
+    // ── #593: mTLS key permission warning ────────────────────────────────────
+
+    #[cfg(unix)]
+    #[test]
+    fn group_readable_mtls_key_is_a_warning_not_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fresh_dir("mtls_key_warn");
+        let key = dir.join("client.key");
+        fs::write(&key, "-----BEGIN PRIVATE KEY-----\n").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let warning = key_permission_warning(&key).expect("0640 key should warn");
+        assert!(warning.contains("client.key"), "got: {}", warning);
+
+        // Default (non-strict) validation succeeds and surfaces the warning.
+        let mut cfg = config_with(vec![valid_contract()]);
+        cfg.mtls_key_path = Some(key.clone());
+        let warnings = cfg.validate_with_warnings().unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("client.key")),
+            "expected a key permission warning, got: {:?}",
+            warnings
+        );
+
+        // Strict mode promotes the warning to an error.
+        cfg.strict_key_permissions = true;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("client.key"), "got: {}", err);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

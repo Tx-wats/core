@@ -937,3 +937,103 @@ fn validate_horizon_check_output_includes_contract_attribution() {
         stdout
     );
 }
+
+/// #593: a group-readable mTLS key (e.g. mode 0640, as produced by Kubernetes
+/// Secret volumes with fsGroup) must only warn by default, not fail validation.
+#[cfg(unix)]
+#[test]
+fn validate_warns_but_succeeds_for_group_readable_mtls_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = env::temp_dir();
+    let key_path = dir.join("txwatch_mtls_group_readable_key.pem");
+    fs::write(&key_path, "dummy-key-material").unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let config = format!(
+        r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Test Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/test"
+mtls_key    = "{}"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#,
+        key_path.to_str().unwrap()
+    );
+    let config_path = dir.join("txwatch_mtls_group_readable_test.toml");
+    fs::write(&config_path, config).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", config_path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert!(
+        output.status.success(),
+        "group-readable mTLS key must only warn by default:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.to_lowercase().contains("warning"),
+        "expected a warning about the group-readable mTLS key in:\n{}",
+        combined
+    );
+}
+
+/// #593: the key permission check must stay strict only behind an explicit option.
+#[cfg(unix)]
+#[test]
+fn validate_strict_key_permissions_rejects_group_readable_mtls_key() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = env::temp_dir();
+    let key_path = dir.join("txwatch_mtls_strict_key.pem");
+    fs::write(&key_path, "dummy-key-material").unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let config = format!(
+        r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Test Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/test"
+mtls_key    = "{}"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#,
+        key_path.to_str().unwrap()
+    );
+    let config_path = dir.join("txwatch_mtls_strict_test.toml");
+    fs::write(&config_path, config).unwrap();
+
+    let output = txwatch_bin()
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "validate",
+            "--strict-key-permissions",
+        ])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert!(
+        !output.status.success(),
+        "strict key permission mode must reject a group-readable mTLS key"
+    );
+}

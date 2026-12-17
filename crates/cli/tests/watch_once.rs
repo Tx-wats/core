@@ -343,6 +343,65 @@ async fn once_honors_explicit_concurrency_flag() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn once_warns_on_group_readable_mtls_key_but_succeeds() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let horizon = MockServer::start().await;
+    let receiver = MockServer::start().await;
+    mount_one_transaction(&horizon).await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    let dir = env::temp_dir();
+    let key_path = dir.join("txwatch_once_group_readable_key.pem");
+    fs::write(&key_path, "-----BEGIN PRIVATE KEY-----\nnot-a-real-key\n").unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let config_path = dir.join("txwatch_once_group_readable_key.toml");
+    let cursor_path = dir.join("txwatch_once_group_readable_key_cursors.json");
+    let _ = fs::remove_file(&cursor_path);
+    let config = format!(
+        r#"
+poll_interval_seconds = 10
+cursor_file = '{cursor}'
+
+[[contracts]]
+label       = "Once Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+webhook_url = "{webhook_url}"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+
+  [contracts.mtls]
+  client_key_path = '{key}'
+"#,
+        cursor = cursor_path.display(),
+        webhook_url = format!("{}/hook", receiver.uri()),
+        key = key_path.display(),
+    );
+    fs::write(&config_path, config).unwrap();
+
+    let output = run_once(&config_path, &horizon).await;
+
+    assert!(
+        output.status.success(),
+        "expected exit 0 with group-readable key, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.to_lowercase().contains("permission"),
+        "expected a key permission warning on stderr, got: {stderr}"
+    );
+}
+
 #[tokio::test]
 async fn once_fails_fast_when_cursor_lock_is_held() {
     let horizon = MockServer::start().await;
