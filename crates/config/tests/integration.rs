@@ -503,3 +503,141 @@ fn muxed_address_bad_checksum_is_rejected() {
     txwatch_config::validate_stellar_address(bad)
         .expect_err("muxed address with bad checksum should be rejected");
 }
+
+#[test]
+fn named_destination_parses_and_is_referenced_by_contract() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[destinations.slack_ops]
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+secret = "top-secret"
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+destination = "slack_ops"
+
+[[contracts.rules]]
+type = "AnyTransaction"
+"#;
+    let path = write_temp_config("named-destination-contract", toml);
+    let cfg = AppConfig::from_file(&path).expect("named destination should parse and validate");
+
+    assert!(
+        cfg.destinations.contains_key("slack_ops"),
+        "top-level destination table should be parsed"
+    );
+    assert_eq!(cfg.contracts[0].destination.as_deref(), Some("slack_ops"));
+}
+
+#[test]
+fn named_destination_is_referenced_by_rule() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[destinations.slack_ops]
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+
+[[contracts.rules]]
+type = "AnyTransaction"
+destination = "slack_ops"
+"#;
+    let path = write_temp_config("named-destination-rule", toml);
+    let cfg = AppConfig::from_file(&path).expect("rule destination reference should validate");
+
+    assert_eq!(
+        cfg.contracts[0].rules[0].destination.as_deref(),
+        Some("slack_ops")
+    );
+}
+
+#[test]
+fn rule_level_override_merges_with_named_destination() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[destinations.slack_ops]
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+secret = "shared-secret"
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+destination = "slack_ops"
+
+[[contracts.rules]]
+type = "AnyTransaction"
+destination = "slack_ops"
+webhook_url = "https://hooks.slack.com/services/T000/B000/OVERRIDE"
+"#;
+    let path = write_temp_config("named-destination-override", toml);
+    let cfg = AppConfig::from_file(&path).expect("override should merge and validate");
+
+    let resolved = cfg
+        .resolve_destination(&cfg.contracts[0].rules[0])
+        .expect("rule destination should resolve");
+    assert_eq!(
+        resolved.webhook_url,
+        "https://hooks.slack.com/services/T000/B000/OVERRIDE"
+    );
+    assert_eq!(resolved.secret.as_deref(), Some("shared-secret"));
+}
+
+#[test]
+fn unknown_destination_name_is_reported() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+destination = "does_not_exist"
+
+[[contracts.rules]]
+type = "AnyTransaction"
+"#;
+    let path = write_temp_config("unknown-destination", toml);
+    let err = AppConfig::from_file(&path).expect_err("unknown destination should be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("does_not_exist"),
+        "error should name the unknown destination, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn unused_destination_name_is_reported() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[destinations.orphan]
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+webhook_url = "https://example.com/hook"
+
+[[contracts.rules]]
+type = "AnyTransaction"
+"#;
+    let path = write_temp_config("unused-destination", toml);
+    let err = AppConfig::from_file(&path).expect_err("unused destination should be reported");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("orphan"),
+        "error should name the unused destination, got: {}",
+        msg
+    );
+}

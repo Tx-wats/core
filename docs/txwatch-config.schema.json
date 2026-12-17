@@ -29,6 +29,12 @@
     "min_severity": { "$ref": "#/$defs/Severity" },
     "rule_types": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Restrict alerting to these rule types; unset means all types." },
     "template_file": { "type": ["string", "null"], "description": "Path to a custom alert message template file." },
+    "destinations": {
+      "type": "object",
+      "description": "Named webhook destinations defined once at the top level and referenced by name from contracts and rules via `destination = \"<name>\"`. Unused names are reported during validation.",
+      "propertyNames": { "pattern": "^[A-Za-z0-9_.-]{1,64}$" },
+      "additionalProperties": { "$ref": "#/$defs/WebhookDestination" }
+    },
     "contracts": { "type": "array", "items": { "$ref": "#/$defs/WatchedContract" }, "minItems": 1 }
   },
   "$defs": {
@@ -36,7 +42,8 @@
       "type": "object", "required": ["label", "contract_id", "network", "rules"], "additionalProperties": false,
       "anyOf": [
         { "required": ["webhook_url"] },
-        { "required": ["webhooks"], "properties": { "webhooks": { "minItems": 1 } } }
+        { "required": ["webhooks"], "properties": { "webhooks": { "minItems": 1 } } },
+        { "required": ["destination"] }
       ],
       "properties": {
         "label": { "type": "string", "maxLength": 128, "description": "Human-readable name used in logs and alert payloads." },
@@ -58,6 +65,8 @@
         "webhook_headers": { "$ref": "#/$defs/WebhookHeaders", "description": "Extra HTTP headers for the shorthand webhook_url destination." },
         "webhook_routing_key": { "type": ["string", "null"], "description": "PagerDuty routing key; required when webhook_format = \"pagerduty\"." },
         "webhooks": { "type": "array", "items": { "$ref": "#/$defs/WebhookDestination" }, "description": "Additional webhook destinations. May be combined with webhook_url." },
+        "destination": { "type": ["string", "null"], "description": "Name of a top-level [destinations.<name>] entry used as this contract's destination. Unknown names are reported during validation." },
+        "destination_overrides": { "$ref": "#/$defs/DestinationOverrides", "description": "Overrides applied to the named destination referenced by `destination`." },
         "poll_interval_seconds": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600, "description": "Per-contract poll interval override in seconds. Defaults to the top-level poll_interval_seconds." },
         "batch_alerts": { "type": "boolean", "default": false, "description": "Deliver each poll cycle's alerts as one {\"alerts\": [...]} POST (split into batches of at most 50)." },
         "rules": { "type": "array", "items": { "$ref": "#/$defs/AlertRule" }, "minItems": 1, "description": "Alert rules evaluated for this contract." }
@@ -90,17 +99,12 @@
     "WebhookDestination": {
       "type": "object", "required": ["url"], "additionalProperties": false,
       "properties": {
-        "url": { "type": "string", "format": "uri" },
-        "secret": { "type": ["string", "null"] },
-        "format": { "$ref": "#/$defs/WebhookFormat" },
-        "headers": { "$ref": "#/$defs/WebhookHeaders" },
-        "routing_key": { "type": ["string", "null"], "description": "PagerDuty routing key; required when format = \"pagerduty\"." },
-        "content_type": { "type": ["string", "null"], "description": "Content-Type sent with the request body; only valid when format = \"template\". Defaults to application/json." }
         "url": { "type": "string", "format": "uri", "description": "Destination URL that receives alert POSTs." },
         "secret": { "type": ["string", "null"], "description": "HMAC secret used to sign requests to this destination (sent as the X-TxWatch-Signature header)." },
         "format": { "$ref": "#/$defs/WebhookFormat", "description": "Payload format for this destination. Default: \"txwatch\"." },
         "headers": { "$ref": "#/$defs/WebhookHeaders", "description": "Extra HTTP headers sent with each request to this destination." },
         "routing_key": { "type": ["string", "null"], "description": "PagerDuty routing key; required when format = \"pagerduty\"." },
+        "content_type": { "type": ["string", "null"], "description": "Content-Type sent with the request body; only valid when format = \"template\". Defaults to application/json." },
         "tls_ca_file": { "type": ["string", "null"], "description": "Path to a PEM CA bundle used to verify this destination's TLS certificate." },
         "tls_client_cert_file": { "type": ["string", "null"], "description": "Path to a PEM client certificate presented for mutual TLS to this destination." },
         "tls_client_key_file": { "type": ["string", "null"], "description": "Path to the PEM private key matching tls_client_cert_file." },
@@ -108,6 +112,28 @@
       },
       "if": { "properties": { "format": { "const": "pagerduty" } }, "required": ["format"] },
       "then": { "required": ["routing_key"] }
+    },
+    "DestinationOverrides": {
+      "type": "object", "additionalProperties": false,
+      "description": "Per-contract or per-rule overrides applied on top of a named destination. Only the URL and secret may be overridden.",
+      "properties": {
+        "url": { "type": ["string", "null"], "format": "uri", "description": "Replacement destination URL." },
+        "secret": { "type": ["string", "null"], "description": "Replacement HMAC secret." }
+      }
+    },
+    "RuleDestination": {
+      "description": "A rule-level destination: either an inline webhook destination or a reference to a named destination with optional url/secret overrides.",
+      "oneOf": [
+        { "$ref": "#/$defs/WebhookDestination" },
+        {
+          "type": "object", "required": ["destination"], "additionalProperties": false,
+          "properties": {
+            "destination": { "type": "string", "description": "Name of a top-level [destinations.<name>] entry. Unknown names are reported during validation." },
+            "url": { "type": ["string", "null"], "format": "uri", "description": "Override for the named destination's URL." },
+            "secret": { "type": ["string", "null"], "description": "Override for the named destination's HMAC secret." }
+          }
+        }
+      ]
     },
     "AlertRule": {
       "oneOf": [
@@ -132,6 +158,7 @@
         { "type": "object", "required": ["type", "function_name"], "properties": { "type": { "const": "FunctionArgumentMatched" }, "function_name": { "type": "string", "pattern": "^[a-zA-Z0-9_]{1,32}$" }, "argument_index": { "type": "integer", "minimum": 0 }, "argument_value": { "type": "string" } } },
         { "type": "object", "required": ["type"], "properties": { "type": { "const": "ContractEvent" }, "topic": { "type": ["string", "null"] } } },
         { "type": "object", "required": ["type"], "properties": { "type": { "const": "ContractUpgraded" } } },
+        { "type": "object", "required": ["type"], "properties": { "type": { "const": "ContractUpgraded" }, "destination": { "$ref": "#/$defs/RuleDestination" } } },
         {
           "type": "object", "required": ["type", "topic"],
           "properties": {
@@ -145,7 +172,8 @@
               "type": "array",
               "description": "Matchers over the decoded event data (JSON). All matchers must hold. i128/u128 values are compared as integers.",
               "items": { "$ref": "#/$defs/DataMatcher" }
-            }
+            },
+            "destination": { "$ref": "#/$defs/RuleDestination", "description": "Optional rule-level destination; overrides the contract destination for alerts from this rule." }
           }
         }
       ]

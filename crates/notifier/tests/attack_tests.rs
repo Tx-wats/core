@@ -760,3 +760,130 @@ async fn test_send_webhook_attempt_count_matches_docs() {
         "send_webhook must make exactly MAX_ATTEMPTS attempts"
     );
 }
+
+/// Synthetic alerts (`NoActivity`, cooldown summaries) carry an empty
+/// `transaction_hash`. Chat formats must omit the transaction link entirely
+/// (never render an empty `<https://…|>` / masked link / blank row) and link
+/// to the contract instead.
+#[test]
+fn test_chat_formats_omit_empty_transaction_link_and_link_contract() {
+    let mut payload = test_payload("NoActivity");
+    payload.tx_hash = String::new();
+    payload.contract_id = Some("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string());
+
+    let slack = txwatch_notifier::format::slack(&payload).to_string();
+    assert!(
+        !slack.contains("|>"),
+        "Slack must not render an empty transaction link, got: {slack}"
+    );
+    assert!(
+        slack.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        "Slack must link to the contract instead, got: {slack}"
+    );
+
+    let discord = txwatch_notifier::format::discord(&payload).to_string();
+    assert!(
+        !discord.contains("[]("),
+        "Discord must not render an empty masked link, got: {discord}"
+    );
+    assert!(
+        discord.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        "Discord must link to the contract instead, got: {discord}"
+    );
+
+    let teams = txwatch_notifier::format::teams(&payload).to_string();
+    assert!(
+        !teams.contains("Transaction"),
+        "Teams must omit the transaction row when the hash is empty, got: {teams}"
+    );
+    assert!(
+        teams.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        "Teams must link to the contract instead, got: {teams}"
+    );
+}
+
+/// Snapshot tests for incident, recovery and summary messages in every chat
+/// format, including synthetic alerts with an empty `transaction_hash`.
+#[test]
+fn test_chat_format_snapshots_incident_recovery_summary() {
+    let mut incident = test_payload("LargeTransfer");
+    incident.tx_hash = "a".repeat(64);
+    incident.contract_id = Some("CINCIDENT".to_string());
+    incident.resolved = false;
+
+    let mut recovery = incident.clone();
+    recovery.resolved = true;
+
+    let mut summary = test_payload("CooldownSummary");
+    summary.tx_hash = String::new();
+    summary.contract_id = Some("CSUMMARY".to_string());
+
+    for (name, payload) in [
+        ("incident", &incident),
+        ("recovery", &recovery),
+        ("summary", &summary),
+    ] {
+        let slack = txwatch_notifier::format::slack(payload).to_string();
+        let discord = txwatch_notifier::format::discord(payload).to_string();
+        let teams = txwatch_notifier::format::teams(payload).to_string();
+
+        assert!(
+            !slack.contains("|>"),
+            "Slack {name} must not contain an empty link, got: {slack}"
+        );
+        assert!(
+            !discord.contains("[]("),
+            "Discord {name} must not contain an empty masked link, got: {discord}"
+        );
+        assert!(
+            !teams.contains("Transaction"),
+            "Teams {name} must not contain a blank transaction row, got: {teams}"
+        );
+    }
+
+    // Incident and recovery must surface the transaction hash.
+    for payload in [&incident, &recovery] {
+        let slack = txwatch_notifier::format::slack(payload).to_string();
+        assert!(
+            slack.contains(&payload.tx_hash),
+            "Slack must include the transaction hash, got: {slack}"
+        );
+    }
+
+    // Synthetic summary must link to the contract instead of a transaction.
+    let slack = txwatch_notifier::format::slack(&summary).to_string();
+    assert!(
+        slack.contains("CSUMMARY"),
+        "Slack summary must link to the contract, got: {slack}"
+    );
+}
+
+/// Teams Adaptive Card text blocks and facts support Markdown links. Untrusted
+/// on-chain text (memos, labels, rule text) must be escaped so a sender cannot
+/// inject a misleading link into the channel.
+#[test]
+fn test_teams_escapes_markdown_in_memo() {
+    let mut payload = test_payload("TeamsMarkdownInjection");
+    payload.memo = Some("[click here](https://evil.example)".to_string());
+    payload.label = Some("[label](https://evil.example)".to_string());
+
+    let teams = txwatch_notifier::format::teams(&payload).to_string();
+    assert!(
+        !teams.contains("[click here](https://evil.example)"),
+        "Teams must escape Markdown links in memos, got: {teams}"
+    );
+    assert!(
+        !teams.contains("[label](https://evil.example)"),
+        "Teams must escape Markdown links in labels, got: {teams}"
+    );
+    assert!(
+        teams.contains("\\[click here\\]"),
+        "Teams must backslash-escape Markdown brackets, got: {teams}"
+    );
+
+    let digest = txwatch_notifier::format::teams_digest(&payload).to_string();
+    assert!(
+        !digest.contains("[click here](https://evil.example)"),
+        "Teams digest must escape Markdown links in memos, got: {digest}"
+    );
+}

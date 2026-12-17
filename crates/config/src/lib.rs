@@ -6373,5 +6373,127 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.concurrency, None);
         assert_eq!(cfg.state_file, None);
+        assert!(cfg.destinations.is_empty());
+    }
+
+    // ── #607: named webhook destinations ─────────────────────────────────────
+
+    #[test]
+    fn named_destinations_parse_and_resolve() {
+        let raw = r#"
+            [destinations.slack_ops]
+            url = "https://hooks.slack.com/services/T/B/X"
+            format = "slack"
+            headers = { "X-Api-Key" = "k" }
+
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network = "testnet"
+            destination = "slack_ops"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg = AppConfig::parse(raw, Path::new("named.toml")).unwrap();
+        cfg.validate().unwrap();
+        let destinations = cfg.contracts[0].destinations();
+        assert_eq!(destinations.len(), 1);
+        assert_eq!(destinations[0].url, "https://hooks.slack.com/services/T/B/X");
+        assert_eq!(destinations[0].format, WebhookFormat::Slack);
+        assert_eq!(destinations[0].name.as_deref(), Some("slack_ops"));
+        assert_eq!(
+            destinations[0].headers.get("X-Api-Key").map(String::as_str),
+            Some("k")
+        );
+    }
+
+    #[test]
+    fn named_destination_reference_allows_url_and_secret_overrides() {
+        let raw = r#"
+            [destinations.ops]
+            url = "https://example.com/base"
+            format = "txwatch"
+            secret = "base-secret"
+
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network = "testnet"
+            [[contracts.webhooks]]
+            name = "ops"
+            url = "https://example.com/override"
+            secret = "override-secret"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg = AppConfig::parse(raw, Path::new("named.toml")).unwrap();
+        cfg.validate().unwrap();
+        let d = &cfg.contracts[0].destinations()[0];
+        assert_eq!(d.url, "https://example.com/override");
+        assert_eq!(d.secret.as_deref(), Some("override-secret"));
+        assert_eq!(d.name.as_deref(), Some("ops"));
+    }
+
+    #[test]
+    fn rule_level_named_destination_reference_resolves() {
+        let raw = r#"
+            [destinations.pd]
+            url = "https://events.pagerduty.com/v2/enqueue"
+            format = "pagerduty"
+            routing_key = "R0UT1NG"
+
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+            destination = "pd"
+        "#;
+        let mut cfg = AppConfig::parse(raw, Path::new("named.toml")).unwrap();
+        cfg.validate().unwrap();
+        let rule = &cfg.contracts[0].rules[0];
+        let resolved = rule.resolved_destination(&cfg.destinations).unwrap();
+        assert_eq!(resolved.name.as_deref(), Some("pd"));
+        assert_eq!(resolved.format, WebhookFormat::Pagerduty);
+    }
+
+    #[test]
+    fn unknown_named_destination_is_reported() {
+        let raw = r#"
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network = "testnet"
+            destination = "missing"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let err = format!(
+            "{:#}",
+            AppConfig::parse(raw, Path::new("named.toml")).unwrap_err()
+        );
+        assert!(err.contains("unknown destination 'missing'"), "got: {}", err);
+    }
+
+    #[test]
+    fn unused_named_destination_is_reported() {
+        let raw = r#"
+            [destinations.unused]
+            url = "https://example.com/hook"
+
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg = AppConfig::parse(raw, Path::new("named.toml")).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("unused"), "got: {}", err);
+        assert!(err.contains("unused"), "got: {}", err);
     }
 }

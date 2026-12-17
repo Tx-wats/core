@@ -356,6 +356,100 @@ webhook_url = "https://hooks.example.com/test"
 }
 
 #[test]
+fn test_webhook_batch_headers_omit_alert_id() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind test listener");
+    let addr = listener.local_addr().unwrap();
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured);
+
+    let server = thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let mut stream = stream.expect("failed to accept connection");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&buf).to_string();
+            captured_clone.lock().unwrap().push(request);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+            let _ = stream.flush();
+        }
+    });
+
+    let url = format!("http://{addr}/webhook");
+    let output = txwatch_bin()
+        .args([
+            "test-webhook",
+            "--url",
+            &url,
+            "--secret",
+            "local-secret",
+            "--batch-size",
+            "2",
+        ])
+        .output()
+        .expect("failed to run txwatch");
+
+    let _ = server.join();
+
+    let requests = captured.lock().unwrap();
+    assert!(
+        !requests.is_empty(),
+        "expected the test webhook server to receive a request; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let request = &requests[0];
+    let headers: Vec<&str> = request
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .skip(1)
+        .collect();
+
+    let batch_id = headers
+        .iter()
+        .find(|h| h.to_ascii_lowercase().starts_with("x-txwatch-batch-id:"))
+        .map(|h| h.split_once(':').unwrap().1.trim().to_string());
+    assert!(
+        batch_id.as_deref().is_some_and(|id| !id.is_empty()),
+        "expected a non-empty X-TxWatch-Batch-Id header, got headers: {headers:?}"
+    );
+
+    let alert_count = headers
+        .iter()
+        .find(|h| h.to_ascii_lowercase().starts_with("x-txwatch-alert-count:"))
+        .map(|h| h.split_once(':').unwrap().1.trim().to_string());
+    assert!(
+        alert_count.is_some(),
+        "expected an X-TxWatch-Alert-Count header, got headers: {headers:?}"
+    );
+
+    assert!(
+        !headers
+            .iter()
+            .any(|h| h.to_ascii_lowercase().starts_with("x-txwatch-alert-id:")),
+        "batched requests must omit X-TxWatch-Alert-Id, got headers: {headers:?}"
+    );
+}
+
+#[test]
 fn test_webhook_contract_conflicts_with_per_url_flags() {
     let dir = env::temp_dir();
     let cfg_path = dir.join("txwatch_test_webhook_contract_conflicts.toml");

@@ -13,7 +13,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Client;
 use schemars::JsonSchema;
 use serde::Serialize;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -220,6 +220,19 @@ pub fn destination_content_type(destination: &WebhookDestination) -> &str {
         .unwrap_or(DEFAULT_CONTENT_TYPE)
 }
 
+/// The `destination` metric label for `destination`: the resolved named
+/// destination (issue #607) when one was configured, otherwise the
+/// destination's URL.
+pub fn destination_metric_label(
+    destination: &WebhookDestination,
+    name: Option<&str>,
+) -> String {
+    match name {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => destination.url.clone(),
+    }
+}
+
 /// Deliver `payload` to one configured destination: the body is rendered in
 /// the destination's [`format`](txwatch_config::WebhookFormat), and its
 /// custom headers and secret are applied. Retries as [`send_webhook`] does.
@@ -239,6 +252,22 @@ pub async fn send_to_destination(
     send_to_destination_with_client(&dest_client, destination, payload, shutdown).await
 }
 
+/// [`send_to_destination`] for a destination referenced by name (issue #607).
+///
+/// `name` is the resolved top-level `[destinations.<name>]` key, used as the
+/// `destination` metric label; inline destinations pass `None` and fall back
+/// to the destination URL.
+pub async fn send_to_named_destination(
+    client: &Client,
+    name: Option<&str>,
+    destination: &WebhookDestination,
+    payload: &AlertPayload,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    let dest_client = destination_client(client, destination)?;
+    send_to_destination_with_client_named(&dest_client, name, destination, payload, shutdown).await
+}
+
 /// [`send_to_destination`] using a pre-built client (e.g. one cached in a
 /// [`DestinationClients`]), avoiding any per-delivery TLS setup.
 pub async fn send_to_destination_with_client(
@@ -247,12 +276,26 @@ pub async fn send_to_destination_with_client(
     payload: &AlertPayload,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
+    send_to_destination_with_client_named(client, None, destination, payload, shutdown).await
+}
+
+/// [`send_to_destination_with_client`] carrying the resolved destination name
+/// for the `destination` metric label (issue #607).
+pub async fn send_to_destination_with_client_named(
+    client: &Client,
+    name: Option<&str>,
+    destination: &WebhookDestination,
+    payload: &AlertPayload,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    let destination_label = destination_metric_label(destination, name);
     let span = span!(
         Level::INFO,
         "send_webhook",
         contract = %payload.label,
         rule = %payload.rule_triggered,
-        format = %destination.format
+        format = %destination.format,
+        destination = %destination_label
     );
     let _enter = span.enter();
 
@@ -296,12 +339,27 @@ pub async fn send_to_destination_cached(
     cache: &format::TemplateCache,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
+    send_to_destination_cached_named(client, None, destination, payload, cache, shutdown).await
+}
+
+/// [`send_to_destination_cached`] carrying the resolved destination name for
+/// the `destination` metric label (issue #607).
+pub async fn send_to_destination_cached_named(
+    client: &Client,
+    name: Option<&str>,
+    destination: &WebhookDestination,
+    payload: &AlertPayload,
+    cache: &format::TemplateCache,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    let destination_label = destination_metric_label(destination, name);
     let span = span!(
         Level::INFO,
         "send_webhook",
         contract = %payload.label,
         rule = %payload.rule_triggered,
-        format = %destination.format
+        format = %destination.format,
+        destination = %destination_label
     );
     let _enter = span.enter();
 
@@ -362,10 +420,28 @@ pub struct AlertBatch<'a> {
     pub alerts: &'a [AlertPayload],
 }
 
+/// Deterministic identifier for a batch of alerts (issue #608): the hex
+/// SHA-256 over the ordered alert IDs, so the same batch always yields the
+/// same `X-TxWatch-Batch-Id` and receivers can deduplicate whole batches.
+pub fn batch_id(payloads: &[AlertPayload]) -> String {
+    let mut hasher = Sha256::new();
+    for payload in payloads {
+        hasher.update(payload.alert_id.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
 /// POST `payloads` as one `{"alerts": [...]}` request, with the same retries,
 /// headers and signature as [`send_webhook`] (the signature covers the whole
 /// batch body). At most [`MAX_BATCH_SIZE`] payloads are accepted; split
 /// larger sets with `payloads.chunks(MAX_BATCH_SIZE)`.
+///
+/// Batches carry `X-TxWatch-Batch-Id` (deterministic over the ordered alert
+/// IDs) and `X-TxWatch-Alert-Count`. `X-TxWatch-Alert-Id` is omitted when the
+/// batch holds more than one alert, because it would otherwise name only the
+/// first alert and receivers deduplicating on it could drop the whole batch
+/// (issue #608). Single-alert batches keep the `X-TxWatch-Alert-Id` header.
 pub async fn send_webhook_batch(
     client: &Client,
     url: &str,
@@ -387,14 +463,31 @@ pub async fn send_webhook_batch(
     let _enter = span.enter();
 
     let body = serde_json::to_string(&AlertBatch { alerts: payloads })?;
-    deliver(
+    let batch_headers = WebhookHeaders(
+        [
+            ("X-TxWatch-Batch-Id".to_string(), batch_id(payloads)),
+            (
+                "X-TxWatch-Alert-Count".to_string(),
+                payloads.len().to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let alert_id = if payloads.len() == 1 {
+        Some(payloads[0].alert_id.as_str())
+    } else {
+        None
+    };
+    deliver_with_alert_id(
         client,
         url,
         body,
         DEFAULT_CONTENT_TYPE,
         secret,
-        &WebhookHeaders::default(),
+        &batch_headers,
         &payloads[0],
+        alert_id,
         shutdown,
     )
     .await
@@ -410,6 +503,34 @@ async fn deliver(
     secret: Option<&str>,
     headers: &WebhookHeaders,
     payload: &AlertPayload,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    deliver_with_alert_id(
+        client,
+        url,
+        body,
+        content_type,
+        secret,
+        headers,
+        payload,
+        Some(payload.alert_id.as_str()),
+        shutdown,
+    )
+    .await
+}
+
+/// [`deliver`] with an explicit `X-TxWatch-Alert-Id` value; `None` omits the
+/// header (used for multi-alert batches, issue #608).
+#[allow(clippy::too_many_arguments)]
+async fn deliver_with_alert_id(
+    client: &Client,
+    url: &str,
+    body: String,
+    content_type: &str,
+    secret: Option<&str>,
+    headers: &WebhookHeaders,
+    payload: &AlertPayload,
+    alert_id: Option<&str>,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     let mut shutdown_live = true;
@@ -430,8 +551,10 @@ async fn deliver(
         req = req
             .header("Content-Type", content_type)
             .header("X-TxWatch-Version", env!("CARGO_PKG_VERSION"))
-            .header("X-TxWatch-Alert-Id", &payload.alert_id)
             .body(body.clone());
+        if let Some(alert_id) = alert_id {
+            req = req.header("X-TxWatch-Alert-Id", alert_id);
+        }
         if let Some(s) = secret {
             let mut mac =
                 Hmac::<Sha256>::new_from_slice(s.as_bytes()).expect("HMAC accepts any key length");
@@ -1183,6 +1306,79 @@ mod tests {
         assert_eq!(
             requests[0].headers.get("x-txwatch-signature").unwrap(),
             &expected
+        );
+    }
+
+    /// Issue #608: a multi-alert batch carries a deterministic batch ID and
+    /// alert count, and omits `X-TxWatch-Alert-Id`.
+    #[tokio::test]
+    async fn batch_sends_batch_id_and_count_and_omits_alert_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let payloads = vec![payload_for("tx1"), payload_for("tx2")];
+        let expected_batch_id = batch_id(&payloads);
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        send_webhook_batch(&client, &url, &payloads, None, dummy_shutdown())
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let headers = &requests[0].headers;
+        assert_eq!(
+            headers.get("x-txwatch-batch-id").unwrap(),
+            &expected_batch_id
+        );
+        assert_eq!(headers.get("x-txwatch-alert-count").unwrap(), "2");
+        assert!(
+            !headers.contains_key("x-txwatch-alert-id"),
+            "multi-alert batches must omit X-TxWatch-Alert-Id"
+        );
+    }
+
+    /// Issue #608: a single-alert batch keeps the `X-TxWatch-Alert-Id` header.
+    #[tokio::test]
+    async fn single_alert_batch_keeps_alert_id_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let payloads = vec![payload_for("tx1")];
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        send_webhook_batch(&client, &url, &payloads, None, dummy_shutdown())
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let headers = &requests[0].headers;
+        assert_eq!(
+            headers.get("x-txwatch-alert-id").unwrap(),
+            &payloads[0].alert_id
+        );
+        assert_eq!(headers.get("x-txwatch-alert-count").unwrap(), "1");
+        assert!(headers.contains_key("x-txwatch-batch-id"));
+    }
+
+    /// Issue #607: the metric label uses the named destination when present.
+    #[test]
+    fn destination_metric_label_prefers_name() {
+        let dest = destination(
+            "https://example.invalid/hook".into(),
+            txwatch_config::WebhookFormat::Txwatch,
+        );
+        assert_eq!(destination_metric_label(&dest, Some("slack")), "slack");
+        assert_eq!(
+            destination_metric_label(&dest, None),
+            "https://example.invalid/hook"
         );
     }
 

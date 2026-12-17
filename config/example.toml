@@ -23,7 +23,9 @@ label       = "My Escrow Contract"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
 contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
-webhook_url = "https://hooks.example.com/my-webhook"
+# Reference a named destination defined in [destinations.<name>] above.
+destination = "ops-slack"
+# webhook_url = "https://hooks.example.com/my-webhook"
 # webhook_secret = "my-secret-token"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header
 
   [[contracts.rules]]
@@ -70,6 +72,7 @@ webhook_url = "https://hooks.example.com/my-webhook"
     [[contracts.rules.rules]]
     type           = "AdminFunctionCalled"
     function_names = ["set_admin", "upgrade", "initialize"]
+    destination    = "chat-bridge"  # per-rule destination reference
     webhook_url    = "https://hooks.example.com/critical-webhook"  # per-rule override
     severity       = "critical"
 
@@ -84,7 +87,8 @@ label       = "Mainnet Vault"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
 contract_id = "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526"
 network     = "mainnet"
-webhook_url = "https://hooks.example.com/vault-webhook"
+destination = "ops-slack"
+# webhook_url = "https://hooks.example.com/vault-webhook"
 
   [[contracts.rules]]
   type = "AnyTransaction"
@@ -170,6 +174,25 @@ webhook_url = "https://hooks.example.com/vault-webhook"
 #   content_type = "application/x-www-form-urlencoded"
 #   template     = "contract={{ .contract_id }}&rule={{ .rule_type }}&severity={{ .severity }}"
 
+# Optional: top-level named destinations. Define a destination once and
+# reference it from contracts or rules with `destination = "<name>"` instead of
+# repeating `webhook_url` / `webhook_secret` / headers / filters everywhere.
+# Rule-level overrides (e.g. `webhook_url`) still take precedence over the
+# referenced destination. Unknown or unused destination names are reported
+# during validation, and the name is used as the `destination` metric label.
+#
+# [destinations.ops-slack]
+# url    = "https://hooks.slack.com/services/T000/B000/XXXX"
+# secret = "my-secret-token"
+# headers = { "X-Env" = "prod" }
+#
+# [destinations.chat-bridge]
+# url          = "https://hooks.example.com/chat-bridge"
+# format       = "template"
+# content_type = "text/plain"
+# template     = "{{ .rule_type }} on {{ .contract_id }}: {{ .summary }}"
+=======
+
 [[contracts]]
 label       = "Mainnet Bridge Gateway"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
@@ -179,6 +202,8 @@ network     = "mainnet"
 # webhook_url can differ per contract — this allows routing alerts to different endpoints
 webhook_url = "https://hooks.example.com/bridge-webhook"
 # webhook_secret = "another-secret-token"
+# Or reference a named destination instead of repeating url/secret/headers:
+# destination = "ops-slack"
 
   [[contracts.rules]]
   type          = "HighFee"

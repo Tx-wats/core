@@ -937,3 +937,215 @@ fn validate_horizon_check_output_includes_contract_attribution() {
         stdout
     );
 }
+
+/// #607: top-level `[destinations.<name>]` tables can be referenced by
+/// contracts and rules.
+#[test]
+fn validate_accepts_named_destinations_referenced_by_contracts_and_rules() {
+    const NAMED_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[destinations.slack_ops]
+url     = "https://hooks.slack.com/services/T/B/X"
+format  = "slack"
+headers = { "Authorization" = "Bearer header-secret-value" }
+
+[destinations.pager]
+url         = "https://events.pagerduty.com/v2/enqueue"
+format      = "pagerduty"
+routing_key = "routing-key-secret-value"
+
+[[contracts]]
+label        = "Vault"
+contract_id  = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network      = "testnet"
+destination  = "slack_ops"
+
+  [[contracts.rules]]
+  type        = "AnyTransaction"
+  destination = "pager"
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_named_destinations_test.toml");
+    fs::write(&path, NAMED_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert!(
+        output.status.success(),
+        "expected exit code 0 for valid named destination config:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("https://hooks.slack.com/services/T/B/X"),
+        "expected named slack destination in output:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("https://events.pagerduty.com/v2/enqueue"),
+        "expected named pagerduty destination in output:\n{}",
+        stdout
+    );
+    assert!(
+        !stdout.contains("header-secret-value") && !stdout.contains("routing-key-secret-value"),
+        "destination secrets must be redacted:\n{}",
+        stdout
+    );
+}
+
+/// #607: referencing an undefined destination name must fail validation.
+#[test]
+fn validate_rejects_unknown_destination_name() {
+    const UNKNOWN_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Vault"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+destination = "does_not_exist"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_unknown_destination_test.toml");
+    fs::write(&path, UNKNOWN_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit code 1 for unknown destination name"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("does_not_exist"),
+        "expected unknown destination name in error:\n{}",
+        stderr
+    );
+}
+
+/// #607: a destination defined but never referenced must be reported.
+#[test]
+fn validate_reports_unused_destination() {
+    const UNUSED_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[destinations.used]
+url    = "https://hooks.example.com/used"
+format = "txwatch"
+
+[destinations.orphan]
+url    = "https://hooks.example.com/orphan"
+format = "txwatch"
+
+[[contracts]]
+label       = "Vault"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+destination = "used"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_unused_destination_test.toml");
+    fs::write(&path, UNUSED_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("orphan"),
+        "expected unused destination 'orphan' to be reported:\n{}",
+        combined
+    );
+}
+
+/// #607: rule-level overrides merge onto the named destination base.
+#[test]
+fn validate_rule_overrides_merge_onto_named_destination() {
+    const MERGE_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[destinations.slack_ops]
+url     = "https://hooks.slack.com/services/T/B/X"
+format  = "slack"
+headers = { "Authorization" = "Bearer header-secret-value" }
+
+[[contracts]]
+label       = "Vault"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+destination = "slack_ops"
+
+  [[contracts.rules]]
+  type        = "AnyTransaction"
+  destination = "slack_ops"
+  webhook_url = "https://hooks.slack.com/services/T/B/OVERRIDE"
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_destination_merge_test.toml");
+    fs::write(&path, MERGE_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args([
+            "--config",
+            path.to_str().unwrap(),
+            "validate",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert!(
+        output.status.success(),
+        "expected exit code 0 for merged destination config:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("header-secret-value"),
+        "destination header secret must be redacted:\n{}",
+        stdout
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout must be a JSON object");
+    let webhooks = json["contracts"][0]["webhooks"]
+        .as_array()
+        .expect("expected webhooks array");
+    assert!(
+        webhooks
+            .iter()
+            .any(|w| w["url"] == "https://hooks.slack.com/services/T/B/OVERRIDE"),
+        "expected rule-level webhook_url override in webhooks: {:?}",
+        webhooks
+    );
+    assert!(
+        webhooks
+            .iter()
+            .any(|w| w["url"] == "https://hooks.slack.com/services/T/B/X" && w["format"] == "slack"),
+        "expected named destination base to be preserved: {:?}",
+        webhooks
+    );
+}

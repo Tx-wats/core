@@ -128,11 +128,14 @@ const WEBHOOK_READINESS_CONFIG: &str = r#"
 poll_interval_seconds = 3600
 readiness_include_webhooks = true
 
+[destinations.unreachable_slack]
+webhook_url = "http://127.0.0.1:1/unreachable"
+
 [[contracts]]
 label       = "Webhook Readiness Contract"
 contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
-webhook_url = "http://127.0.0.1:1/unreachable"
+destination = "unreachable_slack"
 
   [[contracts.rules]]
   type = "AnyTransaction"
@@ -198,8 +201,8 @@ fn metrics_expose_webhook_destination_unhealthy_and_readyz_fails() {
         "gauge missing contract label: {gauge_line}"
     );
     assert!(
-        gauge_line.contains("destination=\""),
-        "gauge missing destination label: {gauge_line}"
+        gauge_line.contains("destination=\"unreachable_slack\""),
+        "gauge destination label should be the configured destination name: {gauge_line}"
     );
 
     // With readiness_include_webhooks = true and an unreachable destination,

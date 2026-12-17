@@ -50,18 +50,69 @@ condition tracked internally as `webhook_unhealthy`).
 The per-destination state is always exposed as a Prometheus gauge, regardless of this setting:
 
 ```
-txwatch_webhook_destination_unhealthy{contract="<label>",destination="<url>"} 0|1
+txwatch_webhook_destination_unhealthy{contract="<label>",destination="<url-or-name>"} 0|1
 ```
 
 `1` means the destination is currently considered unhealthy (repeated delivery failures); `0` means it
 is healthy. `contract` is the contract label and `destination` is the destination URL (with any
-credentials redacted). Use this metric to alert on failing receivers even when
+credentials redacted) for inline destinations, or the destination name for destinations referenced from
+`[destinations.<name>]`. Use this metric to alert on failing receivers even when
 `readiness_include_webhooks` is left at its default.
 | `cooldown_summary`            | bool            | no       | `false` | When `true`, the periodic summary line includes, per contract, the rules currently in cooldown and the seconds remaining. Has no effect when `summary_interval_seconds = 0`. |
 | `readiness_policy`            | string          | no       | `"any"` | How `txwatch watch` decides it is ready for its readiness probe: `"any"` (ready as soon as the process is up), `"first_poll"` (ready after every contract has completed one poll cycle) or `"all_healthy"` (ready only when no contract is in a failing streak). |
 | `include`                     | array of strings | no      | unset   | Paths of additional TOML files to merge into this configuration, relative to the including file. Each file is parsed as a partial config; `contracts` are appended and scalar fields in the including file win. Includes are resolved recursively with a depth limit of 8 and cycles are rejected. |
+| `destinations`                | table of tables | no       | unset   | Named webhook destinations (`[destinations.<name>]`), defined once and referenced by contracts and rules. See [Named destinations](#named-destinations). |
 
 Unknown top-level keys are rejected.
+
+### Named destinations
+
+A destination that is shared by several contracts — a Slack channel with custom headers and filters, say — can
+be defined once at the top level and referenced by name instead of being copied into every contract:
+
+```toml
+[destinations.slack_ops]
+url          = "https://hooks.slack.com/services/T000/B000/XXXX"
+format       = "slack"
+headers      = { "Authorization" = "Bearer ${SLACK_TOKEN}" }
+min_severity = "warning"
+
+[destinations.pagerduty]
+url         = "https://events.pagerduty.com/v2/enqueue"
+format      = "pagerduty"
+routing_key = "${PAGERDUTY_ROUTING_KEY}"
+
+[[contracts]]
+label       = "Treasury"
+contract_id = "CAAA..."
+network     = "mainnet"
+destinations = ["slack_ops", "pagerduty"]
+
+  [[contracts.rules]]
+  type         = "AdminFunctionCalled"
+  function_names = ["upgrade", "set_admin"]
+  destinations = ["pagerduty"]   # this rule only pages PagerDuty
+```
+
+Each `[destinations.<name>]` table accepts the same fields as a `[[contracts.webhooks]]` entry (`url`,
+`secret`, `format`, `headers`, `routing_key`, `template`/`template_file`, `content_type`, `client_cert`,
+`client_key`, `ca_cert`, `min_severity`, `rule_types`). Names must be non-empty, must not contain whitespace
+or control characters, and are matched case-sensitively. Unknown keys inside a destination table are rejected.
+
+A contract references destinations with `destinations = ["<name>", ...]`; a rule references them with the same
+field. A rule's `destinations` list replaces the contract's list for that rule, so a rule can narrow delivery to
+a subset of the contract's destinations. The `webhook_url` shorthand and inline `[[contracts.webhooks]]` entries
+continue to work and are delivered alongside any referenced destinations.
+
+Rule-level `webhook_url` and `webhook_secret` still override the URL and secret of every destination the rule
+delivers to, including named ones; the destination's other settings (format, headers, filters, TLS) are kept.
+
+Validation reports every reference to a name that is not defined under `[destinations]`, and every defined
+destination that no contract or rule references (an unused destination is a warning, not an error). The
+destination name is used as the `destination` label in metrics such as
+`txwatch_webhook_destination_unhealthy{contract="<label>",destination="<name>"}`; inline destinations keep
+using their URL as the label.
+=======
 
 ### State file
 
@@ -164,6 +215,7 @@ Each entry defines one watched Soroban contract. At least one entry is required.
 | `webhook_headers` | table          | no       | Extra HTTP headers for `webhook_url`, e.g. `{ "Authorization" = "Bearer ${TOKEN}" }`. See [Custom headers](#custom-headers). |
 | `webhook_routing_key` | string     | no       | PagerDuty integration key; required when `webhook_format = "pagerduty"`, rejected otherwise. Supports interpolation. |
 | `webhooks`       | array of tables | no       | Additional destinations (`[[contracts.webhooks]]`), each with `url`, optional `secret`, `format`, `headers` and `routing_key` (same meaning as the `webhook_*` fields), plus `min_severity`, `rule_types`, `template`/`template_file`, `content_type` (only with `format = "template"`) and `client_cert`/`client_key`/`ca_cert`. See [Multiple destinations](#multiple-destinations). |
+| `destinations`   | array of strings | no      | Names of top-level `[destinations.<name>]` tables to deliver this contract's alerts to. See [Named destinations](#named-destinations). |
 | `webhook_url`    | string          | yes      | `http://` or `https://` URL with a host that receives the alert JSON. Supports [environment interpolation](#environment-variable-interpolation). |
 | `poll_interval_seconds` | u64      | no       | Polls this contract at its own interval instead of the top-level `poll_interval_seconds`. Same bounds (5–3600). Contracts are scheduled independently; `txwatch validate` prints each contract's effective interval. |
 | `webhook_template` | string       | no       | Inline body template used when `webhook_format = "template"`. Mutually exclusive with `webhook_template_file`. See [Body templates](#body-templates). |
@@ -468,8 +520,9 @@ Every rule entry supports these optional fields:
 | Field            | Type   | Default | Description |
 |------------------|--------|---------|-------------|
 | `enabled`        | bool   | `true`  | Set `false` to silence a rule without removing it. Shown as `(disabled)` in `txwatch validate`. |
-| `webhook_url`    | string | unset   | Override the contract-level `webhook_url` for this rule only. |
-| `webhook_secret` | string | unset   | Override the contract-level `webhook_secret` for this rule only. |
+| `webhook_url`    | string | unset   | Override the URL of every destination this rule delivers to (including named destinations) for this rule only. |
+| `webhook_secret` | string | unset   | Override the secret of every destination this rule delivers to (including named destinations) for this rule only. |
+| `destinations`   | array of strings | unset | Names of top-level `[destinations.<name>]` tables to deliver this rule's alerts to, replacing the contract's `destinations` list for this rule. |
 | `severity`       | string | unset   | One of `info`, `warning`, `critical`. Included as `severity` in the alert payload when set. |
 | `cooldown_seconds` | u64  | unset   | Suppress further matches of this rule for this contract for this many seconds (0–604800) after an alert is sent. See below. |
 
@@ -999,11 +1052,16 @@ Rust doc comments it is derived from), then run `gen-config-docs`; do not edit t
 ```toml
 poll_interval_seconds = 10
 
+[destinations.slack_ops]
+url    = "https://hooks.slack.com/services/T000/B000/XXXX"
+format = "slack"
+
 [[contracts]]
-label       = "My Escrow Contract"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
-network     = "testnet"
-webhook_url = "https://hooks.example.com/my-webhook"
+label        = "My Escrow Contract"
+contract_id  = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network      = "testnet"
+webhook_url  = "https://hooks.example.com/my-webhook"
+destinations = ["slack_ops"]
 
   [[contracts.rules]]
   type          = "LargeTransfer"

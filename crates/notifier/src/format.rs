@@ -477,11 +477,37 @@ fn slack_emoji(p: &AlertPayload) -> &'static str {
     }
 }
 
+/// Whether the payload carries a real transaction hash. Synthetic alerts
+/// (`NoActivity`, cooldown summaries) have an empty hash and must not render
+/// an empty transaction link.
+fn has_transaction(p: &AlertPayload) -> bool {
+    !p.transaction_hash.trim().is_empty()
+}
+
+/// Explorer link for the contract itself, used when there is no transaction
+/// to link to.
+fn contract_link(p: &AlertPayload) -> String {
+    format!(
+        "https://stellar.expert/explorer/{}/contract/{}",
+        p.network, p.contract_id
+    )
+}
+
 /// Slack incoming-webhook message.
 pub fn slack(p: &AlertPayload) -> Value {
-    let mut fields = vec![
-        json!({ "type": "mrkdwn", "text": format!("*Contract*\n`{}`", p.contract_id) }),
-        json!({
+    let mut fields = vec![json!({
+        "type": "mrkdwn",
+        "text": truncate(
+            &format!(
+                "*Contract*\n<{}|`{}`>",
+                slack_url(&contract_link(p)),
+                slack_escape(&p.contract_id)
+            ),
+            SLACK_FIELD_MAX,
+        ),
+    })];
+    if has_transaction(p) {
+        fields.push(json!({
             "type": "mrkdwn",
             "text": truncate(
                 &format!(
@@ -491,8 +517,8 @@ pub fn slack(p: &AlertPayload) -> Value {
                 ),
                 SLACK_FIELD_MAX,
             ),
-        }),
-    ];
+        }));
+    }
     for (name, value) in details(p) {
         fields.push(json!({
             "type": "mrkdwn",
@@ -548,13 +574,25 @@ pub fn slack(p: &AlertPayload) -> Value {
 pub fn slack_digest(payloads: &[AlertPayload]) -> Value {
     let mut lines = Vec::with_capacity(payloads.len());
     for p in payloads {
+        let link = if has_transaction(p) {
+            format!(
+                "<{}|{}>",
+                slack_url(&p.explorer_link),
+                slack_escape(&p.transaction_hash)
+            )
+        } else {
+            format!(
+                "<{}|{}>",
+                slack_url(&contract_link(p)),
+                slack_escape(&p.contract_id)
+            )
+        };
         lines.push(format!(
-            "• *{}* on *{}* ({}) — <{}|{}>",
+            "• *{}* on *{}* ({}) — {}",
             slack_escape(&p.rule_triggered),
             slack_escape(&p.label),
             slack_escape(&p.network),
-            slack_url(&p.explorer_link),
-            slack_escape(&p.transaction_hash)
+            link
         ));
     }
     let summary = format!("TxWatch: {} alert(s)", payloads.len());
@@ -652,29 +690,37 @@ pub fn discord(p: &AlertPayload) -> Value {
 
     push_field(
         "Contract",
-        format!("`{}`", discord_escape(&p.contract_id)),
-        false,
-        &mut used,
-    );
-    push_field(
-        "Transaction",
         format!(
-            "[{}]({})",
-            discord_escape(&p.transaction_hash),
-            p.explorer_link
+            "[`{}`]({})",
+            discord_escape(&p.contract_id),
+            contract_link(p)
         ),
         false,
         &mut used,
     );
+    if has_transaction(p) {
+        push_field(
+            "Transaction",
+            format!(
+                "[{}]({})",
+                discord_escape(&p.transaction_hash),
+                p.explorer_link
+            ),
+            false,
+            &mut used,
+        );
+    }
     for (name, value) in details(p) {
         push_field(name, discord_escape(&value), true, &mut used);
     }
-    push_field(
-        "Horizon",
-        format!("[transaction]({})", p.horizon_link),
-        true,
-        &mut used,
-    );
+    if has_transaction(p) {
+        push_field(
+            "Horizon",
+            format!("[transaction]({})", p.horizon_link),
+            true,
+            &mut used,
+        );
+    }
 
     json!({
         "username": "TxWatch",
@@ -696,13 +742,25 @@ pub fn discord(p: &AlertPayload) -> Value {
 pub fn discord_digest(payloads: &[AlertPayload]) -> Value {
     let mut lines = Vec::with_capacity(payloads.len());
     for p in payloads {
+        let link = if has_transaction(p) {
+            format!(
+                "[{}]({})",
+                discord_escape(&p.transaction_hash),
+                p.explorer_link
+            )
+        } else {
+            format!(
+                "[{}]({})",
+                discord_escape(&p.contract_id),
+                contract_link(p)
+            )
+        };
         lines.push(format!(
-            "• {} on {} ({}) — [{}]({})",
+            "• {} on {} ({}) — {}",
             discord_escape(&p.rule_triggered),
             discord_escape(&p.label),
             discord_escape(&p.network),
-            discord_escape(&p.transaction_hash),
-            p.explorer_link
+            link
         ));
     }
     json!({
@@ -748,6 +806,23 @@ fn teams_message(body: Vec<Value>, actions: Vec<Value>) -> Value {
     })
 }
 
+/// Escapes the characters Adaptive Card text blocks and facts interpret as
+/// Markdown so untrusted values (labels, rule text, memos) can never inject
+/// links or formatting.
+fn teams_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '*' | '_' | '~' | '|' | '>' | '[' | ']' | '(' | ')' | '`' | '#' | '!' | '<' | '&'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Headline colour: resolved → good, otherwise by severity.
 fn teams_color(p: &AlertPayload) -> &'static str {
     if p.resolved {
@@ -762,23 +837,47 @@ fn teams_color(p: &AlertPayload) -> &'static str {
 
 /// Microsoft Teams message with one Adaptive Card.
 pub fn teams(p: &AlertPayload) -> Value {
-    let mut facts = vec![
-        json!({ "title": "Contract", "value": truncate(&p.contract_id, TEAMS_FACT_VALUE_MAX) }),
-        json!({ "title": "Transaction", "value": truncate(&p.transaction_hash, TEAMS_FACT_VALUE_MAX) }),
-    ];
-    for (name, value) in details(p) {
+    let mut facts = vec![json!({
+        "title": "Contract",
+        "value": truncate(
+            &format!("[{}]({})", teams_escape(&p.contract_id), contract_link(p)),
+            TEAMS_FACT_VALUE_MAX,
+        ),
+    })];
+    if has_transaction(p) {
         facts.push(json!({
-            "title": truncate(name, TEAMS_FACT_TITLE_MAX),
-            "value": truncate(&value, TEAMS_FACT_VALUE_MAX),
+            "title": "Transaction",
+            "value": truncate(
+                &format!("[{}]({})", teams_escape(&p.transaction_hash), p.explorer_link),
+                TEAMS_FACT_VALUE_MAX,
+            ),
         }));
     }
-    facts.push(json!({ "title": "Time", "value": truncate(&p.timestamp_iso, TEAMS_FACT_VALUE_MAX) }));
+    for (name, value) in details(p) {
+        facts.push(json!({
+            "title": truncate(&teams_escape(name), TEAMS_FACT_TITLE_MAX),
+            "value": truncate(&teams_escape(&value), TEAMS_FACT_VALUE_MAX),
+        }));
+    }
+    facts.push(json!({
+        "title": "Time",
+        "value": truncate(&teams_escape(&p.timestamp_iso), TEAMS_FACT_VALUE_MAX),
+    }));
+
+    let mut actions = vec![
+        json!({ "type": "Action.OpenUrl", "title": "Explorer", "url": p.explorer_link }),
+    ];
+    if has_transaction(p) {
+        actions.push(json!({ "type": "Action.OpenUrl", "title": "Horizon", "url": p.horizon_link }));
+    } else {
+        actions.push(json!({ "type": "Action.OpenUrl", "title": "Contract", "url": contract_link(p) }));
+    }
 
     teams_message(
         vec![
             json!({
                 "type": "TextBlock",
-                "text": headline(p),
+                "text": teams_escape(&headline(p)),
                 "weight": "Bolder",
                 "size": "Medium",
                 "color": teams_color(p),
@@ -793,10 +892,7 @@ pub fn teams(p: &AlertPayload) -> Value {
                 "wrap": true,
             }),
         ],
-        vec![
-            json!({ "type": "Action.OpenUrl", "title": "Explorer", "url": p.explorer_link }),
-            json!({ "type": "Action.OpenUrl", "title": "Horizon", "url": p.horizon_link }),
-        ],
+        actions,
     )
 }
 
@@ -808,15 +904,25 @@ pub fn teams_digest(payloads: &[AlertPayload]) -> Value {
         .iter()
         .take(TEAMS_DIGEST_FACTS_MAX)
         .map(|p| {
+            let value = if has_transaction(p) {
+                format!(
+                    "[{}]({})",
+                    teams_escape(&p.transaction_hash),
+                    p.explorer_link
+                )
+            } else {
+                format!(
+                    "[{}]({})",
+                    teams_escape(&p.contract_id),
+                    contract_link(p)
+                )
+            };
             json!({
                 "title": truncate(
-                    &format!("{} on {} ({})", p.rule_triggered, p.label, p.network),
+                    &teams_escape(&format!("{} on {} ({})", p.rule_triggered, p.label, p.network)),
                     TEAMS_FACT_TITLE_MAX,
                 ),
-                "value": truncate(
-                    &format!("[{}]({})", p.transaction_hash, p.explorer_link),
-                    TEAMS_FACT_VALUE_MAX,
-                ),
+                "value": truncate(&value, TEAMS_FACT_VALUE_MAX),
             })
         })
         .collect();
@@ -1042,6 +1148,112 @@ mod tests {
             .map(|f| f["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["Contract", "Transaction", "Horizon"]);
+    }
+
+    #[test]
+    fn synthetic_alerts_omit_the_transaction_field() {
+        let mut p = fixture();
+        p.rule_type = "NoActivity".into();
+        p.rule_triggered = "NoActivity(24h)".into();
+        p.transaction_hash = String::new();
+        p.explorer_link = "https://stellar.expert/explorer/testnet".into();
+        p.horizon_link = "https://horizon-testnet.stellar.org".into();
+
+        let slack = render(WebhookFormat::Slack, &p);
+        let fields = slack["blocks"][1]["fields"].as_array().unwrap();
+        let names: Vec<&str> = fields
+            .iter()
+            .map(|f| f["text"].as_str().unwrap().split('\n').next().unwrap())
+            .collect();
+        assert_eq!(names, ["*Contract*", "*Time*"]);
+        let contract = fields[0]["text"].as_str().unwrap();
+        assert!(contract.contains(&format!(
+            "<https://stellar.expert/explorer/testnet/contract/{}|",
+            p.contract_id
+        )));
+
+        let discord = render(WebhookFormat::Discord, &p);
+        let fields = discord["embeds"][0]["fields"].as_array().unwrap();
+        let names: Vec<&str> = fields
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Contract"]);
+        assert!(fields[0]["value"]
+            .as_str()
+            .unwrap()
+            .contains(&format!(
+                "https://stellar.expert/explorer/testnet/contract/{}",
+                p.contract_id
+            )));
+
+        let teams = render(WebhookFormat::Teams, &p);
+        let facts = teams["attachments"][0]["content"]["body"][1]["facts"]
+            .as_array()
+            .unwrap();
+        let titles: Vec<&str> = facts
+            .iter()
+            .map(|f| f["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, ["Contract", "Time"]);
+        assert!(facts[0]["value"]
+            .as_str()
+            .unwrap()
+            .contains(&format!(
+                "https://stellar.expert/explorer/testnet/contract/{}",
+                p.contract_id
+            )));
+
+        let slack_digest = slack_digest(&[p.clone()]);
+        let text = slack_digest["blocks"][1]["text"]["text"].as_str().unwrap();
+        assert!(text.contains(&format!(
+            "<https://stellar.expert/explorer/testnet/contract/{}|",
+            p.contract_id
+        )));
+        assert!(!text.contains("|>"));
+
+        let discord_digest = discord_digest(&[p.clone()]);
+        let desc = discord_digest["embeds"][0]["description"].as_str().unwrap();
+        assert!(desc.contains(&format!(
+            "https://stellar.expert/explorer/testnet/contract/{}",
+            p.contract_id
+        )));
+
+        let teams_digest = teams_digest(&[p]);
+        let value = teams_digest["attachments"][0]["content"]["body"][2]["facts"][0]["value"]
+            .as_str()
+            .unwrap();
+        assert!(value.contains(&format!(
+            "https://stellar.expert/explorer/testnet/contract/{}",
+            p.contract_id
+        )));
+    }
+
+    #[test]
+    fn teams_escapes_markdown_in_untrusted_values() {
+        let mut p = fixture();
+        p.label = "[click here](https://evil.example)".into();
+        p.rule_triggered = "LargeTransfer(*bold*)".into();
+        p.memo = Some("[pay](https://evil.example)".into());
+        let teams = render(WebhookFormat::Teams, &p);
+        let card = &teams["attachments"][0]["content"];
+        let headline = card["body"][0]["text"].as_str().unwrap();
+        assert!(headline.contains("\\[click here\\]\\(https://evil.example\\)"));
+        assert!(headline.contains("\\*bold\\*"));
+        let facts = card["body"][1]["facts"].as_array().unwrap();
+        let memo = facts
+            .iter()
+            .find(|f| f["title"] == "Memo")
+            .unwrap()["value"]
+            .as_str()
+            .unwrap();
+        assert!(memo.contains("\\[pay\\]\\(https://evil.example\\)"));
+
+        let digest = teams_digest(&[p]);
+        let title = digest["attachments"][0]["content"]["body"][2]["facts"][0]["title"]
+            .as_str()
+            .unwrap();
+        assert!(title.contains("\\[click here\\]"));
     }
 
     #[test]
@@ -1298,7 +1510,7 @@ mod tests {
                   "body": [
                     {
                       "type": "TextBlock",
-                      "text": "TxWatch alert: LargeTransfer(>=10000XLM) on Escrow <main> & co (testnet)",
+                      "text": "TxWatch alert: LargeTransfer(>=10000XLM) on Escrow \\<main\\> \\& co (testnet)",
                       "weight": "Bolder",
                       "size": "Medium",
                       "color": "Accent",
@@ -1307,8 +1519,8 @@ mod tests {
                     {
                       "type": "FactSet",
                       "facts": [
-                        { "title": "Contract", "value": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
-                        { "title": "Transaction", "value": "abc123" },
+                        { "title": "Contract", "value": "[CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA](https://stellar.expert/explorer/testnet/contract/CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA)" },
+                        { "title": "Transaction", "value": "[abc123](https://stellar.expert/explorer/testnet/tx/abc123)" },
                         { "title": "Time", "value": "2024-01-15T12:00:00Z" }
                       ]
                     },
@@ -1333,7 +1545,7 @@ mod tests {
         let digest = teams_digest(&[fixture(), fixture()]);
         let card = &digest["attachments"][0]["content"];
         assert_eq!(card["body"][0]["text"], "TxWatch: 2 alert(s)");
-        assert_eq!(card["body"][1]["facts"].as_array().unwrap().len(), 2);
+        assert_eq!(card["body"][2]["facts"].as_array().unwrap().len(), 2);
     }
 
     #[test]
