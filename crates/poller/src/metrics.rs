@@ -17,6 +17,7 @@
 //!   destination is persistently failing, 0 otherwise; `destination` is the
 //!   destination's index in the contract's list, never its URL
 //! - `txwatch_last_successful_poll_timestamp_seconds{contract,network}` — data freshness
+//! - `txwatch_contract_poll_interval_seconds{contract,network}` — effective poll interval
 //! - `txwatch_consecutive_poll_failures{contract,network}` — current failure streak
 //! - `txwatch_ledger_lag{contract,network}`              — ledgers between Horizon's latest ledger
 //!   and the last processed transaction (0 when caught up)
@@ -230,6 +231,18 @@ fn last_successful_poll() -> &'static IntGaugeVec {
     })
 }
 
+fn contract_poll_interval() -> &'static IntGaugeVec {
+    static G: OnceLock<IntGaugeVec> = OnceLock::new();
+    G.get_or_init(|| {
+        register_int_gauge_vec!(
+            "txwatch_contract_poll_interval_seconds",
+            "Effective poll interval in seconds, per watched contract",
+            CONTRACT_LABELS
+        )
+        .expect("register txwatch_contract_poll_interval_seconds")
+    })
+}
+
 fn consecutive_poll_failures() -> &'static IntGaugeVec {
     static G: OnceLock<IntGaugeVec> = OnceLock::new();
     G.get_or_init(|| {
@@ -368,6 +381,13 @@ pub fn set_webhook_destination_unhealthy(contract: &str, destination: &str, unhe
         .set(i64::from(unhealthy));
 }
 
+/// Set `txwatch_contract_poll_interval_seconds` for a contract.
+pub fn set_contract_poll_interval(contract: &str, network: &str, interval_secs: u64) {
+    contract_poll_interval()
+        .with_label_values(&[contract, network])
+        .set(interval_secs as i64);
+}
+
 /// Set `txwatch_ledger_lag` for a contract.
 pub fn set_ledger_lag(contract: &str, network: &str, lag: u64) {
     ledger_lag()
@@ -380,6 +400,7 @@ pub fn set_ledger_lag(contract: &str, network: &str, lag: u64) {
 pub fn remove_contract(contract: &str, network: &str) {
     for gauge in [
         last_successful_poll(),
+        contract_poll_interval(),
         consecutive_poll_failures(),
         ledger_lag(),
     ] {
@@ -470,6 +491,7 @@ pub fn set_readiness_policy(policy: ReadinessPolicy) {
 /// Start tracking a polled contract's readiness against its effective poll
 /// interval. Re-registering keeps its last success and updates the interval.
 pub fn register_contract(contract: &str, network: &str, interval_secs: u64) {
+    set_contract_poll_interval(contract, network, interval_secs);
     lock_readiness()
         .contracts
         .entry((contract.to_owned(), network.to_owned()))
@@ -482,6 +504,7 @@ pub fn register_contract(contract: &str, network: &str, interval_secs: u64) {
 
 /// Record that a contract poll just succeeded (for readiness).
 pub fn mark_poll_success(contract: &str, network: &str, interval_secs: u64) {
+    set_contract_poll_interval(contract, network, interval_secs);
     lock_readiness().contracts.insert(
         (contract.to_owned(), network.to_owned()),
         ContractReadiness {
@@ -695,5 +718,26 @@ mod tests {
     #[test]
     fn no_contracts_is_not_ready() {
         assert!(!evaluate(ReadinessPolicy::Any, [], 10_000));
+    }
+
+    #[test]
+    fn contract_poll_interval_gauge_is_exported() {
+        set_contract_poll_interval("CINTERVALTEST", "testnet", 900);
+        let families = prometheus::gather();
+        let family = families
+            .iter()
+            .find(|f| f.name() == "txwatch_contract_poll_interval_seconds")
+            .expect("txwatch_contract_poll_interval_seconds exported");
+        let metric = family
+            .get_metric()
+            .iter()
+            .find(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.name() == "contract" && l.value() == "CINTERVALTEST")
+            })
+            .expect("series for contract");
+        assert_eq!(metric.get_gauge().value(), 900.0);
+        remove_contract("CINTERVALTEST", "testnet");
     }
 }

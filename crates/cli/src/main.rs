@@ -1,5 +1,12 @@
+mod commands;
+mod config_watch;
+mod helpers;
+mod init;
+mod validate;
+mod watch;
+
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::IsTerminal,
     path::{Path, PathBuf},
     time::Duration,
@@ -15,6 +22,22 @@ use txwatch_config::{AppConfig, WebhookDestination, WebhookFormat, WebhookHeader
 use txwatch_notifier::{
     build_client, destination_client, send_to_destination_simple, test_payload_with_network,
 };
+
+use config_watch::{
+    config_poll_interval, config_watch_use_polling, file_stamp, reload_config,
+    spawn_config_watcher, spawn_reload_on_sighup, start_notify_watcher, watched_config_files,
+    DEFAULT_CONFIG_POLL_INTERVAL,
+};
+use helpers::{
+    check_horizon_contract, check_passed, check_webhook, config_summary_json,
+    contract_instance_ledger_key, cursors_state_lock, describe_destination,
+    describe_webhook_check, destination_summary_json, find_contract_by_label,
+    ledger_to_toid_paging_token, load_config, parse_headers, parse_horizon_url,
+    parse_webhook_format, poll_base_url, prune_cursors, required_config, spawn_signal_handlers,
+    strkey_to_raw, validate_tx_hash, warn_empty_include_globs, webhook_format_names, HorizonCheck,
+    WebhookCheck,
+};
+use init::{parse_rule_preset, prompt, render_init_config, value_or_prompt, write_config_file};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 

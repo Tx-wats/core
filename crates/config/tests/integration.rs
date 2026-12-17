@@ -503,3 +503,109 @@ fn muxed_address_bad_checksum_is_rejected() {
     txwatch_config::validate_stellar_address(bad)
         .expect_err("muxed address with bad checksum should be rejected");
 }
+
+/// Extracts the documented top-level field names from the "Top-level fields"
+/// table in `docs/configuration.md`.
+fn documented_top_level_fields() -> Vec<String> {
+    let path = project_root().join("docs").join("configuration.md");
+    let contents = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", path.display(), e));
+
+    let mut fields = Vec::new();
+    let mut in_section = false;
+    let mut in_table = false;
+
+    for line in contents.lines() {
+        let trimmed = line.trim();
+
+        if !in_section {
+            if trimmed.starts_with('#') && trimmed.to_lowercase().contains("top-level") {
+                in_section = true;
+            }
+            continue;
+        }
+
+        // Stop at the next heading once we've seen the table.
+        if trimmed.starts_with('#') {
+            if in_table {
+                break;
+            }
+            continue;
+        }
+
+        if trimmed.starts_with('|') {
+            in_table = true;
+            let cells: Vec<&str> = trimmed.trim_matches('|').split('|').map(|c| c.trim()).collect();
+            if cells.is_empty() {
+                continue;
+            }
+            let first = cells[0];
+            // Skip header and separator rows.
+            if first.is_empty()
+                || first.eq_ignore_ascii_case("field")
+                || first.eq_ignore_ascii_case("key")
+                || first.chars().all(|c| c == '-' || c == ':' || c == ' ')
+            {
+                continue;
+            }
+            // Strip surrounding backticks and any trailing type/annotation.
+            let name = first.trim_matches('`').trim();
+            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                fields.push(name.to_string());
+            }
+        } else if in_table && !trimmed.is_empty() {
+            break;
+        }
+    }
+
+    assert!(
+        !fields.is_empty(),
+        "no top-level fields were extracted from docs/configuration.md"
+    );
+    fields
+}
+
+#[test]
+fn documented_top_level_keys_are_accepted_by_app_config() {
+    let fields = documented_top_level_fields();
+
+    for field in &fields {
+        // Build a minimal TOML document containing only this key with a
+        // plausible value, then check that the parser accepts the key.
+        let toml_doc = match field.as_str() {
+            "poll_interval_seconds" => format!("{} = 10\n", field),
+            "include" => format!("{} = []\n", field),
+            "contracts" => format!("{} = []\n", field),
+            "webhook_url" => format!("{} = \"https://example.com/hook\"\n", field),
+            "log_level" => format!("{} = \"info\"\n", field),
+            "metrics_port" => format!("{} = 9090\n", field),
+            "health_port" => format!("{} = 8080\n", field),
+            "database_url" => format!("{} = \"sqlite://txwatch.db\"\n", field),
+            "retry_attempts" => format!("{} = 3\n", field),
+            "retry_backoff_seconds" => format!("{} = 5\n", field),
+            "rate_limit_per_second" => format!("{} = 10\n", field),
+            "rate_limit_burst" => format!("{} = 20\n", field),
+            "cooldown_seconds" => format!("{} = 60\n", field),
+            "dedup_window_seconds" => format!("{} = 30\n", field),
+            "shutdown_timeout_seconds" => format!("{} = 10\n", field),
+            "max_concurrent_deliveries" => format!("{} = 4\n", field),
+            "delivery_timeout_seconds" => format!("{} = 10\n", field),
+            _ => format!("{} = 1\n", field),
+        };
+
+        let path = write_temp_config(&format!("doc-key-{}", field), &toml_doc);
+        let result = AppConfig::from_file(&path);
+
+        // The key must be recognised by the parser: either the config parses
+        // successfully, or it fails validation (not an unknown-field error).
+        if let Err(err) = result {
+            let msg = err.to_string().to_lowercase();
+            assert!(
+                !msg.contains("unknown field"),
+                "documented top-level key `{}` is not accepted by AppConfig: {}",
+                field,
+                err
+            );
+        }
+    }
+}

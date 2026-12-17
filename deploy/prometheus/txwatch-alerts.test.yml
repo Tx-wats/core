@@ -1,0 +1,101 @@
+rule_files:
+  - txwatch-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Short interval (60s): threshold is 3x interval = 180s.
+  # A contract polled 60s ago is healthy and must not fire.
+  - interval: 1m
+    input_series:
+      - series: 'txwatch_contract_poll_interval_seconds{contract="short"}'
+        values: '60x10'
+      - series: 'txwatch_contract_last_poll_age_seconds{contract="short"}'
+        values: '60x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: TxWatchStalePolls
+        exp_alerts: []
+
+  # Short interval (60s): age 600s is well beyond 3x60s = 180s, so it must fire.
+  - interval: 1m
+    input_series:
+      - series: 'txwatch_contract_poll_interval_seconds{contract="short"}'
+        values: '60x10'
+      - series: 'txwatch_contract_last_poll_age_seconds{contract="short"}'
+        values: '600x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: TxWatchStalePolls
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              contract: short
+            exp_annotations:
+              summary: 'Contract short poll is stale'
+              description: 'Contract short has not been polled for 600s, exceeding 3x its poll interval of 60s.'
+
+  # Long interval (900s): threshold is 3x interval = 2700s.
+  # Last poll 10 minutes (600s) ago is healthy and must not fire.
+  - interval: 1m
+    input_series:
+      - series: 'txwatch_contract_poll_interval_seconds{contract="long"}'
+        values: '900x20'
+      - series: 'txwatch_contract_last_poll_age_seconds{contract="long"}'
+        values: '600x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: TxWatchStalePolls
+        exp_alerts: []
+
+  # Long interval (900s): age 3600s exceeds 3x900s = 2700s, so it must fire.
+  - interval: 1m
+    input_series:
+      - series: 'txwatch_contract_poll_interval_seconds{contract="long"}'
+        values: '900x20'
+      - series: 'txwatch_contract_last_poll_age_seconds{contract="long"}'
+        values: '3600x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: TxWatchStalePolls
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              contract: long
+            exp_annotations:
+              summary: 'Contract long poll is stale'
+              description: 'Contract long has not been polled for 3600s, exceeding 3x its poll interval of 900s.'
+
+  # Very long interval (3600s): threshold is 3x interval = 10800s.
+  # Last poll 10 minutes (600s) ago is healthy and must not fire.
+  - interval: 1m
+    input_series:
+      - series: 'txwatch_contract_poll_interval_seconds{contract="hourly"}'
+        values: '3600x20'
+      - series: 'txwatch_contract_last_poll_age_seconds{contract="hourly"}'
+        values: '600x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: TxWatchStalePolls
+        exp_alerts: []
+
+  # Very long interval (3600s): age 12000s exceeds 3x3600s = 10800s, so it must fire.
+  - interval: 1m
+    input_series:
+      - series: 'txwatch_contract_poll_interval_seconds{contract="hourly"}'
+        values: '3600x20'
+      - series: 'txwatch_contract_last_poll_age_seconds{contract="hourly"}'
+        values: '12000x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: TxWatchStalePolls
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              contract: hourly
+            exp_annotations:
+              summary: 'Contract hourly poll is stale'
+              description: 'Contract hourly has not been polled for 12000s, exceeding 3x its poll interval of 3600s.'
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>

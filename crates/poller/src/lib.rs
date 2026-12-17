@@ -454,6 +454,18 @@ pub async fn run_with_reload(
         }
     }
 
+    // Issue #656: export each enabled contract's effective poll interval before
+    // the first poll so the staleness alert can compare against it.
+    #[cfg(feature = "metrics")]
+    for contract in cfg.contracts.iter().filter(|c| c.enabled) {
+        let interval = contract.effective_poll_interval(cfg.poll_interval_seconds);
+        metrics::set_contract_poll_interval(
+            &contract.label,
+            contract.network.as_str(),
+            interval,
+        );
+    }
+
     let counters_for_summary = Arc::clone(&counters);
     let _summary_guard = tokio::spawn(async move {
         loop {
@@ -499,11 +511,18 @@ pub async fn run_with_reload(
             let interval =
                 Duration::from_secs(contract.effective_poll_interval(cfg.poll_interval_seconds));
             #[cfg(feature = "metrics")]
-            metrics::register_contract(
-                &contract.label,
-                contract.network.as_str(),
-                interval.as_secs(),
-            );
+            {
+                metrics::register_contract(
+                    &contract.label,
+                    contract.network.as_str(),
+                    interval.as_secs(),
+                );
+                metrics::set_contract_poll_interval(
+                    &contract.label,
+                    contract.network.as_str(),
+                    interval.as_secs(),
+                );
+            }
             let state = select_runtime_state(
                 &mut lock(&runtime_states),
                 &lock(&cooldown_state),
@@ -632,6 +651,16 @@ pub async fn run_with_reload(
                 if !still_polled {
                     metrics::remove_contract(&old.label, network);
                 }
+            }
+            // Issue #656: refresh the effective poll interval gauge for every
+            // enabled contract so it stays current after a reload.
+            for contract in new_cfg.contracts.iter().filter(|c| c.enabled) {
+                let interval = contract.effective_poll_interval(new_cfg.poll_interval_seconds);
+                metrics::set_contract_poll_interval(
+                    &contract.label,
+                    contract.network.as_str(),
+                    interval,
+                );
             }
         }
         info!(
