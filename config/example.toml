@@ -25,6 +25,21 @@ contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/my-webhook"
 # webhook_secret = "my-secret-token"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header
+# Optional destination filters on the shorthand webhook. These are the same
+# options available on `[[contracts.webhooks]]` entries:
+# min_severity = "warning"             # only deliver alerts at or above this severity
+# rule_types   = ["LargeTransfer"]     # only deliver alerts from these rule types
+# Optional: use `format = "template"` with `webhook_template` (inline) or
+# `webhook_template_file` (path) to render a custom request body. `content_type`
+# is only valid with `format = "template"` (defaults to application/json).
+# webhook_format         = "template"
+# webhook_template       = "{{ .rule_type }} on {{ .contract_id }}: {{ .summary }}"
+# webhook_template_file  = "/etc/txwatch/alert.tmpl"
+# content_type           = "text/plain"
+# NOTE: the shorthand only covers a single destination. For mTLS client
+# certificates, multiple named destinations, or per-destination templates,
+# declare `[[contracts.webhooks]]` entries instead (see the example below).
+=======
 
   [[contracts.rules]]
   type          = "LargeTransfer"
@@ -155,6 +170,10 @@ webhook_url = "https://hooks.example.com/vault-webhook"
 # TxWatch doesn't natively support. `content_type` is only valid with
 # `format = "template"` and sets the request Content-Type (defaults to
 # application/json). The template is rendered with the alert payload as context.
+# Named destinations also support `min_severity`, `rule_types`, and the mTLS
+# fields (`client_cert` / `client_key` / `ca_cert`), which the shorthand
+# `webhook_url` does not. Migrate a shorthand contract to `[[contracts.webhooks]]`
+# when you need those options.
 #
 #   [[contracts.webhooks]]
 #   name         = "chat-bridge"

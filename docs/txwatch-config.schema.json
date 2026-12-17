@@ -38,6 +38,12 @@
         { "required": ["webhook_url"] },
         { "required": ["webhooks"], "properties": { "webhooks": { "minItems": 1 } } }
       ],
+      "allOf": [
+        {
+          "if": { "properties": { "webhook_format": { "const": "template" } }, "required": ["webhook_format"] },
+          "then": { "anyOf": [ { "required": ["webhook_template"] }, { "required": ["webhook_template_file"] } ] }
+        }
+      ],
       "properties": {
         "label": { "type": "string", "maxLength": 128, "description": "Human-readable name used in logs and alert payloads." },
         "contract_id": { "type": "string", "pattern": "^C[A-Z2-7]{55}$", "description": "Stellar contract ID (strkey, starting with \"C\")." },
@@ -52,11 +58,20 @@
             } }
         ], "description": "Network name (\"mainnet\", \"testnet\", \"futurenet\") or an inline table with explicit endpoints." },
         "soroban_rpc_url": { "type": ["string", "null"], "format": "uri", "description": "Soroban RPC endpoint used for contract event lookups." },
-        "webhook_url": { "type": "string", "format": "uri", "description": "Shorthand for a single destination; described by the webhook_* fields." },
+        "webhook_url": { "type": "string", "format": "uri", "description": "Shorthand for a single destination; described by the webhook_* fields. Only supports the core destination options (secret, format, headers, routing_key, template, template_file, content_type, min_severity, rule_types, TLS). For per-destination filters or multiple destinations, use [[contracts.webhooks]] instead." },
         "webhook_secret": { "type": ["string", "null"], "description": "HMAC secret used to sign requests to the shorthand webhook_url destination." },
         "webhook_format": { "$ref": "#/$defs/WebhookFormat", "description": "Payload format for the shorthand webhook_url destination. Default: \"txwatch\"." },
         "webhook_headers": { "$ref": "#/$defs/WebhookHeaders", "description": "Extra HTTP headers for the shorthand webhook_url destination." },
         "webhook_routing_key": { "type": ["string", "null"], "description": "PagerDuty routing key; required when webhook_format = \"pagerduty\"." },
+        "webhook_template": { "type": ["string", "null"], "description": "Inline template string for the shorthand webhook_url destination; required when webhook_format = \"template\" (unless webhook_template_file is set)." },
+        "webhook_template_file": { "type": ["string", "null"], "description": "Path to a template file for the shorthand webhook_url destination; required when webhook_format = \"template\" (unless webhook_template is set)." },
+        "webhook_content_type": { "type": ["string", "null"], "description": "Content-Type sent with the request body for the shorthand webhook_url destination; only valid when webhook_format = \"template\". Defaults to application/json." },
+        "webhook_min_severity": { "$ref": "#/$defs/Severity", "description": "Minimum severity an alert must have to be delivered to the shorthand webhook_url destination. Default: \"info\"." },
+        "webhook_rule_types": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Allowlist of rule type names delivered to the shorthand webhook_url destination; unset means all types." },
+        "webhook_tls_ca_file": { "type": ["string", "null"], "description": "Path to a PEM CA bundle used to verify the shorthand webhook_url destination's TLS certificate." },
+        "webhook_tls_client_cert_file": { "type": ["string", "null"], "description": "Path to a PEM client certificate presented for mutual TLS to the shorthand webhook_url destination." },
+        "webhook_tls_client_key_file": { "type": ["string", "null"], "description": "Path to the PEM private key matching webhook_tls_client_cert_file." },
+        "webhook_tls_insecure": { "type": ["boolean", "null"], "description": "When true, skip TLS certificate verification for the shorthand webhook_url destination. Not recommended outside testing. Default: false." },
         "webhooks": { "type": "array", "items": { "$ref": "#/$defs/WebhookDestination" }, "description": "Additional webhook destinations. May be combined with webhook_url." },
         "poll_interval_seconds": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600, "description": "Per-contract poll interval override in seconds. Defaults to the top-level poll_interval_seconds." },
         "batch_alerts": { "type": "boolean", "default": false, "description": "Deliver each poll cycle's alerts as one {\"alerts\": [...]} POST (split into batches of at most 50)." },
@@ -64,7 +79,6 @@
       }
     },
     "WebhookFormat": { "enum": ["txwatch", "slack", "discord", "pagerduty", "teams", "template"], "default": "txwatch" },
-    "WebhookFormat": { "enum": ["txwatch", "slack", "discord", "pagerduty", "teams"], "default": "txwatch" },
     "Severity": { "enum": ["info", "warning", "critical"], "default": "info", "description": "Minimum severity an alert must have to be delivered." },
     "ReadinessPolicy": {
       "oneOf": [
@@ -95,7 +109,11 @@
         "format": { "$ref": "#/$defs/WebhookFormat" },
         "headers": { "$ref": "#/$defs/WebhookHeaders" },
         "routing_key": { "type": ["string", "null"], "description": "PagerDuty routing key; required when format = \"pagerduty\"." },
-        "content_type": { "type": ["string", "null"], "description": "Content-Type sent with the request body; only valid when format = \"template\". Defaults to application/json." }
+        "template": { "type": ["string", "null"], "description": "Inline template string; required when format = \"template\" (unless template_file is set)." },
+        "template_file": { "type": ["string", "null"], "description": "Path to a template file; required when format = \"template\" (unless template is set)." },
+        "content_type": { "type": ["string", "null"], "description": "Content-Type sent with the request body; only valid when format = \"template\". Defaults to application/json." },
+        "min_severity": { "$ref": "#/$defs/Severity", "description": "Minimum severity an alert must have to be delivered to this destination. Default: \"info\"." },
+        "rule_types": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Allowlist of rule type names delivered to this destination; unset means all types." },
         "url": { "type": "string", "format": "uri", "description": "Destination URL that receives alert POSTs." },
         "secret": { "type": ["string", "null"], "description": "HMAC secret used to sign requests to this destination (sent as the X-TxWatch-Signature header)." },
         "format": { "$ref": "#/$defs/WebhookFormat", "description": "Payload format for this destination. Default: \"txwatch\"." },
@@ -107,7 +125,13 @@
         "tls_insecure": { "type": ["boolean", "null"], "description": "When true, skip TLS certificate verification for this destination. Not recommended outside testing. Default: false." }
       },
       "if": { "properties": { "format": { "const": "pagerduty" } }, "required": ["format"] },
-      "then": { "required": ["routing_key"] }
+      "then": { "required": ["routing_key"] },
+      "allOf": [
+        {
+          "if": { "properties": { "format": { "const": "template" } }, "required": ["format"] },
+          "then": { "anyOf": [ { "required": ["template"] }, { "required": ["template_file"] } ] }
+        }
+      ]
     },
     "AlertRule": {
       "oneOf": [

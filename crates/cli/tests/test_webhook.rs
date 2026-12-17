@@ -413,3 +413,116 @@ webhook_url = "https://hooks.example.com/test"
         );
     }
 }
+
+#[test]
+fn test_shorthand_webhook_template_format_is_accepted() {
+    let dir = env::temp_dir();
+    let cfg_path = dir.join("txwatch_test_shorthand_template.toml");
+    let config = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label          = "Vault"
+contract_id    = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network        = "testnet"
+webhook_url    = "https://hooks.example.com/test"
+webhook_format = "template"
+webhook_template = "{\"text\": \"{{ label }}\"}"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+    fs::write(&cfg_path, config).unwrap();
+
+    let output = txwatch_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "test-webhook",
+            "--url",
+            "http://127.0.0.1:1/webhook",
+            "--contract",
+            "Vault",
+        ])
+        .output()
+        .expect("failed to run txwatch");
+
+    // The webhook is unreachable, so exit code 1 is expected, but the config
+    // must load without rejecting the template fields as unknown.
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("unknown field") && !stderr.contains("webhook_template"),
+        "shorthand template fields should be accepted, got: {stderr}"
+    );
+}
+
+#[test]
+fn test_shorthand_and_full_destination_forms_share_options() {
+    let dir = env::temp_dir();
+
+    let shorthand = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label          = "Vault"
+contract_id    = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network        = "testnet"
+webhook_url    = "https://hooks.example.com/test"
+webhook_format = "slack"
+min_severity   = "warning"
+rule_types     = ["AnyTransaction"]
+content_type   = "application/json"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    let full = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Vault"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+
+  [[contracts.webhooks]]
+  url          = "https://hooks.example.com/test"
+  format       = "slack"
+  min_severity = "warning"
+  rule_types   = ["AnyTransaction"]
+  content_type = "application/json"
+"#;
+
+    for (name, config) in [("shorthand", shorthand), ("full", full)] {
+        let cfg_path = dir.join(format!("txwatch_test_destination_forms_{name}.toml"));
+        fs::write(&cfg_path, config).unwrap();
+
+        let output = txwatch_bin()
+            .args([
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "test-webhook",
+                "--url",
+                "http://127.0.0.1:1/webhook",
+                "--contract",
+                "Vault",
+            ])
+            .output()
+            .expect("failed to run txwatch");
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "expected exit code 1 (unreachable webhook) for {name} form"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("unknown field") && !stderr.contains("invalid value"),
+            "{name} destination form should accept all destination options, got: {stderr}"
+        );
+    }
+}

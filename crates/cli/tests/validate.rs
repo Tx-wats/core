@@ -937,3 +937,157 @@ fn validate_horizon_check_output_includes_contract_attribution() {
         stdout
     );
 }
+
+/// #598: a rule with no severity can never be delivered to a destination whose
+/// `min_severity` filter excludes it. `validate --format json` must report the
+/// finding, naming both the rule and the excluding filter.
+#[test]
+fn validate_json_reports_undeliverable_rule_warnings() {
+    const UNDELIVERABLE_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Test Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+
+  [[contracts.webhooks]]
+  url          = "https://hooks.example.com/critical"
+  format       = "txwatch"
+  min_severity = "critical"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_undeliverable_json_test.toml");
+    fs::write(&path, UNDELIVERABLE_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args([
+            "--config",
+            path.to_str().unwrap(),
+            "validate",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("failed to run txwatch");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout must be a JSON object");
+
+    let warnings = json["warnings"]
+        .as_array()
+        .expect("expected warnings array in JSON output");
+    assert!(
+        !warnings.is_empty(),
+        "expected an undeliverable-rule warning:\n{}",
+        stdout
+    );
+    let warning = warnings
+        .iter()
+        .find(|w| {
+            let text = w.to_string();
+            text.contains("AnyTransaction") && text.contains("min_severity")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected a warning naming the rule and the excluding filter:\n{}",
+                stdout
+            )
+        });
+    let text = warning.to_string();
+    assert!(
+        text.contains("critical"),
+        "warning must name the excluding filter value:\n{}",
+        stdout
+    );
+}
+
+/// #595: the shorthand destination must not accept `webhook_format = "template"`
+/// without a template, and must point users at `[[contracts.webhooks]]`.
+#[test]
+fn validate_shorthand_template_format_is_rejected_with_pointer() {
+    const TEMPLATE_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label          = "Test Contract"
+contract_id    = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network        = "testnet"
+webhook_url    = "https://hooks.example.com/test"
+webhook_format = "template"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_shorthand_template_test.toml");
+    fs::write(&path, TEMPLATE_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit code 1 for shorthand template format without template"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("[[contracts.webhooks]]"),
+        "expected pointer to [[contracts.webhooks]] in:\n{}",
+        stderr
+    );
+}
+
+/// #597: a misspelled `rule_types` entry must be rejected with a suggestion of
+/// the closest valid rule type name.
+#[test]
+fn validate_rejects_misspelled_rule_types_with_suggestion() {
+    const MISSPELLED_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Test Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+
+  [[contracts.webhooks]]
+  url       = "https://hooks.example.com/test"
+  format    = "txwatch"
+  rule_types = ["LargeTransfr"]
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_misspelled_rule_types_test.toml");
+    fs::write(&path, MISSPELLED_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit code 1 for misspelled rule_types entry"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("LargeTransfr"),
+        "expected the misspelled entry in:\n{}",
+        stderr
+    );
+    assert!(
+        stderr.contains("LargeTransfer"),
+        "expected a suggestion of the closest valid rule type in:\n{}",
+        stderr
+    );
+}

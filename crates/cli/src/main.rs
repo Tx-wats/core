@@ -377,6 +377,8 @@ async fn main() -> Result<()> {
                 }
             };
             let mut summary = config_summary_json(&cfg);
+            // #598: surface rules that no destination will ever deliver.
+            summary["undeliverable_rules"] = serde_json::Value::from(undeliverable_rule_findings_json(&cfg));
             // #474: run every requested check, then print once and set the exit
             // code, so a failing webhook check never suppresses horizon results.
             let mut any_failed = false;
@@ -537,6 +539,19 @@ async fn main() -> Result<()> {
                         println!("    explorer     : {}/contract/{}", explorer, c.contract_id)
                     }
                     None => println!("    explorer     : none"),
+                }
+            }
+
+            // #598: warn about rules that no destination will ever deliver.
+            let undeliverable = undeliverable_rule_findings(&cfg);
+            if !undeliverable.is_empty() {
+                println!();
+                println!("Warnings:");
+                for finding in &undeliverable {
+                    println!(
+                        "  [{}] rule '{}' will never be delivered: {}",
+                        finding.contract, finding.rule, finding.reason
+                    );
                 }
             }
 
@@ -1882,6 +1897,103 @@ fn config_summary_json(cfg: &AppConfig) -> serde_json::Value {
         "readiness_policy": cfg.readiness_policy,
         "contracts": contracts,
     })
+}
+
+/// A rule that no destination will ever deliver (#598).
+struct UndeliverableRule {
+    contract: String,
+    rule: String,
+    reason: String,
+}
+
+/// Check each enabled rule of each enabled contract against each destination
+/// and report rules that no destination will ever deliver (#598). A rule with
+/// no severity is skipped by any destination that sets `min_severity`, and a
+/// rule whose type is not in a destination's `rule_types` is filtered out too.
+fn undeliverable_rule_findings(cfg: &AppConfig) -> Vec<UndeliverableRule> {
+    let mut findings = Vec::new();
+    for contract in &cfg.contracts {
+        if !contract.enabled {
+            continue;
+        }
+        let destinations = contract.destinations();
+        if destinations.is_empty() {
+            continue;
+        }
+        for entry in &contract.rules {
+            if !entry.enabled {
+                continue;
+            }
+            let rule_label = entry.rule.label();
+            let rule_type = rule_type_name(&entry.rule);
+            let mut reasons = Vec::new();
+            let mut deliverable = false;
+            for destination in &destinations {
+                let mut excluded_by = Vec::new();
+                if let Some(min) = &destination.min_severity {
+                    match &entry.severity {
+                        None => excluded_by.push(format!(
+                            "destination '{}' requires min_severity = \"{}\" but the rule sets no severity",
+                            destination.url, min
+                        )),
+                        Some(severity) if severity < min => excluded_by.push(format!(
+                            "destination '{}' requires min_severity = \"{}\" but the rule severity is \"{}\"",
+                            destination.url, min, severity
+                        )),
+                        Some(_) => {}
+                    }
+                }
+                if !destination.rule_types.is_empty()
+                    && !destination
+                        .rule_types
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(rule_type))
+                {
+                    excluded_by.push(format!(
+                        "destination '{}' only accepts rule_types [{}]",
+                        destination.url,
+                        destination.rule_types.join(", ")
+                    ));
+                }
+                if excluded_by.is_empty() {
+                    deliverable = true;
+                    break;
+                }
+                reasons.extend(excluded_by);
+            }
+            if !deliverable {
+                findings.push(UndeliverableRule {
+                    contract: contract.label.clone(),
+                    rule: rule_label.to_string(),
+                    reason: reasons.join("; "),
+                });
+            }
+        }
+    }
+    findings
+}
+
+/// The serialized rule type name (e.g. "AnyTransaction") used to match a
+/// destination's `rule_types` filter.
+fn rule_type_name(rule: &txwatch_rules::Rule) -> String {
+    serde_json::to_value(rule)
+        .ok()
+        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// `validate --format json` entries for undeliverable rules (#598).
+fn undeliverable_rule_findings_json(cfg: &AppConfig) -> Vec<serde_json::Value> {
+    undeliverable_rule_findings(cfg)
+        .into_iter()
+        .map(|finding| {
+            serde_json::json!({
+                "contract": finding.contract,
+                "rule": finding.rule,
+                "reason": finding.reason,
+            })
+        })
+        .collect()
 }
 
 /// One-line description of a destination for `validate`. Secrets and routing

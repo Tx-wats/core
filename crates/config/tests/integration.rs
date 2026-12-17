@@ -503,3 +503,132 @@ fn muxed_address_bad_checksum_is_rejected() {
     txwatch_config::validate_stellar_address(bad)
         .expect_err("muxed address with bad checksum should be rejected");
 }
+
+#[test]
+fn shorthand_template_format_is_supported_or_points_to_webhooks() {
+    let toml = format!(
+        r#"{header}
+webhook_url = "https://example.com/hook"
+webhook_format = "template"
+webhook_template = "{{{{ contract }}}}"
+[[contracts.rules]]
+type = "AnyTransaction"
+"#,
+        header = CONTRACT_HEADER
+    );
+    let path = write_temp_config("shorthand-template", &toml);
+    match AppConfig::from_file(&path) {
+        Ok(cfg) => {
+            // If the shorthand accepts template fields, they must be carried through.
+            assert_eq!(cfg.contracts.len(), 1);
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("[[contracts.webhooks]]"),
+                "template format rejection for the shorthand must point users to \
+                 [[contracts.webhooks]], got: {}",
+                msg
+            );
+        }
+    }
+}
+
+#[test]
+fn destination_options_work_for_shorthand_and_full_webhooks() {
+    // Shared table covering both the shorthand destination and the full
+    // [[contracts.webhooks]] form for every destination option.
+    let cases: &[(&str, &str)] = &[
+        (
+            "shorthand",
+            r#"
+webhook_url = "https://example.com/hook"
+min_severity = "high"
+rule_types = ["large_transfer"]
+content_type = "application/json"
+"#,
+        ),
+        (
+            "full",
+            r#"
+[[contracts.webhooks]]
+url = "https://example.com/hook"
+min_severity = "high"
+rule_types = ["large_transfer"]
+content_type = "application/json"
+"#,
+        ),
+    ];
+
+    for (name, destination) in cases {
+        let toml = format!(
+            r#"{header}{destination}
+[[contracts.rules]]
+type = "large_transfer"
+threshold_xlm = 100.0
+severity = "high"
+"#,
+            header = CONTRACT_HEADER,
+            destination = destination
+        );
+        let path = write_temp_config(&format!("dest-options-{}", name), &toml);
+        AppConfig::from_file(&path)
+            .unwrap_or_else(|e| panic!("{} destination options should validate: {}", name, e));
+    }
+}
+
+#[test]
+fn misspelled_rule_types_entry_suggests_closest_valid_name() {
+    let toml = format!(
+        r#"{header}
+[[contracts.webhooks]]
+url = "https://example.com/hook"
+rule_types = ["LargeTransfr"]
+[[contracts.rules]]
+type = "large_transfer"
+threshold_xlm = 100.0
+"#,
+        header = CONTRACT_HEADER
+    );
+    let path = write_temp_config("rule-types-typo", &toml);
+    let err = AppConfig::from_file(&path)
+        .expect_err("misspelled rule_types entry should be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("LargeTransfr"),
+        "error should name the offending entry, got: {}",
+        msg
+    );
+    assert!(
+        msg.contains("large_transfer"),
+        "error should suggest the closest valid rule type, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn warns_when_no_destination_can_deliver_a_rule() {
+    let toml = format!(
+        r#"{header}
+[[contracts.webhooks]]
+url = "https://example.com/hook"
+min_severity = "critical"
+[[contracts.rules]]
+type = "AnyTransaction"
+"#,
+        header = CONTRACT_HEADER
+    );
+    let path = write_temp_config("undeliverable-rule", &toml);
+    let cfg = AppConfig::from_file(&path)
+        .expect("config with an undeliverable rule should still validate");
+
+    let warnings = cfg.validation_warnings();
+    assert!(
+        warnings.iter().any(|w| {
+            let lower = w.to_lowercase();
+            lower.contains("min_severity") || lower.contains("severity")
+        }),
+        "expected a warning about the severity filter excluding the rule, got: {:?}",
+        warnings
+    );
+}

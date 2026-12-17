@@ -442,4 +442,67 @@ data = [{{ pointer = "/amount", op = "gte", value = "100", note = "x" }}]
         "expected an unknown-field error mentioning 'note', got: {err}"
     );
 }
+
+// ── Issue #597: misspelled `rule_types` filters must not silently drop alerts ─
+
+#[test]
+fn rule_types_typo_is_rejected_with_closest_valid_suggestion() {
+    let cid = encode_contract_id(&[77u8; 32]);
+    let bad = format!(
+        r#"
+[network]
+kind = "testnet"
+
+[[contracts]]
+id = "{cid}"
+label = "typo-rule-type"
+webhook_url = "https://example.com/hook"
+rule_types = ["LargeTransfr"]
+
+[[contracts.rules]]
+type = "AnyTransaction"
+"#
+    );
+    let err = parse_toml_str(&bad).unwrap_err().to_string();
+    assert!(
+        err.contains("LargeTransfr"),
+        "error should mention the invalid rule type, got: {err}"
+    );
+    assert!(
+        err.contains("LargeTransfer"),
+        "error should suggest the closest valid rule type 'LargeTransfer', got: {err}"
+    );
+}
+
+#[test]
+fn rule_types_valid_list_is_derived_from_alert_rule() {
+    // Every variant name produced by `AlertRule::rule_type_names()` must be
+    // accepted by the `rule_types` filter, proving the list is generated from
+    // `AlertRule` rather than hard-coded and cannot go stale.
+    let names = AlertRule::rule_type_names();
+    assert!(
+        !names.is_empty(),
+        "rule type list must not be empty"
+    );
+    for name in &names {
+        let cid = encode_contract_id(&[78u8; 32]);
+        let ok = format!(
+            r#"
+[network]
+kind = "testnet"
+
+[[contracts]]
+id = "{cid}"
+label = "valid-rule-type"
+webhook_url = "https://example.com/hook"
+rule_types = ["{name}"]
+
+[[contracts.rules]]
+type = "AnyTransaction"
+"#
+        );
+        parse_toml_str(&ok)
+            .unwrap_or_else(|e| panic!("rule type '{name}' should be accepted, got: {e}"));
+    }
+}
 }

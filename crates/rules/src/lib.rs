@@ -1125,6 +1125,151 @@ impl RuleOverrides for txwatch_config::RuleEntry {
     }
 }
 
+/// Every `AlertRule` variant, in declaration order.
+///
+/// This list is exhaustive: adding a new variant to [`AlertRule`] breaks the
+/// match in [`all_rule_types`] until it is listed here, so the canonical set of
+/// rule-type names can never go stale.
+const ALL_RULE_VARIANTS: &[AlertRule] = &[
+    AlertRule::AnyTransaction,
+    AlertRule::TransactionFailed,
+    AlertRule::LargeTransfer {
+        threshold_stroops: 0,
+        threshold_xlm: None,
+        direction: "any",
+    },
+    AlertRule::FunctionCalled {
+        function_name: String::new(),
+        match_mode: FunctionMatchMode::Exact,
+        args: Vec::new(),
+    },
+    AlertRule::AdminFunctionCalled {
+        function_names: Vec::new(),
+    },
+    AlertRule::HighFee {
+        threshold_stroops: 0,
+        threshold_xlm: None,
+        computed_threshold_stroops: 0,
+    },
+    AlertRule::SourceAccount {
+        mode: txwatch_config::SourceAccountMode::In,
+        field: txwatch_config::SourceAccountField::Source,
+        accounts: Vec::new(),
+        alert_unless: Vec::new(),
+        allow: Vec::new(),
+        deny: Vec::new(),
+    },
+    AlertRule::Memo {
+        memo_type: None,
+        equals: None,
+        prefix: None,
+    },
+    AlertRule::All { rules: Vec::new() },
+    AlertRule::Any { rules: Vec::new() },
+    AlertRule::Not {
+        rule: Box::new(RuleEntry {
+            rule: AlertRule::AnyTransaction,
+            enabled: true,
+            webhook_url: None,
+            webhook_secret: None,
+            severity: None,
+        }),
+    },
+    AlertRule::NoActivity { minutes: 0 },
+    AlertRule::EventEmitted {
+        topic: String::new(),
+        topics: Vec::new(),
+        data: Vec::new(),
+    },
+    AlertRule::ContractUpgraded,
+    AlertRule::Rate {
+        count: 0,
+        window_seconds: 0,
+        rule: Box::new(RuleEntry {
+            rule: AlertRule::AnyTransaction,
+            enabled: true,
+            webhook_url: None,
+            webhook_secret: None,
+            severity: None,
+        }),
+    },
+];
+
+/// The canonical list of rule-type names accepted in `rule_types` filters.
+///
+/// Generated from [`AlertRule`] so it cannot drift from the enum: the
+/// exhaustive match below fails to compile when a new variant is added.
+pub fn all_rule_types() -> Vec<&'static str> {
+    ALL_RULE_VARIANTS
+        .iter()
+        .map(|rule| match rule {
+            AlertRule::AnyTransaction => rule.rule_type(),
+            AlertRule::TransactionFailed => rule.rule_type(),
+            AlertRule::LargeTransfer { .. } => rule.rule_type(),
+            AlertRule::FunctionCalled { .. } => rule.rule_type(),
+            AlertRule::AdminFunctionCalled { .. } => rule.rule_type(),
+            AlertRule::HighFee { .. } => rule.rule_type(),
+            AlertRule::SourceAccount { .. } => rule.rule_type(),
+            AlertRule::Memo { .. } => rule.rule_type(),
+            AlertRule::All { .. } => rule.rule_type(),
+            AlertRule::Any { .. } => rule.rule_type(),
+            AlertRule::Not { .. } => rule.rule_type(),
+            AlertRule::NoActivity { .. } => rule.rule_type(),
+            AlertRule::EventEmitted { .. } => rule.rule_type(),
+            AlertRule::ContractUpgraded => rule.rule_type(),
+            AlertRule::Rate { .. } => rule.rule_type(),
+        })
+        .collect()
+}
+
+/// Is `name` a valid rule-type name (as accepted in `rule_types` filters)?
+pub fn is_valid_rule_type(name: &str) -> bool {
+    all_rule_types().iter().any(|t| *t == name)
+}
+
+/// Suggest the closest valid rule-type name to `name`, if one is close enough.
+///
+/// Used to turn a misspelled `rule_types` entry into an actionable warning
+/// instead of silently dropping alerts.
+pub fn suggest_rule_type(name: &str) -> Option<&'static str> {
+    let candidates = all_rule_types();
+    let lower = name.to_ascii_lowercase();
+    // Exact case-insensitive match first.
+    if let Some(exact) = candidates
+        .iter()
+        .copied()
+        .find(|c| c.to_ascii_lowercase() == lower)
+    {
+        return Some(exact);
+    }
+    let mut best: Option<(usize, &'static str)> = None;
+    for candidate in candidates {
+        let dist = levenshtein(&lower, &candidate.to_ascii_lowercase());
+        let threshold = (candidate.len() / 2).max(2);
+        if dist <= threshold && best.is_none_or(|(b, _)| dist < b) {
+            best = Some((dist, candidate));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+/// Levenshtein edit distance between two strings (by `char`).
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
 // NOTE: When adding a new AlertRule variant, update both `eval_rule()` in this
 // file and `AlertRule::label()` / `AlertRule::rule_type()` in txwatch-config together.
 // Rust's exhaustive matching catches missing arms in eval_rule automatically.
@@ -4926,6 +5071,45 @@ mod suppressor_tests {
     #[test]
     fn contract_upgraded_label_is_stable() {
         assert_eq!(rule_label(&AlertRule::ContractUpgraded), "ContractUpgraded");
+    }
+
+    // ── Issue #597: rule_types validation ─────────────────────────────────────
+
+    #[test]
+    fn all_rule_types_matches_expected_variants() {
+        let mut types = all_rule_types();
+        types.sort_unstable();
+        let mut expected = vec![
+            "AdminFunctionCalled",
+            "All",
+            "Any",
+            "AnyTransaction",
+            "ContractUpgraded",
+            "EventEmitted",
+            "FunctionCalled",
+            "HighFee",
+            "LargeTransfer",
+            "Memo",
+            "NoActivity",
+            "Not",
+            "Rate",
+            "SourceAccount",
+            "TransactionFailed",
+        ];
+        expected.sort_unstable();
+        assert_eq!(types, expected);
+    }
+
+    #[test]
+    fn rule_type_validation_accepts_valid_and_rejects_typos() {
+        for name in all_rule_types() {
+            assert!(is_valid_rule_type(name), "{name} should be valid");
+        }
+        assert!(!is_valid_rule_type("LargeTransfr"));
+        assert_eq!(suggest_rule_type("LargeTransfr"), Some("LargeTransfer"));
+        assert_eq!(suggest_rule_type("largetransfer"), Some("LargeTransfer"));
+        assert_eq!(suggest_rule_type("TransactionFaild"), Some("TransactionFailed"));
+        assert_eq!(suggest_rule_type("completely unrelated"), None);
     }
 
     // ── Issue #49: cooldowns ──────────────────────────────────────────────────

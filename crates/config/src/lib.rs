@@ -4873,6 +4873,233 @@ mod tests {
         );
     }
 
+    // ── #595: template format on the shorthand destination ───────────────────
+
+    #[test]
+    fn shorthand_template_format_requires_a_template() {
+        let err = parse_err(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_format = "template"
+            "#,
+        );
+        assert!(
+            err.contains("webhook_template or webhook_template_file is required"),
+            "got: {}",
+            err
+        );
+        assert!(err.contains("[[contracts.webhooks]]"), "got: {}", err);
+    }
+
+    #[test]
+    fn shorthand_template_format_accepts_inline_template() {
+        let cfg = parse_contract(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_format = "template"
+            webhook_template = "{\"text\": {{ label }}}"
+            "#,
+        )
+        .unwrap();
+        let d = cfg.contracts[0].destinations();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].format, WebhookFormat::Template);
+        assert_eq!(d[0].template.as_deref(), Some("{\"text\": {{ label }}}"));
+    }
+
+    #[test]
+    fn shorthand_template_format_accepts_template_file() {
+        let dir = fresh_dir("shorthand_template_file");
+        let template = dir.join("body.j2");
+        fs::write(&template, "{{ label }}").unwrap();
+        let root = dir.join("txwatch.toml");
+        fs::write(
+            &root,
+            format!(
+                r#"
+                [[contracts]]
+                label = "x"
+                contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+                network = "testnet"
+                webhook_url = "https://example.com/hook"
+                webhook_format = "template"
+                webhook_template_file = "body.j2"
+                [[contracts.rules]]
+                type = "AnyTransaction"
+                "#
+            ),
+        )
+        .unwrap();
+        let cfg = AppConfig::from_file(&root).unwrap();
+        let d = cfg.contracts[0].destinations();
+        assert_eq!(d[0].format, WebhookFormat::Template);
+        assert_eq!(d[0].template.as_deref(), Some("{{ label }}"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shorthand_template_fields_without_template_format_are_rejected() {
+        let err = parse_err(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_template = "{{ label }}"
+            "#,
+        );
+        assert!(
+            err.contains("webhook_template set without webhook_format = \"template\""),
+            "got: {}",
+            err
+        );
+    }
+
+    // ── #596: shorthand destination options ──────────────────────────────────
+
+    #[test]
+    fn shorthand_accepts_destination_filters_and_mtls_fields() {
+        let cfg = parse_contract(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_min_severity = "critical"
+            webhook_rule_types = ["LargeTransfer"]
+            webhook_content_type = "application/json"
+            "#,
+        )
+        .unwrap();
+        let d = cfg.contracts[0].destinations();
+        assert_eq!(d.len(), 1);
+        assert!(d[0].accepts(Some(&Severity::Critical), "LargeTransfer"));
+        assert!(!d[0].accepts(Some(&Severity::Warning), "LargeTransfer"));
+        assert!(!d[0].accepts(Some(&Severity::Critical), "AnyTransaction"));
+        assert_eq!(d[0].content_type.as_deref(), Some("application/json"));
+    }
+
+    #[test]
+    fn shorthand_accepts_inline_table_url_with_all_destination_fields() {
+        let cfg = parse_contract(
+            r#"
+            webhook_url = { url = "https://example.com/hook", format = "slack", min_severity = "warning" }
+            "#,
+        )
+        .unwrap();
+        let d = cfg.contracts[0].destinations();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].url, "https://example.com/hook");
+        assert_eq!(d[0].format, WebhookFormat::Slack);
+        assert!(d[0].accepts(Some(&Severity::Warning), "AnyTransaction"));
+        assert!(!d[0].accepts(Some(&Severity::Info), "AnyTransaction"));
+    }
+
+    #[test]
+    fn shorthand_mtls_requires_cert_and_key_together() {
+        let err = parse_err(
+            r#"
+            webhook_url = "http://example.com/hook"
+            webhook_client_cert = "/certs/client.pem"
+            "#,
+        );
+        assert!(
+            err.contains("webhook_client_cert and webhook_client_key must be set together"),
+            "got: {}",
+            err
+        );
+        assert!(err.contains("must use https"), "got: {}", err);
+    }
+
+    // ── #597: rule_types validation ──────────────────────────────────────────
+
+    #[test]
+    fn misspelled_rule_type_is_rejected_with_a_suggestion() {
+        let err = parse_err(
+            r#"
+            [[contracts.webhooks]]
+            url = "https://example.com/hook"
+            rule_types = ["LargeTransfr"]
+            "#,
+        );
+        assert!(
+            err.contains("webhooks[0].rule_types[0] 'LargeTransfr' is not a known rule type"),
+            "got: {}",
+            err
+        );
+        assert!(err.contains("LargeTransfer"), "got: {}", err);
+    }
+
+    #[test]
+    fn shorthand_misspelled_rule_type_is_rejected_with_a_suggestion() {
+        let err = parse_err(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_rule_types = ["AnyTransacton"]
+            "#,
+        );
+        assert!(err.contains("AnyTransaction"), "got: {}", err);
+    }
+
+    #[test]
+    fn every_rule_type_name_is_accepted_by_rule_types() {
+        for (pascal, _, _) in RULE_SPELLINGS {
+            let cfg = parse_contract(&format!(
+                r#"
+                [[contracts.webhooks]]
+                url = "https://example.com/hook"
+                rule_types = ["{}"]
+                "#,
+                pascal
+            ))
+            .unwrap_or_else(|e| panic!("rule type {} should be accepted: {:#}", pascal, e));
+            assert_eq!(cfg.contracts[0].destinations().len(), 1);
+        }
+    }
+
+    // ── #598: rules that no destination will ever deliver ────────────────────
+
+    #[test]
+    fn warns_when_no_destination_can_deliver_a_rule() {
+        let cfg = parse_contract(
+            r#"
+            [[contracts.webhooks]]
+            url = "https://example.com/hook"
+            min_severity = "critical"
+            "#,
+        )
+        .unwrap();
+        let warnings = cfg.contracts[0].undeliverable_rule_warnings();
+        assert_eq!(warnings.len(), 1, "got: {:?}", warnings);
+        assert!(warnings[0].contains("AnyTransaction"), "got: {:?}", warnings);
+        assert!(warnings[0].contains("min_severity"), "got: {:?}", warnings);
+    }
+
+    #[test]
+    fn no_warning_when_a_destination_accepts_the_rule() {
+        let cfg = parse_contract(
+            r#"
+            [[contracts.webhooks]]
+            url = "https://example.com/hook"
+            min_severity = "critical"
+            [[contracts.webhooks]]
+            url = "https://example.com/all"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.contracts[0].undeliverable_rule_warnings().is_empty());
+    }
+
+    #[test]
+    fn no_warning_when_the_rule_sets_a_sufficient_severity() {
+        let cfg = parse_contract(
+            r#"
+            [[contracts.webhooks]]
+            url = "https://example.com/hook"
+            min_severity = "critical"
+            [[contracts.rules]]
+            type = "TransactionFailed"
+            severity = "critical"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.contracts[0].undeliverable_rule_warnings().is_empty());
+    }
+
     // ── Contract limit ───────────────────────────────────────────────────────
 
     /// `n` contracts with unique labels.

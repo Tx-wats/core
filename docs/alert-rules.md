@@ -548,6 +548,36 @@ that endpoint with `severity = "critical"` — not to the contract's default web
 - Disabled rules (`enabled = false`) are skipped entirely.
 - All matching enabled rules fire; there is no short-circuit.
 
+## Validation
+
+### `rule_types` filter validation
+
+The `rule_types` filter accepts only the canonical rule type names listed under
+[Rule types](#rule-types) above. The accepted list is generated from the `AlertRule`
+enum, so it always matches the rule types the engine actually implements and cannot
+go stale.
+
+An unknown entry — for example a typo such as `rule_types = ["LargeTransfr"]` — is a
+configuration error rather than a silent no-op. `txwatch validate` reports the
+offending entry together with the closest valid rule type name (e.g. `LargeTransfer`)
+so the mistake can be corrected without guessing. Previously such typos were accepted
+and the destination simply received nothing.
+
+### Severity filter warnings
+
+A destination with `min_severity` set only receives alerts whose `severity` is at or
+above that threshold. Alerts from rules that set no `severity` are treated as having
+no severity and are skipped by any severity filter.
+
+During validation, each enabled rule is checked against each destination. When a
+rule's severity cannot satisfy any destination's `min_severity` filter — for example
+a contract whose only destination has `min_severity = "critical"` while its rules set
+no `severity` — validation emits a warning naming the rule and the filter that
+excludes it. The finding is also included in `txwatch validate --format json` output.
+This is a warning, not an error: the configuration still loads, but the affected
+alerts will never be delivered.
+=======
+
 ## Webhook payload fields
 
 | Field | Type | Always present | Description |
