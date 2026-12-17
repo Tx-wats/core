@@ -7,3 +7,6 @@ metadata:
 data:
   txwatch.toml: |
     {{- .Values.config | nindent 4 }}
+{{- end }}
+{{- if not .Values.existingConfigMap }}
+{{- end }}

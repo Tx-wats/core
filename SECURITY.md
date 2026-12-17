@@ -35,3 +35,10 @@ TxWatch handles webhook secrets and forwards alert data to external
 endpoints. Issues such as secret leakage in requests or logs, signature
 bypasses, and request forgery against configured webhooks are in scope.
 For a detailed analysis of trust boundaries, assets, and attack surfaces, see [Threat Model](docs/THREAT_MODEL.md).
+
+## Verifying release artifacts
+
+Every release publishes build provenance attestations, a CycloneDX SBOM, and
+SHA-256 checksums with detached signatures. To verify where a binary or image
+came from and which dependencies it contains, follow the commands in
+[Release Verification](docs/RELEASE_VERIFICATION.md).

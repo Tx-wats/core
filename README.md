@@ -475,6 +475,79 @@ and a Grafana dashboard is in [`deploy/grafana/txwatch.json`](deploy/grafana/txw
 
 ---
 
+## Verifying release artifacts
+
+Every release publishes, alongside the binaries and the container image:
+
+- **Build provenance attestations** (SLSA) for each binary archive and for the container image
+- A **CycloneDX SBOM** (`sbom.cdx.json`) describing the dependencies of the release
+- A **`SHA256SUMS`** file with the SHA-256 checksum of every artifact, signed with
+  `SHA256SUMS.sig` and `SHA256SUMS.pem` (cosign keyless) and `SHA256SUMS.asc` (GPG)
+
+### Verify build provenance
+
+Binaries (replace the archive name with the one you downloaded):
+
+```bash
+gh attestation verify txwatch-x86_64-unknown-linux-gnu.tar.gz \
+  --repo Tx-wats/core
+```
+
+Container image:
+
+```bash
+gh attestation verify oci://ghcr.io/tx-wats/txwatch:latest \
+  --repo Tx-wats/core
+```
+
+### Verify the signed checksums
+
+With cosign (keyless, using the GitHub Actions OIDC identity):
+
+```bash
+cosign verify-blob SHA256SUMS \
+  --bundle SHA256SUMS.sig \
+  --certificate SHA256SUMS.pem \
+  --certificate-identity-regexp 'https://github.com/Tx-wats/core/.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Or with GPG:
+
+```bash
+gpg --verify SHA256SUMS.asc SHA256SUMS
+```
+
+Then check the downloaded artifacts against the verified checksum file:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+### Inspect the SBOM
+
+The SBOM is published as a CycloneDX JSON document (`sbom.cdx.json`) attached to the release.
+List the components it contains:
+
+```bash
+jq -r '.components[] | "\(.name) \(.version)"' sbom.cdx.json
+```
+
+Or scan it with a tool such as [grype](https://github.com/anchore/grype):
+
+```bash
+grype sbom:sbom.cdx.json
+```
+
+The same SBOM is attached to the container image as an attestation:
+
+```bash
+cosign download attestation oci://ghcr.io/tx-wats/txwatch:latest \
+  --predicate-type https://cyclonedx.org/bom | jq -r '.payload' | base64 -d | jq .
+```
+
+---
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

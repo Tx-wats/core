@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
@@ -104,6 +105,51 @@ jobs:
       - uses: azure/setup-helm@v5
       - run: helm lint deploy/helm/txwatch
       - run: helm template txwatch deploy/helm/txwatch --set metrics.serviceMonitor.enabled=true --set metrics.prometheusRule.enabled=true > /dev/null
+      - name: Render chart with extra volumes and existing config/secret
+        run: |
+          helm template txwatch deploy/helm/txwatch \
+            --set existingConfigMap=my-config \
+            --set existingSecret=my-secret \
+            --set 'extraVolumes[0].name=certs' \
+            --set 'extraVolumes[0].secret.secretName=my-certs' \
+            --set 'extraVolumeMounts[0].name=certs' \
+            --set 'extraVolumeMounts[0].mountPath=/etc/txwatch/certs' \
+            --set 'extraVolumeMounts[0].readOnly=true' \
+            > /tmp/helm-extra.yaml
+          # Extra volume and mount must be present on the Deployment.
+          grep -q 'name: certs' /tmp/helm-extra.yaml
+          grep -q 'mountPath: /etc/txwatch/certs' /tmp/helm-extra.yaml
+          # Existing ConfigMap/Secret must be referenced instead of generated ones.
+          grep -q 'name: my-config' /tmp/helm-extra.yaml
+          grep -q 'name: my-secret' /tmp/helm-extra.yaml
+          if grep -q 'kind: ConfigMap' /tmp/helm-extra.yaml; then
+            echo "::error::chart still renders a generated ConfigMap when existingConfigMap is set"
+            exit 1
+          fi
+          if grep -q 'kind: Secret' /tmp/helm-extra.yaml; then
+            echo "::error::chart still renders a generated Secret when existingSecret is set"
+            exit 1
+          fi
+      - name: Assert no preStop hook and derived grace period
+        run: |
+          helm template txwatch deploy/helm/txwatch > /tmp/helm-default.yaml
+          if grep -q 'preStop' /tmp/helm-default.yaml; then
+            echo "::error::rendered Deployment still contains a preStop hook"
+            exit 1
+          fi
+          grace=$(grep -A1 'terminationGracePeriodSeconds' /tmp/helm-default.yaml | head -n1 | awk '{print $2}')
+          if [ -z "$grace" ] || [ "$grace" -lt 30 ]; then
+            echo "::error::terminationGracePeriodSeconds is missing or too short ($grace)"
+            exit 1
+          fi
+      - name: Test pod shutdown during a slow webhook delivery
+        run: |
+          if [ -x scripts/test-slow-delivery-shutdown.sh ]; then
+            ./scripts/test-slow-delivery-shutdown.sh
+          else
+            echo "::error::scripts/test-slow-delivery-shutdown.sh not found"
+            exit 1
+          fi
 
   # Renders the chart with its default values and feeds the resulting config to
   # the real binary, so a config that crash-loops on install fails CI.

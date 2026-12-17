@@ -17,6 +17,7 @@ extraArgs: []
 # Contents of txwatch.toml, mounted at /config/txwatch.toml. Reference
 # secrets as ${VAR}; they are resolved from the environment (see `secret`).
 # Keep `cursor_file` under /data so it lands on the persistent volume.
+# Ignored when `existingConfigMap` is set.
 config: |
   poll_interval_seconds = 10
   cursor_file = "/data/cursors.json"
@@ -34,6 +35,14 @@ config: |
     [[contracts.rules]]
     type = "AnyTransaction"
 
+# Name of an existing ConfigMap holding a `txwatch.toml` key. When set, the
+# chart does not render its own ConfigMap from `config` above.
+existingConfigMap: ""
+
+# Name of an existing Secret whose keys are exposed as env vars. When set,
+# the chart does not render its own Secret from `secret.values` below.
+existingSecret: ""
+
 secret:
   # Create a Secret from `values` and expose each key as an env var.
   create: true
@@ -48,6 +57,18 @@ secret:
     # SLACK_TOKEN: xoxb-...
 
 env: []
+
+# Extra volumes and volume mounts for the Deployment. Use these to mount
+# certificates (`client_cert`, `client_key`, `ca_cert`) or template files
+# (`template_file`, `include`) referenced by the config.
+extraVolumes: []
+  # - name: certs
+  #   secret:
+  #     secretName: txwatch-client-certs
+extraVolumeMounts: []
+  # - name: certs
+  #   mountPath: /certs
+  #   readOnly: true
 
 persistence:
   enabled: true
@@ -67,8 +88,13 @@ metrics:
     enabled: false
     labels: {}
 
-# Time allowed for in-flight webhook deliveries after SIGTERM.
-terminationGracePeriodSeconds: 30
+# Time allowed for in-flight webhook deliveries after SIGTERM. TxWatch
+# handles SIGTERM and drains pending deliveries before exiting. The default
+# covers the worst case: 3 attempts with exponential backoff (1s + 2s) plus
+# a 30s request timeout per attempt, with headroom for scheduling and
+# shutdown bookkeeping. Raise it if you configure longer timeouts or more
+# retries.
+terminationGracePeriodSeconds: 90
 
 resources:
   requests:

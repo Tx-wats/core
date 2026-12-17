@@ -7,13 +7,56 @@ on:
 permissions:
   contents: write
   packages: write
+  id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # ── CI gate ────────────────────────────────────────────────────────────────
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  # ── Version consistency ────────────────────────────────────────────────────
+  validate-version:
+    name: Validate version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check tag matches Cargo.toml, Chart.yaml and CHANGELOG.md
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          echo "Tag version: $tag"
+
+          cargo_version=$(sed -n '/^\[package\]/,/^\[/p' Cargo.toml | grep -m1 '^version' | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "Cargo.toml version: $cargo_version"
+
+          chart_version=$(grep -m1 '^appVersion:' deploy/helm/txwatch/Chart.yaml | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "Chart.yaml appVersion: $chart_version"
+
+          if ! grep -qE "^## \[${tag}\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## [${tag}]' heading"
+            exit 1
+          fi
+
+          status=0
+          if [ "$tag" != "$cargo_version" ]; then
+            echo "::error::Tag $tag does not match Cargo.toml version $cargo_version"
+            status=1
+          fi
+          if [ "$tag" != "$chart_version" ]; then
+            echo "::error::Tag $tag does not match Chart.yaml appVersion $chart_version"
+            status=1
+          fi
+          exit $status
+
   # ── Multi-platform binaries ────────────────────────────────────────────────
   build:
+    needs: [ci, validate-version]
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -64,11 +107,17 @@ jobs:
           name: txwatch-${{ matrix.target }}
           path: txwatch-*.${{ matrix.archive }}
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: txwatch-*.${{ matrix.archive }}
+
   # ── Shell completions and man page ─────────────────────────────────────────
   # Generated once from a host build: the cross-compiled targets can't run
   # their own binary on the build machine.
   extras:
     name: Completions and man page
+    needs: [ci, validate-version]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -93,12 +142,19 @@ jobs:
           name: txwatch-completions-and-man
           path: txwatch-*.tar.gz
 
-  # ── GitHub Release with checksums ──────────────────────────────────────────
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: txwatch-*.tar.gz
+
+  # ── GitHub Release with checksums, SBOM and signatures ─────────────────────
   release:
     name: Publish GitHub Release
-    needs: [build, extras]
+    needs: [ci, validate-version, build, extras]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -108,6 +164,20 @@ jobs:
         working-directory: dist
         run: sha256sum txwatch-* > SHA256SUMS.txt
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign checksums
+        working-directory: dist
+        run: cosign sign-blob --yes --bundle SHA256SUMS.txt.bundle SHA256SUMS.txt
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/txwatch-${{ github.ref_name }}.cdx.json
+
       - uses: softprops/action-gh-release@v3
         with:
           files: dist/*
@@ -116,6 +186,7 @@ jobs:
   # ── Multi-arch Docker image on GHCR ────────────────────────────────────────
   docker:
     name: Publish Docker image
+    needs: [ci, validate-version, build, extras]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -149,7 +220,8 @@ jobs:
           epoch=$(date -u -d "${{ steps.meta.outputs.created }}" +%s)
           echo "epoch=$epoch" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/build-push-action@v7
+      - id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
@@ -160,3 +232,10 @@ jobs:
             TXWATCH_GIT_SHA=${{ steps.buildargs.outputs.sha }}
             SOURCE_DATE_EPOCH=${{ steps.buildargs.outputs.epoch }}
             FEATURES=metrics
+
+      - name: Attest image provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/txwatch
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true

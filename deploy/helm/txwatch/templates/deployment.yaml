@@ -18,7 +18,9 @@ spec:
       labels:
         {{- include "txwatch.selectorLabels" . | nindent 8 }}
       annotations:
+        {{- if not .Values.existingConfigMap }}
         checksum/config: {{ .Values.config | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -27,7 +29,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      # Time for the preStop SIGINT to drain webhooks and save cursors.
+      # Time for SIGTERM to drain webhooks and save cursors.
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
@@ -50,10 +52,10 @@ spec:
             {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- if or .Values.secret.existingSecret .Values.secret.create }}
+          {{- if or .Values.existingSecret .Values.secret.existingSecret .Values.secret.create }}
           envFrom:
             - secretRef:
-                name: {{ include "txwatch.secretName" . }}
+                name: {{ .Values.existingSecret | default (include "txwatch.secretName" .) }}
           {{- end }}
           {{- if .Values.metrics.enabled }}
           ports:
@@ -71,12 +73,6 @@ spec:
             periodSeconds: 15
             failureThreshold: 4
           {{- end }}
-          lifecycle:
-            preStop:
-              exec:
-                # txwatch shuts down gracefully on SIGINT (saving cursors); send
-                # it before the kubelet's SIGTERM until SIGTERM is handled (issue 17).
-                command: ["/bin/sh", "-c", "kill -INT 1; sleep 5"]
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
           resources:
@@ -87,10 +83,13 @@ spec:
               readOnly: true
             - name: data
               mountPath: /data
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: config
           configMap:
-            name: {{ include "txwatch.fullname" . }}
+            name: {{ .Values.existingConfigMap | default (include "txwatch.fullname" .) }}
         - name: data
           {{- if .Values.persistence.enabled }}
           persistentVolumeClaim:
@@ -98,6 +97,9 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
