@@ -8,6 +8,14 @@ poll_interval_seconds = 10
 # Optional: also fail `/readyz` when every webhook destination has been
 # persistently failing delivery. Default: false (readiness only tracks Horizon).
 # readiness_include_webhooks = true
+# Optional: dead-man's-switch heartbeat. When set, TxWatch pings this URL on a
+# fixed interval so an external service (e.g. Healthchecks.io or Better Stack)
+# can alert you if the host, network, or TxWatch itself goes silent. Pings are
+# only sent while the enabled contracts are polling successfully; failed pings
+# are logged and never affect polling. `heartbeat_interval_seconds` defaults to
+# 60 when omitted.
+# heartbeat_url = "https://hc-ping.com/your-uuid-here"
+# heartbeat_interval_seconds = 60
 
 # Optional: mTLS client certificate for webhook delivery. `client_cert` and
 # `client_key` must be set together; `ca_cert` overrides the system trust store.

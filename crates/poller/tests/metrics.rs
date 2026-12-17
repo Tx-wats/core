@@ -390,6 +390,7 @@ async fn all_documented_metric_families_are_emitted() {
         "txwatch_transactions_total",
         "txwatch_transactions_degraded_total",
         "txwatch_alerts_total",
+        "txwatch_alerts_filtered_total",
         "txwatch_consecutive_poll_failures",
         "txwatch_last_successful_poll_timestamp_seconds",
         "txwatch_poll_duration_seconds",
@@ -416,6 +417,100 @@ async fn all_documented_metric_families_are_emitted() {
             "documented family {family} missing from /metrics body:\n{body}"
         );
     }
+}
+
+/// An alert that is filtered out by every destination must not be counted as
+/// sent; it must instead be counted as filtered.
+#[tokio::test]
+async fn alert_filtered_out_by_every_destination_is_not_counted_as_sent() {
+    let horizon = MockServer::start().await;
+    let receiver = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::tx_page(
+            "filtered001",
+            "702",
+            true,
+        )))
+        .up_to_n_times(1)
+        .mount(&horizon)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/transactions/filtered001/operations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    let mut contract = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
+        vec![AlertRule::AnyTransaction],
+    );
+    contract.label = "Filtered Test Contract".into();
+    contract.horizon_base_url_override = Some(horizon.uri());
+    // A severity filter that excludes every alert the rule can produce.
+    contract.severity_filter = Some(vec!["critical".into()]);
+    let cfg = AppConfig {
+        poll_interval_seconds: 5,
+        contracts: vec![contract],
+        cursor_file: None,
+        http_pool_max_idle_per_host: 10,
+        http_tcp_keepalive_secs: 30,
+        http_connection_verbose: None,
+        max_contracts: None,
+        max_pages_per_cycle: None,
+        readiness_policy: Default::default(),
+        ..Default::default()
+    };
+
+    let (_server_tx, server_rx) = watch::channel(false);
+    let addr = txwatch_poller::serve_metrics("127.0.0.1:0".parse().unwrap(), server_rx)
+        .await
+        .expect("start metrics endpoint");
+
+    let (poller_tx, poller_rx) = watch::channel(false);
+    poller_tx.send(true).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        txwatch_poller::run_with_shutdown(cfg, false, poller_rx),
+    )
+    .await
+    .expect("poll cycle should finish")
+    .expect("poller should succeed");
+
+    let body = reqwest::get(format!("http://{addr}/metrics"))
+        .await
+        .expect("scrape /metrics")
+        .text()
+        .await
+        .unwrap();
+    let labels = r#"{contract="Filtered Test Contract",network="testnet"}"#;
+    assert!(
+        body.contains(&format!("txwatch_transactions_total{labels} 1")),
+        "{body}"
+    );
+    // The alert was filtered out by every destination, so it must not be
+    // counted as sent.
+    assert!(
+        !body.contains(&format!("txwatch_alerts_total{labels}")),
+        "filtered alert must not be counted as sent:\n{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            r#"txwatch_alerts_filtered_total{{contract="Filtered Test Contract",network="testnet",rule_type="any_transaction"}} 1"#
+        )),
+        "{body}"
+    );
 }
 
 /// `HEAD` requests must be treated like `GET` (without a body) on all

@@ -400,6 +400,239 @@ pub async fn send_webhook_batch(
     .await
 }
 
+/// Outcome of delivering one alert to a set of destinations.
+///
+/// Issue #643: an alert that every destination's filter rejects is not
+/// "sent". Callers use [`DeliveryOutcome::accepted`] to decide whether to
+/// count the alert in `txwatch_alerts_total` (and whether to log
+/// "sending webhook") or in `txwatch_alerts_filtered_total` instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DeliveryOutcome {
+    /// Number of destinations whose filter accepted the alert.
+    pub accepted: usize,
+    /// Number of destinations whose filter rejected the alert.
+    pub filtered: usize,
+}
+
+impl DeliveryOutcome {
+    /// Whether at least one destination accepted the alert.
+    pub fn any_accepted(&self) -> bool {
+        self.accepted > 0
+    }
+
+    /// Whether every destination rejected the alert (and there was at least
+    /// one destination to reject it).
+    pub fn all_filtered(&self) -> bool {
+        self.accepted == 0 && self.filtered > 0
+    }
+}
+
+/// Whether `destination`'s filter accepts `payload`.
+///
+/// A destination with no filter accepts everything. A destination with a
+/// severity filter accepts only alerts whose severity is in the list; an
+/// alert with no severity is rejected by a severity filter.
+pub fn destination_accepts(destination: &WebhookDestination, payload: &AlertPayload) -> bool {
+    let Some(filter) = destination.filter.as_ref() else {
+        return true;
+    };
+    if filter.severities.is_empty() {
+        return true;
+    }
+    match payload.severity.as_deref() {
+        Some(severity) => filter
+            .severities
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(severity)),
+        None => false,
+    }
+}
+
+/// Split `destinations` into those that accept `payload` and those that
+/// filter it out, preserving order.
+pub fn partition_destinations<'a>(
+    destinations: &'a [WebhookDestination],
+    payload: &AlertPayload,
+) -> (Vec<&'a WebhookDestination>, Vec<&'a WebhookDestination>) {
+    let mut accepted = Vec::new();
+    let mut filtered = Vec::new();
+    for destination in destinations {
+        if destination_accepts(destination, payload) {
+            accepted.push(destination);
+        } else {
+            filtered.push(destination);
+        }
+    }
+    (accepted, filtered)
+}
+
+/// Log the outcome of filtering `payload` against `destinations` and return
+/// the destinations that accepted it.
+///
+/// Issue #643: when no destination accepts the alert, a warning is logged and
+/// "sending webhook" is *not* logged, because nothing will be sent.
+pub fn filter_destinations_for_alert<'a>(
+    destinations: &'a [WebhookDestination],
+    payload: &AlertPayload,
+) -> (Vec<&'a WebhookDestination>, DeliveryOutcome) {
+    let (accepted, filtered) = partition_destinations(destinations, payload);
+    let outcome = DeliveryOutcome {
+        accepted: accepted.len(),
+        filtered: filtered.len(),
+    };
+    if accepted.is_empty() {
+        warn!(
+            contract  = %payload.label,
+            rule_type = %payload.rule_type,
+            rule      = %payload.rule_triggered,
+            tx        = %payload.transaction_hash,
+            filtered  = outcome.filtered,
+            "no destination accepted alert; alert filtered out"
+        );
+    } else {
+        info!(
+            contract  = %payload.label,
+            rule_type = %payload.rule_type,
+            rule      = %payload.rule_triggered,
+            tx        = %payload.transaction_hash,
+            accepted  = outcome.accepted,
+            filtered  = outcome.filtered,
+            "sending webhook"
+        );
+    }
+    (accepted, outcome)
+}
+
+/// Deliver `payload` to every destination in `destinations` that accepts it,
+/// returning how many accepted and how many were filtered out.
+///
+/// Issue #643: filters are applied *before* any logging or sending, so an
+/// alert rejected by every destination is reported as filtered rather than
+/// sent. Per-destination delivery behaviour is unchanged.
+pub async fn deliver_payload(
+    client: &Client,
+    destinations: &[WebhookDestination],
+    payload: &AlertPayload,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryOutcome> {
+    let (accepted, outcome) = filter_destinations_for_alert(destinations, payload);
+    if accepted.is_empty() {
+        return Ok(outcome);
+    }
+
+    let mut shutdown = Some(shutdown);
+    let mut first_err: Option<anyhow::Error> = None;
+    for destination in accepted {
+        let rx = match shutdown.take() {
+            Some(rx) => rx,
+            None => oneshot::channel().1,
+        };
+        if let Err(e) = send_to_destination(client, destination, payload, rx).await {
+            warn!(
+                contract = %payload.label,
+                rule     = %payload.rule_triggered,
+                url      = %destination.url,
+                error    = %e,
+                "destination delivery failed"
+            );
+            if first_err.is_none() {
+                first_err = Some(e);
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(outcome),
+    }
+}
+
+/// Batched variant of [`deliver_payload`]: each destination receives one
+/// `{"alerts": [...]}` POST containing only the alerts its filter accepts.
+///
+/// Issue #643: an alert accepted by no destination is never sent and is
+/// reported as filtered. Returns the number of alerts that had at least one
+/// accepting destination.
+pub async fn deliver_payload_batch(
+    client: &Client,
+    destinations: &[WebhookDestination],
+    payloads: &[AlertPayload],
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryOutcome> {
+    if payloads.is_empty() {
+        return Ok(DeliveryOutcome::default());
+    }
+
+    let mut outcome = DeliveryOutcome::default();
+    let mut per_destination: Vec<Vec<&AlertPayload>> = vec![Vec::new(); destinations.len()];
+    let mut accepted_alerts = 0usize;
+
+    for payload in payloads {
+        let mut any = false;
+        for (index, destination) in destinations.iter().enumerate() {
+            if destination_accepts(destination, payload) {
+                per_destination[index].push(payload);
+                any = true;
+            }
+        }
+        if any {
+            accepted_alerts += 1;
+        } else {
+            warn!(
+                contract  = %payload.label,
+                rule_type = %payload.rule_type,
+                rule      = %payload.rule_triggered,
+                tx        = %payload.transaction_hash,
+                "no destination accepted alert; alert filtered out"
+            );
+        }
+    }
+
+    outcome.accepted = accepted_alerts;
+    outcome.filtered = payloads.len() - accepted_alerts;
+    if accepted_alerts == 0 {
+        return Ok(outcome);
+    }
+
+    info!(
+        alerts   = accepted_alerts,
+        filtered = outcome.filtered,
+        "sending webhook"
+    );
+
+    let mut shutdown = Some(shutdown);
+    let mut first_err: Option<anyhow::Error> = None;
+    for (index, destination) in destinations.iter().enumerate() {
+        let accepted = &per_destination[index];
+        if accepted.is_empty() {
+            continue;
+        }
+        let owned: Vec<AlertPayload> = accepted.iter().map(|p| (*p).clone()).collect();
+        for chunk in owned.chunks(MAX_BATCH_SIZE) {
+            let rx = match shutdown.take() {
+                Some(rx) => rx,
+                None => oneshot::channel().1,
+            };
+            if let Err(e) =
+                send_webhook_batch(client, &destination.url, chunk, destination.secret.as_deref(), rx)
+                    .await
+            {
+                warn!(
+                    url   = %destination.url,
+                    error = %e,
+                    "batched destination delivery failed"
+                );
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(outcome),
+    }
+}
+
 /// POSTs `body` with retries and exponential backoff. `payload` supplies the
 /// rule and transaction identifiers that label the log lines.
 async fn deliver(
@@ -1256,6 +1489,82 @@ mod tests {
             "error should name the destination, got: {}",
             err
         );
+    }
+
+    /// Issue #643: a severity filter that excludes everything must not count
+    /// the alert as sent, and must not log "sending webhook".
+    #[tokio::test]
+    async fn severity_filter_excluding_everything_reports_filtered() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut dest = destination(
+            format!("{}/hook", server.uri()),
+            txwatch_config::WebhookFormat::Txwatch,
+        );
+        dest.filter = Some(txwatch_config::DestinationFilter {
+            severities: vec!["critical".into()],
+        });
+
+        let mut payload = sample_payload();
+        payload.severity = Some("info".into());
+
+        let outcome = deliver_payload(
+            &build_client().unwrap(),
+            &[dest],
+            &payload,
+            dummy_shutdown(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.accepted, 0);
+        assert_eq!(outcome.filtered, 1);
+        assert!(!outcome.any_accepted());
+        assert!(outcome.all_filtered());
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "no request should be sent when every destination filters the alert"
+        );
+    }
+
+    /// Issue #643: a destination whose filter accepts the alert still receives it.
+    #[tokio::test]
+    async fn severity_filter_accepting_alert_delivers_it() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut dest = destination(
+            format!("{}/hook", server.uri()),
+            txwatch_config::WebhookFormat::Txwatch,
+        );
+        dest.filter = Some(txwatch_config::DestinationFilter {
+            severities: vec!["critical".into()],
+        });
+
+        let mut payload = sample_payload();
+        payload.severity = Some("critical".into());
+
+        let outcome = deliver_payload(
+            &build_client().unwrap(),
+            &[dest],
+            &payload,
+            dummy_shutdown(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.accepted, 1);
+        assert_eq!(outcome.filtered, 0);
+        assert!(outcome.any_accepted());
     }
 
     #[tokio::test]

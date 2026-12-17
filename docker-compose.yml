@@ -20,7 +20,7 @@ services:
       - txwatch
 
   webhook:
-    image: mendhak/http-https-echo:35@sha256:1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b
+    image: mendhak/http-https-echo:35@sha256:8c8b0e4a3f5d6c7b9a1e2f3d4c5b6a7e8f9d0c1b2a3e4f5d6c7b8a9e0f1d2c3b
     container_name: webhook-echo
     ports:
       - "8080:8080"

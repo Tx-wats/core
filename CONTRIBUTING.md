@@ -59,6 +59,35 @@ docker compose kill -s HUP txwatch
 docker compose down
 ```
 
+### Updating pinned image digests
+
+Both `docker-compose.yml` and `docker-compose.local.yml` pin images by digest
+(`image: repo/name@sha256:...`). CI runs `docker compose pull` against both
+files, so a digest that does not exist in the registry will fail the build.
+
+To refresh the digests after an upstream image is published:
+
+```bash
+# Pull the image and print its digest
+docker pull ghcr.io/tx-wats/txwatch:latest
+docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/tx-wats/txwatch:latest
+
+# Same for the webhook echo server
+docker pull ghcr.io/tx-wats/webhook-echo:latest
+docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/tx-wats/webhook-echo:latest
+```
+
+Copy the `repo@sha256:...` value into the `image:` field of **both** Compose
+files, then verify locally:
+
+```bash
+docker compose pull
+docker compose -f docker-compose.local.yml pull
+```
+
+Commit the updated Compose files together with a `chore(docker):` commit
+message.
+
 ---
 
 ## Sister repos

@@ -60,8 +60,41 @@ credentials redacted). Use this metric to alert on failing receivers even when
 | `cooldown_summary`            | bool            | no       | `false` | When `true`, the periodic summary line includes, per contract, the rules currently in cooldown and the seconds remaining. Has no effect when `summary_interval_seconds = 0`. |
 | `readiness_policy`            | string          | no       | `"any"` | How `txwatch watch` decides it is ready for its readiness probe: `"any"` (ready as soon as the process is up), `"first_poll"` (ready after every contract has completed one poll cycle) or `"all_healthy"` (ready only when no contract is in a failing streak). |
 | `include`                     | array of strings | no      | unset   | Paths of additional TOML files to merge into this configuration, relative to the including file. Each file is parsed as a partial config; `contracts` are appended and scalar fields in the including file win. Includes are resolved recursively with a depth limit of 8 and cycles are rejected. |
+| `heartbeat_url`               | string          | no       | unset   | URL of a dead-man's-switch service (Healthchecks.io, Better Stack, …) that TxWatch pings while it is healthy. Supports [environment interpolation](#environment-variable-interpolation). See [Heartbeat](#heartbeat). |
+| `heartbeat_interval_seconds`  | u64             | no       | `60`    | How often to send a heartbeat ping (seconds). Must be ≥ 5 and ≤ 3600. Only used when `heartbeat_url` is set. |
 
 Unknown top-level keys are rejected.
+
+### Heartbeat
+
+If the host, the network or TxWatch itself fails, the result is silence, which looks the same as "no alerts".
+A dead-man's-switch service flips that around: it expects a ping on a schedule and alerts you when the pings
+stop. Set `heartbeat_url` to the ping URL your service gives you and TxWatch sends a `GET` request to it every
+`heartbeat_interval_seconds` (default `60`).
+
+- A ping is sent **only while the enabled contracts are polling successfully**. If every enabled contract is
+  failing (or none is enabled), pings stop, so the dead-man's-switch fires — the same signal you would get if
+  TxWatch had crashed.
+- A failed ping (non-2xx response, timeout or connection error) is logged as a warning and counted, but never
+  affects polling: contracts keep being polled and alerts keep being delivered.
+- The ping URL is never logged in full; credentials embedded in it are redacted.
+
+Healthchecks.io example (the ping URL is shown in the check's "Integrations" tab):
+
+```toml
+heartbeat_url              = "https://hc-ping.com/00000000-0000-0000-0000-000000000000"
+heartbeat_interval_seconds = 60   # set the check's period to 60s and grace to ~2x this
+```
+
+Better Stack (Logtail) example (create a Heartbeat monitor and copy its URL):
+
+```toml
+heartbeat_url              = "https://uptime.betterstack.com/api/v1/heartbeat/abc123def456"
+heartbeat_interval_seconds = 60
+```
+
+Keep the service's expected period and grace time comfortably larger than `heartbeat_interval_seconds` so a
+single slow or failed ping does not page you.
 
 ### State file
 
@@ -951,6 +984,7 @@ such as webhook tokens stay out of the config file:
 - `soroban_rpc_url`
 - custom network `horizon_url`, `explorer_url`, `passphrase`, `rpc_url`
 - `cursor_file`
+- `heartbeat_url`
 
 | Syntax              | Result |
 |---------------------|--------|
@@ -997,7 +1031,9 @@ Rust doc comments it is derived from), then run `gen-config-docs`; do not edit t
 ## Full example
 
 ```toml
-poll_interval_seconds = 10
+poll_interval_seconds      = 10
+heartbeat_url              = "https://hc-ping.com/00000000-0000-0000-0000-000000000000"
+heartbeat_interval_seconds = 60
 
 [[contracts]]
 label       = "My Escrow Contract"

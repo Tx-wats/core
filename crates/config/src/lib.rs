@@ -37,6 +37,11 @@ const MAX_HTTP_POOL_MAX_IDLE_PER_HOST: usize = 100;
 pub const DEFAULT_HTTP_TCP_KEEPALIVE_SECS: u64 = 30;
 const MAX_HTTP_TCP_KEEPALIVE_SECS: u64 = 7200;
 
+/// Default interval between dead-man's-switch heartbeats, in seconds.
+pub const DEFAULT_HEARTBEAT_INTERVAL_SECONDS: u64 = 60;
+const MIN_HEARTBEAT_INTERVAL_SECONDS: u64 = 5;
+const MAX_HEARTBEAT_INTERVAL_SECONDS: u64 = 86_400;
+
 /// Default number of contracts polled concurrently by `watch --once`.
 pub const DEFAULT_CONCURRENCY: usize = 8;
 /// Upper bound for the configured poll concurrency.
@@ -3677,6 +3682,72 @@ mod tests {
     }
 
     #[test]
+    // ── #645: dead-man's-switch heartbeat ────────────────────────────────────
+
+    #[test]
+    fn heartbeat_defaults_when_omitted() {
+        let mut cfg: AppConfig = toml::from_str(MINIMAL_TOML).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.heartbeat_url, None);
+        assert_eq!(cfg.heartbeat_interval_seconds, None);
+        assert_eq!(
+            cfg.effective_heartbeat_interval_seconds(),
+            DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+        );
+    }
+
+    #[test]
+    fn heartbeat_url_and_interval_parse() {
+        let raw = format!(
+            "heartbeat_url = \"https://hc-ping.com/abc\"\nheartbeat_interval_seconds = 30\n{}",
+            MINIMAL_TOML
+        );
+        let mut cfg: AppConfig = toml::from_str(&raw).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.heartbeat_url.as_deref(), Some("https://hc-ping.com/abc"));
+        assert_eq!(cfg.heartbeat_interval_seconds, Some(30));
+        assert_eq!(cfg.effective_heartbeat_interval_seconds(), 30);
+    }
+
+    #[test]
+    fn rejects_invalid_heartbeat_url() {
+        for bad in ["ftp://hc-ping.com/abc", "not a url", "https://"] {
+            let mut cfg: AppConfig = toml::from_str(MINIMAL_TOML).unwrap();
+            cfg.heartbeat_url = Some(bad.into());
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("heartbeat_url"),
+                "val={}: {}",
+                bad,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_heartbeat_interval_out_of_bounds() {
+        for bad in [0, MIN_HEARTBEAT_INTERVAL_SECONDS - 1, MAX_HEARTBEAT_INTERVAL_SECONDS + 1] {
+            let mut cfg: AppConfig = toml::from_str(MINIMAL_TOML).unwrap();
+            cfg.heartbeat_url = Some("https://hc-ping.com/abc".into());
+            cfg.heartbeat_interval_seconds = Some(bad);
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("heartbeat_interval_seconds"),
+                "val={}: {}",
+                bad,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn heartbeat_interval_without_url_is_allowed() {
+        let mut cfg: AppConfig = toml::from_str(MINIMAL_TOML).unwrap();
+        cfg.heartbeat_interval_seconds = Some(30);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
     fn network_urls() {
         assert!(Network::Mainnet
             .horizon_base_url()
@@ -6373,5 +6444,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.concurrency, None);
         assert_eq!(cfg.state_file, None);
+        assert_eq!(cfg.heartbeat_url, None);
+        assert_eq!(cfg.heartbeat_interval_seconds, None);
     }
 }

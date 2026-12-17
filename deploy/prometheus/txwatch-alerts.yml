@@ -52,3 +52,16 @@ groups:
           severity: info
         annotations:
           summary: "Horizon p95 latency on {{ $labels.network }} is above 5s"
+
+      - alert: TxWatchRpcErrorRate
+        expr: |
+          sum by (network, endpoint) (rate(txwatch_rpc_request_duration_seconds_count{outcome="error"}[10m]))
+            /
+          clamp_min(sum by (network, endpoint) (rate(txwatch_rpc_request_duration_seconds_count[10m])), 1e-9)
+            > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Over 10% of Soroban RPC {{ $labels.endpoint }} requests on {{ $labels.network }} are failing"
+          description: "{{ $value | humanizePercentage }} of RPC {{ $labels.endpoint }} requests failed over the last 10 minutes. Check Soroban RPC reachability and health."

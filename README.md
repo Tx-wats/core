@@ -158,6 +158,36 @@ services:
 To watch contracts on a local standalone network, `docker compose -f docker-compose.local.yml up`
 starts `stellar/quickstart --local` together with TxWatch using [`config/local.toml`](config/local.toml).
 
+### Updating pinned image digests
+
+Both `docker-compose.yml` and `docker-compose.local.yml` pin images by digest
+(`image: repo@sha256:…`). A digest that does not exist in the registry makes
+`docker compose up` fail before any container starts, so the pins must be
+refreshed whenever an upstream image is updated.
+
+Look up the current repo digest for an image tag:
+
+```bash
+# Option 1: buildx (no pull required)
+docker buildx imagetools inspect stellar/quickstart:testing --format '{{json .Manifest.Digest}}'
+
+# Option 2: pull and read the RepoDigests line
+docker pull stellar/quickstart:testing
+docker image inspect stellar/quickstart:testing --format '{{index .RepoDigests 0}}'
+```
+
+The second command prints `stellar/quickstart@sha256:<digest>`; copy the
+`sha256:…` part into the `image:` field of the Compose file(s). Repeat for every
+pinned image, then verify the pins resolve:
+
+```bash
+docker compose pull
+docker compose -f docker-compose.local.yml pull
+```
+
+CI runs `docker compose pull` on every change, so a stale or placeholder digest
+fails the build instead of failing on a developer's machine.
+
 For Kubernetes, a Helm chart lives in [`deploy/helm/txwatch`](deploy/helm/txwatch); see [docs/kubernetes.md](docs/kubernetes.md).
 
 For local development with webhook testing, see [Local Development with Docker Compose](#local-development-with-docker-compose) in [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -434,6 +464,46 @@ Ready-made alerting rules for TxWatch's own health (stale polls, consecutive pol
 webhook failure rate) are in [`deploy/prometheus/txwatch-alerts.yml`](deploy/prometheus/txwatch-alerts.yml)
 and a Grafana dashboard is in [`deploy/grafana/txwatch.json`](deploy/grafana/txwatch.json).
 
+### Dead-man's-switch heartbeat
+
+If the host, the network or TxWatch itself fails, the result is silence — which looks
+the same as "no alerts". For teams that don't run Prometheus, TxWatch can ping an
+external dead-man's-switch service while it is healthy.
+
+Configure it at the top level of `txwatch.toml`:
+
+```toml
+heartbeat_url = "https://hc-ping.com/00000000-0000-0000-0000-000000000000"
+heartbeat_interval_seconds = 60
+```
+
+- `heartbeat_url` — URL pinged with an HTTP `GET` (or `POST`, depending on the service).
+  Omit it to disable heartbeats.
+- `heartbeat_interval_seconds` — how often to ping while healthy. Defaults to `60`.
+
+A ping is sent only while the enabled contracts are polling successfully: if every
+enabled contract's last poll failed (or no poll has succeeded yet), the ping is skipped
+so the external service notices the silence and alerts you. Failed pings are logged and
+counted, but never affect polling or alert delivery.
+
+**Healthchecks.io** — create a check, copy its ping URL, and set the period to match
+`heartbeat_interval_seconds` (plus a grace period):
+
+```toml
+heartbeat_url = "https://hc-ping.com/1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d"
+heartbeat_interval_seconds = 60
+```
+
+**Better Stack (Logtail) Uptime** — create a Heartbeat monitor, copy its URL, and set the
+expected period to match:
+
+```toml
+heartbeat_url = "https://uptime.betterstack.com/api/v1/heartbeat/abc123def456"
+heartbeat_interval_seconds = 60
+```
+
+Any service that accepts a plain HTTP request on a URL works the same way.
+
 ---
 
 ## How a transaction flows through TxWatch
@@ -517,3 +587,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 - #287: A Debug Log Message Contains a Long Run of Embedded Spaces
 <!-- handsoff-issue-290 -->
 - #290: `SorobanEventStreamer` "Stream" Mode Calls a Non-Existent Endpoint and Hangs
+
+<!-- handsoff-issue-645 -->
+- #645: Heartbeat pings are skipped when no enabled contracts are configured
+<!-- handsoff-issue-646 -->
+- #646: Compose image digests must be refreshed manually when upstream tags move

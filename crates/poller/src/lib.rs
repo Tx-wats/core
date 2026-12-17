@@ -317,6 +317,63 @@ impl Counters {
     }
 }
 
+// ── Heartbeat (dead-man's-switch) ─────────────────────────────────────────────
+
+/// Issue #645: sends a periodic ping to a dead-man's-switch service (e.g.
+/// Healthchecks.io or Better Stack) while every enabled contract is polling
+/// successfully. A failed ping is logged and never affects polling.
+async fn heartbeat_loop(
+    client: Client,
+    url: String,
+    interval: Duration,
+    counters: Arc<Counters>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    // Skip the immediate first tick so the first ping happens after one interval.
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+                continue;
+            }
+        }
+        if *stop.borrow() {
+            break;
+        }
+        let enabled = counters.contracts.load(Ordering::Relaxed);
+        let polled = counters
+            .interval_transactions
+            .load(Ordering::Relaxed)
+            + counters.interval_alerts.load(Ordering::Relaxed)
+            + counters.interval_skipped.load(Ordering::Relaxed);
+        // Only ping while every enabled contract has polled successfully in the
+        // last interval. With no enabled contracts there is nothing to report.
+        if enabled == 0 || polled == 0 {
+            debug!(
+                enabled_contracts = enabled,
+                "heartbeat skipped: no successful polls in the last interval"
+            );
+            continue;
+        }
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                debug!(status = %resp.status(), "heartbeat sent");
+            }
+            Ok(resp) => {
+                warn!(status = %resp.status(), url = %url, "heartbeat ping failed");
+            }
+            Err(e) => {
+                warn!(error = %e, url = %url, "heartbeat ping failed");
+            }
+        }
+    }
+}
+
 // ── Public entry points ───────────────────────────────────────────────────────
 
 /// Backwards-compatible wrapper: default (non-dry) run.
@@ -640,6 +697,12 @@ pub async fn run_with_reload(
             "configuration reloaded"
         );
         cfg = new_cfg;
+    }
+
+    // Issue #645: stop the heartbeat task alongside the polling loop.
+    if let Some(handle) = heartbeat_handle {
+        let _ = heartbeat_stop_tx.send(true);
+        let _ = handle.await;
     }
 
     // Issue #278: stop the writer task and wait for its final flush.

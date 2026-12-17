@@ -351,6 +351,28 @@ jobs:
             --exclude 'friendbot\.stellar\.org'
             './**/*.md'
 
+  # ── Compose files ───────────────────────────────────────────────────────────
+  # Issue #646: both compose files pin image digests. If a digest is a
+  # placeholder or otherwise not present in the registry, `docker compose up`
+  # (the documented local dev path) fails before any container starts, so pull
+  # every service here to catch it in CI.
+  compose-pull:
+    name: Compose files pull
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate compose files
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.local.yml config --quiet
+
+      - name: Pull images pinned in docker-compose.yml
+        run: docker compose -f docker-compose.yml pull
+
+      - name: Pull images pinned in docker-compose.local.yml
+        run: docker compose -f docker-compose.local.yml pull
+
   # ── Docker image ────────────────────────────────────────────────────────────
   docker:
     name: Docker image

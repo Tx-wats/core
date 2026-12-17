@@ -4,12 +4,14 @@
 //! - `txwatch_transactions_total{contract,network}`      — transactions processed
 //! - `txwatch_alerts_total{contract,network}`            — alert payloads sent (rules matched)
 //! - `txwatch_alerts_suppressed_total{contract,network,rule_type}` — rule matches dropped by a cooldown
+//! - `txwatch_alerts_filtered_total{contract,network,rule_type}` — rule matches dropped because no destination's filter accepted them
 //! - `txwatch_transactions_skipped_total{contract,network}` — transactions dropped because they could not be enriched
 //! - `txwatch_transactions_degraded_total{contract,network}` — transactions evaluated without operation details (enrichment failed after retries)
 //! - `txwatch_webhook_failures_total{contract,network}`  — permanent webhook delivery failures
 //! - `txwatch_event_fetch_failures_total{contract,reason}` — event fetches that failed or were unavailable
 //! - `txwatch_horizon_request_duration_seconds{network}` — Horizon request latency
 //! - `txwatch_horizon_rate_limited_total{network}` — Horizon 429 (rate limited) responses
+//! - `txwatch_rpc_request_duration_seconds{endpoint,outcome}` — Soroban RPC request latency, by endpoint (e.g. `getEvents`, `operations`) and outcome (`success`/`error`)
 //! - `txwatch_webhook_deliveries_total{contract,format,destination,outcome}` — webhook deliveries;
 //!   `destination` is the destination's index in the contract's list, never its URL
 //! - `txwatch_webhook_delivery_duration_seconds{format,outcome}` — webhook delivery latency (incl. retries)
@@ -127,6 +129,18 @@ fn alerts_suppressed_total() -> &'static IntCounterVec {
     })
 }
 
+fn alerts_filtered_total() -> &'static IntCounterVec {
+    static C: OnceLock<IntCounterVec> = OnceLock::new();
+    C.get_or_init(|| {
+        register_int_counter_vec!(
+            "txwatch_alerts_filtered_total",
+            "Total rule matches dropped because no destination's filter accepted them, per watched contract and rule type",
+            &["contract", "network", "rule_type"]
+        )
+        .expect("register txwatch_alerts_filtered_total")
+    })
+}
+
 fn webhook_failures_total() -> &'static IntCounterVec {
     static C: OnceLock<IntCounterVec> = OnceLock::new();
     C.get_or_init(|| {
@@ -172,6 +186,18 @@ fn horizon_request_duration() -> &'static HistogramVec {
             &["network"]
         )
         .expect("register txwatch_horizon_request_duration_seconds")
+    })
+}
+
+fn rpc_request_duration() -> &'static HistogramVec {
+    static H: OnceLock<HistogramVec> = OnceLock::new();
+    H.get_or_init(|| {
+        register_histogram_vec!(
+            "txwatch_rpc_request_duration_seconds",
+            "Duration of Soroban RPC requests, per endpoint and outcome",
+            &["endpoint", "outcome"]
+        )
+        .expect("register txwatch_rpc_request_duration_seconds")
     })
 }
 
@@ -310,6 +336,13 @@ pub fn inc_alerts_suppressed(contract: &str, network: &str, rule_type: &str) {
         .inc();
 }
 
+/// Increment `txwatch_alerts_filtered_total` for a contract's rule type by 1.
+pub fn inc_alerts_filtered(contract: &str, network: &str, rule_type: &str) {
+    alerts_filtered_total()
+        .with_label_values(&[contract, network, rule_type])
+        .inc();
+}
+
 /// Increment `txwatch_webhook_failures_total` for a contract by 1.
 pub fn inc_webhook_failures(contract: &str, network: &str) {
     webhook_failures_total()
@@ -339,6 +372,16 @@ pub fn inc_event_fetch_failure(contract: &str, reason: &str) {
 pub fn observe_horizon_request(network: &str, seconds: f64) {
     horizon_request_duration()
         .with_label_values(&[network])
+        .observe(seconds);
+}
+
+/// Record how long a Soroban RPC request to `endpoint` took and whether it
+/// succeeded. `endpoint` is a short, low-cardinality tag such as `"getEvents"`
+/// or `"operations"`; `success` selects the `success`/`error` outcome label.
+pub fn observe_rpc_request(endpoint: &str, success: bool, seconds: f64) {
+    let outcome = if success { "success" } else { "error" };
+    rpc_request_duration()
+        .with_label_values(&[endpoint, outcome])
         .observe(seconds);
 }
 
