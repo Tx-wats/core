@@ -503,3 +503,400 @@ fn muxed_address_bad_checksum_is_rejected() {
     txwatch_config::validate_stellar_address(bad)
         .expect_err("muxed address with bad checksum should be rejected");
 }
+
+fn unique_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "txwatch-config-it-{}-{}-{}",
+        std::process::id(),
+        tag,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+#[test]
+fn cursor_and_state_files_resolve_relative_to_config_file() {
+    let dir = unique_temp_dir("state-paths");
+    let cfg_dir = dir.join("conf");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("txwatch.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+poll_interval_seconds = 10
+cursor_file = "state/cursor.json"
+state_file = "state/state.json"
+"#,
+    )
+    .unwrap();
+
+    let cfg = AppConfig::from_file(&cfg_path).expect("config should parse");
+    let cursor = cfg.resolved_cursor_file().expect("cursor path resolved");
+    let state = cfg.resolved_state_file().expect("state path resolved");
+
+    assert_eq!(cursor, cfg_dir.join("state/cursor.json"));
+    assert_eq!(state, cfg_dir.join("state/state.json"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_cwd_relative_state_file_emits_warning() {
+    let dir = unique_temp_dir("state-legacy-warn");
+    let cfg_dir = dir.join("conf");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("txwatch.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+poll_interval_seconds = 10
+state_file = "legacy-state.json"
+"#,
+    )
+    .unwrap();
+
+    // Simulate a file left behind at the old CWD-relative location.
+    let legacy = dir.join("legacy-state.json");
+    std::fs::write(&legacy, "{}").unwrap();
+
+    let cfg = AppConfig::from_file(&cfg_path).expect("config should parse");
+    let warnings = cfg.legacy_state_path_warnings(&dir);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("legacy-state.json")),
+        "expected a warning about the legacy state file, got: {:?}",
+        warnings
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_network_names_must_be_unique() {
+    let dir = unique_temp_dir("custom-net-dup");
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+poll_interval_seconds = 10
+
+[[networks.custom]]
+name = "staging"
+horizon_base_url = "https://horizon.staging.example.com"
+
+[[networks.custom]]
+name = "staging"
+horizon_base_url = "https://horizon.staging2.example.com"
+"#,
+    )
+    .unwrap();
+
+    let err = AppConfig::from_file(&cfg_path).expect_err("duplicate custom network names should fail");
+    assert!(
+        err.to_string().to_lowercase().contains("staging"),
+        "expected duplicate name error, got: {}",
+        err
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_network_name_cannot_shadow_builtin() {
+    let dir = unique_temp_dir("custom-net-shadow");
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+poll_interval_seconds = 10
+
+[[networks.custom]]
+name = "testnet"
+horizon_base_url = "https://horizon.example.com"
+"#,
+    )
+    .unwrap();
+
+    let err = AppConfig::from_file(&cfg_path).expect_err("shadowing a built-in network should fail");
+    assert!(
+        err.to_string().to_lowercase().contains("testnet"),
+        "expected shadowing error, got: {}",
+        err
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn custom_network_name_is_used_as_display_name() {
+    let dir = unique_temp_dir("custom-net-display");
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+poll_interval_seconds = 10
+
+[[networks.custom]]
+name = "staging"
+horizon_base_url = "https://horizon.staging.example.com"
+
+[[contracts]]
+name = "token"
+network = "staging"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+"#,
+    )
+    .unwrap();
+
+    let cfg = AppConfig::from_file(&cfg_path).expect("named custom network should parse");
+    assert_eq!(cfg.contracts[0].network.display_name(), "staging");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secret_file_trims_single_trailing_newline() {
+    let dir = unique_temp_dir("secret-trim");
+    let secret_path = dir.join("webhook.secret");
+    std::fs::write(&secret_path, "s3cr3t-value\n").unwrap();
+
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+secret_file = "{}"
+"#,
+            secret_path.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg = AppConfig::from_file(&cfg_path).expect("secret_file config should parse");
+    assert_eq!(cfg.contracts[0].secret.as_deref(), Some("s3cr3t-value"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secret_file_rejects_empty_file() {
+    let dir = unique_temp_dir("secret-empty");
+    let secret_path = dir.join("webhook.secret");
+    std::fs::write(&secret_path, "\n").unwrap();
+
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+secret_file = "{}"
+"#,
+            secret_path.display()
+        ),
+    )
+    .unwrap();
+
+    let err = AppConfig::from_file(&cfg_path).expect_err("empty secret file should be rejected");
+    assert!(
+        err.to_string().to_lowercase().contains("empty"),
+        "expected empty-file error, got: {}",
+        err
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secret_file_is_reread_on_reload() {
+    let dir = unique_temp_dir("secret-reload");
+    let secret_path = dir.join("webhook.secret");
+    std::fs::write(&secret_path, "first\n").unwrap();
+
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+secret_file = "{}"
+"#,
+            secret_path.display()
+        ),
+    )
+    .unwrap();
+
+    let first = AppConfig::from_file(&cfg_path).expect("first load");
+    assert_eq!(first.contracts[0].secret.as_deref(), Some("first"));
+
+    std::fs::write(&secret_path, "second\n").unwrap();
+    let second = AppConfig::from_file(&cfg_path).expect("reload");
+    assert_eq!(second.contracts[0].secret.as_deref(), Some("second"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secret_file_errors_do_not_leak_contents() {
+    let dir = unique_temp_dir("secret-redact");
+    let secret_path = dir.join("webhook.secret");
+    std::fs::write(&secret_path, "super-sensitive-token\n").unwrap();
+
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+secret_file = "{}"
+secret = "inline-secret"
+"#,
+            secret_path.display()
+        ),
+    )
+    .unwrap();
+
+    let err = AppConfig::from_file(&cfg_path).expect_err("conflicting secret sources should fail");
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("super-sensitive-token"),
+        "error must not leak secret file contents, got: {}",
+        msg
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn defaults_block_applies_to_contracts() {
+    let dir = unique_temp_dir("defaults-basic");
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+poll_interval_seconds = 10
+
+[defaults]
+network = "testnet"
+webhook_url = "https://example.com/default"
+
+[[contracts]]
+name = "token"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+"#,
+    )
+    .unwrap();
+
+    let cfg = AppConfig::from_file(&cfg_path).expect("defaults config should parse");
+    assert_eq!(cfg.contracts[0].network.as_str(), "testnet");
+    assert_eq!(
+        cfg.contracts[0].webhook_url.as_deref(),
+        Some("https://example.com/default")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn defaults_rules_are_replaced_not_appended() {
+    let dir = unique_temp_dir("defaults-rules");
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+poll_interval_seconds = 10
+
+[defaults]
+network = "testnet"
+webhook_url = "https://example.com/default"
+
+[[defaults.rules]]
+type = "AnyTransaction"
+
+[[contracts]]
+name = "token"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+
+[[contracts.rules]]
+type = "contract_upgraded"
+"#,
+    )
+    .unwrap();
+
+    let cfg = AppConfig::from_file(&cfg_path).expect("defaults rules config should parse");
+    assert_eq!(
+        cfg.contracts[0].rules.len(),
+        1,
+        "contract rules should replace defaults rules"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn defaults_apply_to_contracts_from_included_files() {
+    let dir = unique_temp_dir("defaults-include");
+    let contracts_d = dir.join("contracts.d");
+    std::fs::create_dir_all(&contracts_d).unwrap();
+
+    let root_toml = dir.join("txwatch.toml");
+    std::fs::write(
+        &root_toml,
+        r#"
+poll_interval_seconds = 10
+include = ["contracts.d/*.toml"]
+
+[defaults]
+network = "testnet"
+webhook_url = "https://example.com/default"
+"#,
+    )
+    .unwrap();
+
+    let inc = contracts_d.join("token.toml");
+    std::fs::write(
+        &inc,
+        r#"
+[[contracts]]
+name = "token"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+"#,
+    )
+    .unwrap();
+
+    let cfg = AppConfig::from_file(&root_toml).expect("defaults with include should parse");
+    assert_eq!(cfg.contracts.len(), 1);
+    assert_eq!(cfg.contracts[0].network.as_str(), "testnet");
+    assert_eq!(
+        cfg.contracts[0].webhook_url.as_deref(),
+        Some("https://example.com/default")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

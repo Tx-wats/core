@@ -9,6 +9,36 @@ poll_interval_seconds = 10
 # persistently failing delivery. Default: false (readiness only tracks Horizon).
 # readiness_include_webhooks = true
 
+# Optional: contract-level defaults applied to every [[contracts]] entry.
+# Any contract-level field (network, webhook_url, webhook_secret, format, ...)
+# may be set here; a contract that sets the same field overrides the default.
+# Lists such as `rules` are REPLACED, not appended: if a contract defines its
+# own `rules`, the default rules are ignored entirely for that contract.
+# Defaults are applied before `include`d files are merged, so a contract in an
+# included file inherits the same defaults.
+#
+# [defaults]
+# network     = "testnet"
+# webhook_url = "https://hooks.example.com/default-webhook"
+#   [[defaults.rules]]
+#   type = "TransactionFailed"
+
+# Optional: named custom networks. `name` is optional but recommended: it is
+# used in payloads, logs and metric labels so receivers can tell private
+# networks apart. Names must be unique and must not shadow built-in networks
+# (mainnet / testnet / futurenet). The name is never used in cursor keys.
+#
+# [[networks]]
+# name        = "staging"
+# horizon_url = "https://horizon.staging.example.com"
+# passphrase  = "Staging SDF Network ; September 2015"
+#
+# [[networks]]
+# name        = "local"
+# horizon_url = "http://localhost:8000"
+# passphrase  = "Standalone Network ; February 2017"
+=======
+
 # Optional: mTLS client certificate for webhook delivery. `client_cert` and
 # `client_key` must be set together; `ca_cert` overrides the system trust store.
 # Paths are validated (PEM parsed) at config load. Keep the key file private
@@ -25,6 +55,15 @@ contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/my-webhook"
 # webhook_secret = "my-secret-token"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header
+# Prefer reading secrets from a file (Docker secrets, systemd credentials,
+# Vault agent). One trailing newline is trimmed; empty files are rejected and
+# file contents are never printed in errors. Files are re-read on reload.
+# webhook_secret_file = "/run/secrets/txwatch_webhook_secret"
+# routing_key_file    = "/run/secrets/txwatch_routing_key"
+# Shorthand equivalents:
+# secret_file      = "/run/secrets/txwatch_webhook_secret"
+# routing_key_file = "/run/secrets/txwatch_routing_key"
+=======
 
   [[contracts.rules]]
   type          = "LargeTransfer"

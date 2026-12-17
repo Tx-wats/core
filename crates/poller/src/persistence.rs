@@ -175,6 +175,9 @@ pub fn prune_state(cfg: &AppConfig, mut doc: StateDocument) -> StateDocument {
     let mut valid_rule_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
     for contract in &cfg.contracts {
         // Issue #375: state is keyed by cursor key, as the writer stores it.
+        // Issue #604: cursor keys are derived from the network id, never from
+        // a custom network's display `name`, so renaming a custom network does
+        // not orphan its persisted cursors.
         valid_contracts.insert(contract.cursor_key());
         for rule in &contract.rules {
             valid_rule_hashes.insert(txwatch_rules::rule_identity(rule));
@@ -350,6 +353,11 @@ impl StateWriter {
 
 /// The file the state document is read from and written to: `state_file`,
 /// falling back to `cursor_file`. Loading and writing must agree on this.
+///
+/// Issue #603: the config layer resolves both paths relative to the config
+/// file, so the values here are already absolute (or explicitly relative to
+/// the working directory when the user wrote them that way). No further
+/// resolution happens in this module.
 pub fn state_path(cfg: &AppConfig) -> Option<&str> {
     cfg.state_file.as_deref().or(cfg.cursor_file.as_deref())
 }

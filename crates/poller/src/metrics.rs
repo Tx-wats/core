@@ -1,6 +1,8 @@
 //! Prometheus metrics for TxWatch (enabled with the `metrics` feature flag).
 //!
-//! Exposes, labelled by `contract` (label) and `network` where noted:
+//! Exposes, labelled by `contract` (label) and `network` where noted. The
+//! `network` label is the network's display name: a custom network's
+//! configured `name` when set, otherwise `custom` (or the built-in id).
 //! - `txwatch_transactions_total{contract,network}`      — transactions processed
 //! - `txwatch_alerts_total{contract,network}`            — alert payloads sent (rules matched)
 //! - `txwatch_alerts_suppressed_total{contract,network,rule_type}` — rule matches dropped by a cooldown
@@ -377,6 +379,9 @@ pub fn set_ledger_lag(contract: &str, network: &str, lag: u64) {
 
 /// Delete the per-contract gauges of a contract that is no longer polled, so
 /// freshness alerts stop firing for it.
+///
+/// `network` must be the same display name used when the series were created
+/// (see [`network_label`]).
 pub fn remove_contract(contract: &str, network: &str) {
     for gauge in [
         last_successful_poll(),
@@ -414,6 +419,9 @@ pub fn remove_contract(contract: &str, network: &str) {
 
 /// Record a successful poll of a contract: freshness timestamp and reset
 /// failure streak.
+///
+/// `network` must be the same display name used when the series were created
+/// (see [`network_label`]).
 pub fn record_poll_success(contract: &str, network: &str) {
     last_successful_poll()
         .with_label_values(&[contract, network])
@@ -424,10 +432,29 @@ pub fn record_poll_success(contract: &str, network: &str) {
 }
 
 /// Record a failed poll of a contract.
+///
+/// `network` must be the same display name used when the series were created
+/// (see [`network_label`]).
 pub fn record_poll_failure(contract: &str, network: &str) {
     consecutive_poll_failures()
         .with_label_values(&[contract, network])
         .inc();
+}
+
+/// The `network` label to use for a network's metrics and readiness entries.
+///
+/// Custom networks carry an optional configured `name`; when present it is
+/// used so two private networks in one config stay distinguishable. Unnamed
+/// custom networks fall back to `"custom"`, and built-in networks use their
+/// own id. Cursor/state keys are unaffected: they stay on the network id.
+pub fn network_label(network: &txwatch_config::Network) -> String {
+    match network {
+        txwatch_config::Network::Custom(custom) => custom
+            .name
+            .clone()
+            .unwrap_or_else(|| "custom".to_string()),
+        other => other.id().to_string(),
+    }
 }
 
 // ── Readiness ─────────────────────────────────────────────────────────────────
@@ -469,6 +496,9 @@ pub fn set_readiness_policy(policy: ReadinessPolicy) {
 
 /// Start tracking a polled contract's readiness against its effective poll
 /// interval. Re-registering keeps its last success and updates the interval.
+///
+/// `network` must be the same display name used for the contract's metric
+/// series (see [`network_label`]), so readiness and gauges stay in step.
 pub fn register_contract(contract: &str, network: &str, interval_secs: u64) {
     lock_readiness()
         .contracts
@@ -481,6 +511,9 @@ pub fn register_contract(contract: &str, network: &str, interval_secs: u64) {
 }
 
 /// Record that a contract poll just succeeded (for readiness).
+///
+/// `network` must be the same display name used for the contract's metric
+/// series (see [`network_label`]).
 pub fn mark_poll_success(contract: &str, network: &str, interval_secs: u64) {
     lock_readiness().contracts.insert(
         (contract.to_owned(), network.to_owned()),
@@ -695,5 +728,22 @@ mod tests {
     #[test]
     fn no_contracts_is_not_ready() {
         assert!(!evaluate(ReadinessPolicy::Any, [], 10_000));
+    }
+
+    #[test]
+    fn custom_network_label_uses_name_or_fallback() {
+        let named = txwatch_config::Network::Custom(txwatch_config::CustomNetwork {
+            name: Some("staging".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(network_label(&named), "staging");
+
+        let unnamed = txwatch_config::Network::Custom(txwatch_config::CustomNetwork::default());
+        assert_eq!(network_label(&unnamed), "custom");
+
+        assert_eq!(
+            network_label(&txwatch_config::Network::Testnet),
+            "testnet"
+        );
     }
 }

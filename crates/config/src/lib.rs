@@ -96,6 +96,12 @@ pub enum Network {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CustomNetwork {
+    /// Optional unique name for this custom network, used in payloads, logs
+    /// and metric labels so two private networks can be told apart. Must be
+    /// unique across the config and must not shadow `mainnet`, `testnet` or
+    /// `futurenet`. Not used in cursor keys.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Horizon base URL, e.g. `http://localhost:8000` for stellar/quickstart.
     pub horizon_url: String,
     /// Optional block-explorer base URL; transaction links are `<explorer_url>/tx/<hash>`.
@@ -202,12 +208,14 @@ impl Network {
     }
 
     /// Network name used in logs and the `network` field of alert payloads.
-    pub fn as_str(&self) -> &'static str {
+    /// Custom networks use their configured `name` when present, otherwise
+    /// `"custom"`.
+    pub fn as_str(&self) -> &str {
         match self {
             Network::Mainnet => "mainnet",
             Network::Testnet => "testnet",
             Network::Futurenet => "futurenet",
-            Network::Custom(_) => "custom",
+            Network::Custom(custom) => custom.name.as_deref().unwrap_or("custom"),
         }
     }
 
@@ -224,12 +232,12 @@ impl Network {
     }
 
     /// Human-readable display name shown in logs and CLI output.
-    pub fn display_name(&self) -> &'static str {
+    pub fn display_name(&self) -> &str {
         match self {
             Network::Mainnet => "Stellar Mainnet",
             Network::Testnet => "Stellar Testnet",
             Network::Futurenet => "Stellar Futurenet",
-            Network::Custom(_) => "Custom Network",
+            Network::Custom(custom) => custom.name.as_deref().unwrap_or("Custom Network"),
         }
     }
 
@@ -2548,7 +2556,8 @@ pub struct AppConfig {
     /// Optional path to a JSON file used to persist the cursor map across restarts.
     /// When set, the poller will load cursors from this file on startup and write
     /// the updated cursor map after each poll cycle. If absent, cursors default
-    /// to the Horizon keyword `now` and are not persisted.
+    /// to the Horizon keyword `now` and are not persisted. Relative paths resolve
+    /// against the directory of the config file.
     #[serde(default)]
     pub cursor_file: Option<String>,
     /// Maximum number of idle connections per host in the HTTP connection pool.
@@ -2581,9 +2590,16 @@ pub struct AppConfig {
     #[serde(default)]
     pub concurrency: Option<usize>,
     /// Optional path to a JSON file used to persist state (cursors, cooldowns,
-    /// no-activity tracking) across restarts.
+    /// no-activity tracking) across restarts. Relative paths resolve against
+    /// the directory of the config file.
     #[serde(default)]
     pub state_file: Option<String>,
+    /// Optional `[defaults]` table of contract-level fields merged into every
+    /// contract that does not override them. Scalars are overridden by the
+    /// contract; lists such as `rules` are replaced by the contract's list
+    /// unless `append_rules = true` is set in the contract.
+    #[serde(default)]
+    pub defaults: Option<ContractDefaults>,
     /// How `/readyz` combines per-contract health: `"all"` (default), `"any"`,
     /// or a percentage of enabled contracts such as `"80%"`. A contract is
     /// healthy when it polled successfully within 2 × its effective
@@ -2632,6 +2648,7 @@ impl Default for AppConfig {
             max_pages_per_cycle: None,
             concurrency: None,
             state_file: None,
+            defaults: None,
             include: Vec::new(),
             loaded_files: Vec::new(),
             include_matches: Vec::new(),
@@ -2639,6 +2656,40 @@ impl Default for AppConfig {
             readiness_policy: ReadinessPolicy::default(),
         }
     }
+}
+
+/// Contract-level fields that can be set once in a `[defaults]` table and
+/// inherited by every contract. A contract overrides a scalar by setting it;
+/// lists (`rules`, `webhooks`) are replaced by the contract's list unless the
+/// contract sets `append_rules = true`, in which case the default rules are
+/// prepended to the contract's own rules.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContractDefaults {
+    #[serde(default)]
+    pub network: Option<Network>,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+    #[serde(default)]
+    pub webhook_secret_file: Option<String>,
+    #[serde(default)]
+    pub webhook_routing_key: Option<String>,
+    #[serde(default)]
+    pub webhook_routing_key_file: Option<String>,
+    #[serde(default)]
+    pub webhook_headers: WebhookHeaders,
+    #[serde(default)]
+    pub webhooks: Vec<WebhookDestination>,
+    #[serde(default)]
+    pub soroban_rpc_url: Option<String>,
+    #[serde(default)]
+    pub poll_interval_seconds: Option<u64>,
+    #[serde(default)]
+    pub rules: Vec<RuleConfig>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 /// Readiness policy for `/readyz`; see [`AppConfig::readiness_policy`].
@@ -2839,15 +2890,44 @@ fn resolve_rule_entry(entry: &mut RuleEntry, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Interpolates a destination's secret-bearing fields.
+/// Reads a secret from `path`, trimming exactly one trailing newline and
+/// rejecting empty content. Errors never include the file contents.
+fn read_secret_file(path: &str, field: &str) -> Result<String> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("{}: cannot read secret file '{}'", field, path))?;
+    let trimmed = raw.strip_suffix('\n').unwrap_or(&raw);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        bail!("{}: secret file '{}' is empty", field, path);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Interpolates a destination's secret-bearing fields, and loads any
+/// `*_file` variants into their inline counterparts.
 fn resolve_destination(
     secret: &mut Option<String>,
+    secret_file: &mut Option<String>,
     headers: &mut WebhookHeaders,
     routing_key: &mut Option<String>,
+    routing_key_file: &mut Option<String>,
+    base_dir: &Path,
     field: &dyn Fn(&str) -> String,
 ) -> Result<()> {
     if let Some(secret) = secret {
         resolve_field(secret, &field("secret"))?;
+    }
+    if let Some(path) = secret_file {
+        resolve_field(path, &field("secret_file"))?;
+        resolve_relative_path(base_dir, path);
+        if secret.is_some() {
+            bail!(
+                "{} and {} are mutually exclusive",
+                field("secret"),
+                field("secret_file")
+            );
+        }
+        *secret = Some(read_secret_file(path, &field("secret_file"))?);
     }
     for (name, value) in headers.0.iter_mut() {
         resolve_field(value, &format!("{}.{}", field("headers"), name))?;
@@ -2855,8 +2935,21 @@ fn resolve_destination(
     if let Some(key) = routing_key {
         resolve_field(key, &field("routing_key"))?;
     }
+    if let Some(path) = routing_key_file {
+        resolve_field(path, &field("routing_key_file"))?;
+        resolve_relative_path(base_dir, path);
+        if routing_key.is_some() {
+            bail!(
+                "{} and {} are mutually exclusive",
+                field("routing_key"),
+                field("routing_key_file")
+            );
+        }
+        *routing_key = Some(read_secret_file(path, &field("routing_key_file"))?);
+    }
     Ok(())
 }
+>>
 
 /// One `include` pattern after `${VAR}` interpolation and expansion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2948,11 +3041,39 @@ impl AppConfig {
     /// Expands `${VAR}` references in every string field that may carry a
     /// secret or a deployment-specific value.
     fn resolve_env_vars(&mut self) -> Result<()> {
+        let root_dir = self
+            .loaded_files
+            .first()
+            .and_then(|file| file.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| Path::new(".").to_path_buf());
         if let Some(cursor_file) = &mut self.cursor_file {
             resolve_field(cursor_file, "cursor_file")?;
+            let old = PathBuf::from(cursor_file.as_str());
+            resolve_relative_path(&root_dir, cursor_file);
+            if old.is_relative() && Path::new(cursor_file.as_str()) != old && old.exists() {
+                eprintln!(
+                    "warning: cursor_file '{}' now resolves relative to the config file \
+                     ('{}'); a file still exists at the old working-directory location '{}'",
+                    cursor_file,
+                    root_dir.display(),
+                    old.display()
+                );
+            }
         }
         if let Some(state_file) = &mut self.state_file {
             resolve_field(state_file, "state_file")?;
+            let old = PathBuf::from(state_file.as_str());
+            resolve_relative_path(&root_dir, state_file);
+            if old.is_relative() && Path::new(state_file.as_str()) != old && old.exists() {
+                eprintln!(
+                    "warning: state_file '{}' now resolves relative to the config file \
+                     ('{}'); a file still exists at the old working-directory location '{}'",
+                    state_file,
+                    root_dir.display(),
+                    old.display()
+                );
+            }
         }
         for (i, contract) in self.contracts.iter_mut().enumerate() {
             let field = |name: &str| format!("contracts[{}].{}", i, name);
@@ -2969,8 +3090,11 @@ impl AppConfig {
             // The shorthand destination's secret, header values and routing key.
             resolve_destination(
                 &mut contract.webhook_secret,
+                &mut contract.webhook_secret_file,
                 &mut contract.webhook_headers,
                 &mut contract.webhook_routing_key,
+                &mut contract.webhook_routing_key_file,
+                base_dir,
                 &|name| field(&format!("webhook_{name}")),
             )?;
             // Each entry of the `webhooks` array is a destination in its own right.
@@ -2980,8 +3104,11 @@ impl AppConfig {
                 resolve_field(&mut destination.url, &field("url"))?;
                 resolve_destination(
                     &mut destination.secret,
+                    &mut destination.secret_file,
                     &mut destination.headers,
                     &mut destination.routing_key,
+                    &mut destination.routing_key_file,
+                    base_dir,
                     &field,
                 )?;
                 for (name, value) in [
@@ -3093,10 +3220,111 @@ impl AppConfig {
         let base_dir = source.parent().unwrap_or_else(|| Path::new("."));
         cfg.resolve_includes(base_dir, &mut loaded, &mut stack)?;
 
+        cfg.apply_defaults();
         cfg.resolve_env_vars()?;
         cfg.validate()?;
         Ok(cfg)
     }
+
+    /// Merges the `[defaults]` table into every contract. Scalars are only
+    /// filled in when the contract leaves them unset; `rules` and `webhooks`
+    /// are replaced by the contract's own list unless the contract sets
+    /// `append_rules = true`, in which case the default rules are prepended.
+    fn apply_defaults(&mut self) {
+        let Some(defaults) = self.defaults.clone() else {
+            return;
+        };
+        for contract in &mut self.contracts {
+            if contract.network.is_none() {
+                contract.network = defaults.network.clone();
+            }
+            if contract.webhook_url.is_none() {
+                contract.webhook_url = defaults.webhook_url.clone();
+            }
+            if contract.webhook_secret.is_none() {
+                contract.webhook_secret = defaults.webhook_secret.clone();
+            }
+            if contract.webhook_secret_file.is_none() {
+                contract.webhook_secret_file = defaults.webhook_secret_file.clone();
+            }
+            if contract.webhook_routing_key.is_none() {
+                contract.webhook_routing_key = defaults.webhook_routing_key.clone();
+            }
+            if contract.webhook_routing_key_file.is_none() {
+                contract.webhook_routing_key_file = defaults.webhook_routing_key_file.clone();
+            }
+            if contract.webhook_headers.0.is_empty() {
+                contract.webhook_headers = defaults.webhook_headers.clone();
+            }
+            if contract.webhooks.is_empty() {
+                contract.webhooks = defaults.webhooks.clone();
+            }
+            if contract.soroban_rpc_url.is_none() {
+                contract.soroban_rpc_url = defaults.soroban_rpc_url.clone();
+            }
+            if contract.poll_interval_seconds.is_none() {
+                contract.poll_interval_seconds = defaults.poll_interval_seconds;
+            }
+            if contract.enabled.is_none() {
+                contract.enabled = defaults.enabled;
+            }
+            if contract.rules.is_empty() {
+                contract.rules = defaults.rules.clone();
+            } else if contract.append_rules {
+                let mut merged = defaults.rules.clone();
+                merged.append(&mut contract.rules);
+                contract.rules = merged;
+            }
+        }
+    }
+>>>>>> REPLACE
+
+<<<<<<< SEARCH
+    #[test]
+    fn app_config_default_initialises_every_field() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.concurrency, None);
+        assert_eq!(cfg.state_file, None);
+    }
+}
+=======
+    #[test]
+    fn app_config_default_initialises_every_field() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.concurrency, None);
+        assert_eq!(cfg.state_file, None);
+        assert!(cfg.defaults.is_none());
+    }
+
+    #[test]
+    fn custom_network_name_is_used_in_display_and_not_cursor_id() {
+        let custom = CustomNetwork {
+            name: Some("staging".into()),
+            horizon_url: "http://localhost:8000".into(),
+            explorer_url: None,
+            passphrase: None,
+            rpc_url: None,
+        };
+        let network = Network::Custom(custom);
+        assert_eq!(network.as_str(), "staging");
+        assert_eq!(network.display_name(), "staging");
+        assert_eq!(network.cursor_id(), "custom@http://localhost:8000");
+    }
+
+    #[test]
+    fn secret_file_trims_one_newline_and_rejects_empty() {
+        let dir = fresh_dir("secret_file");
+        let secret = dir.join("secret");
+        fs::write(&secret, "s3cr3t\n").unwrap();
+        assert_eq!(
+            read_secret_file(secret.to_str().unwrap(), "secret_file").unwrap(),
+            "s3cr3t"
+        );
+        fs::write(&secret, "\n").unwrap();
+        assert!(read_secret_file(secret.to_str().unwrap(), "secret_file").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
 
     /// Resolves `include` patterns relative to `base_dir`.
     ///

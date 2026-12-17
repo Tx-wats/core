@@ -82,7 +82,13 @@ pub async fn send_webhook(
     secret: Option<&str>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
-    let span = span!(Level::INFO, "send_webhook", contract = %payload.label, rule = %payload.rule_triggered);
+    let span = span!(
+        Level::INFO,
+        "send_webhook",
+        contract = %payload.label,
+        rule = %payload.rule_triggered,
+        network = %payload.network
+    );
     let _enter = span.enter();
 
     let body = serde_json::to_string(payload)?;
@@ -252,7 +258,8 @@ pub async fn send_to_destination_with_client(
         "send_webhook",
         contract = %payload.label,
         rule = %payload.rule_triggered,
-        format = %destination.format
+        format = %destination.format,
+        network = %payload.network
     );
     let _enter = span.enter();
 
@@ -301,7 +308,8 @@ pub async fn send_to_destination_cached(
         "send_webhook",
         contract = %payload.label,
         rule = %payload.rule_triggered,
-        format = %destination.format
+        format = %destination.format,
+        network = %payload.network
     );
     let _enter = span.enter();
 
@@ -383,7 +391,13 @@ pub async fn send_webhook_batch(
             MAX_BATCH_SIZE
         ));
     }
-    let span = span!(Level::INFO, "send_webhook_batch", contract = %payloads[0].label, alerts = payloads.len());
+    let span = span!(
+        Level::INFO,
+        "send_webhook_batch",
+        contract = %payloads[0].label,
+        alerts = payloads.len(),
+        network = %payloads[0].network
+    );
     let _enter = span.enter();
 
     let body = serde_json::to_string(&AlertBatch { alerts: payloads })?;
@@ -414,6 +428,8 @@ async fn deliver(
 ) -> Result<DeliveryResult> {
     let mut shutdown_live = true;
     let mut last_err: Option<anyhow::Error> = None;
+    // Secrets (including those read from files) must never be logged or
+    // embedded in error messages; only the URL and status are reported.
 
     for attempt in 1..=MAX_ATTEMPTS {
         let ts = SystemTime::now()
@@ -461,6 +477,7 @@ async fn deliver(
                     url       = %url,
                     rule      = %payload.rule_triggered,
                     tx        = %payload.transaction_hash,
+                    network   = %payload.network,
                     attempts  = attempt,
                     "webhook delivered"
                 );
@@ -512,9 +529,10 @@ async fn deliver(
 
     let err = last_err.unwrap_or_else(|| anyhow!("webhook failed after {} attempts", MAX_ATTEMPTS));
     error!(
-        url  = %url,
-        rule = %payload.rule_triggered,
-        tx   = %payload.transaction_hash,
+        url     = %url,
+        rule    = %payload.rule_triggered,
+        tx      = %payload.transaction_hash,
+        network = %payload.network,
         "webhook delivery failed permanently: {}",
         err
     );
@@ -965,6 +983,16 @@ mod tests {
             .starts_with("http://localhost:8000/transactions/"));
     }
 
+    /// Issue #604: a named custom network surfaces its configured name in the
+    /// payload instead of the generic `custom` literal.
+    #[test]
+    fn test_payload_uses_custom_network_display_name() {
+        let p = test_payload_with_network("Label", "staging", "http://localhost:8000", None);
+        assert_eq!(p.network, "staging");
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(json.contains(r#""network":"staging""#), "got: {}", json);
+    }
+
     /// The label is passed through unchanged; the webhook URL (which may embed
     /// a token) never appears anywhere in the payload.
     #[test]
@@ -1152,6 +1180,28 @@ mod tests {
         assert_eq!(body["dedup_key"], sample_payload().alert_id);
     }
 
+    /// Issue #604: the network display name is carried through to the payload
+    /// body for named custom networks.
+    #[tokio::test]
+    async fn destination_payload_carries_custom_network_name() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let mut payload = sample_payload();
+        payload.network = "staging".into();
+        let dest = destination(server.uri(), txwatch_config::WebhookFormat::Txwatch);
+        send_to_destination_simple(&build_client().unwrap(), &dest, &payload)
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["network"], "staging");
+    }
+
     #[tokio::test]
     async fn batch_signs_the_whole_alerts_array() {
         let server = MockServer::start().await;
@@ -1254,6 +1304,28 @@ mod tests {
         assert!(
             err.to_string().contains("destination 0"),
             "error should name the destination, got: {}",
+            err
+        );
+    }
+
+    /// Issue #605: secret values must never appear in delivery error messages.
+    #[tokio::test]
+    async fn delivery_errors_never_contain_secret_values() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let secret = "super-secret-from-file";
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let err = send_webhook(&client, &url, &sample_payload(), Some(secret), dummy_shutdown())
+            .await
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains(secret),
+            "error must not leak the secret, got: {}",
             err
         );
     }
