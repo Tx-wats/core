@@ -937,3 +937,86 @@ fn validate_horizon_check_output_includes_contract_attribution() {
         stdout
     );
 }
+
+/// #600: `accounts` combined with the legacy `deny` field must be rejected and
+/// the error must name both conflicting fields.
+#[test]
+fn validate_rejects_source_account_accounts_with_deny() {
+    const CONFLICT_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Test Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/test"
+
+  [[contracts.rules]]
+  type     = "SourceAccount"
+  accounts = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+  deny     = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_source_account_conflict_test.toml");
+    fs::write(&path, CONFLICT_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit code 1 for conflicting SourceAccount fields"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("accounts") && stderr.contains("deny"),
+        "expected error naming both conflicting fields in:\n{}",
+        stderr
+    );
+}
+
+/// #602: a `NoActivity` threshold shorter than two effective poll intervals
+/// must produce a warning, while the config still validates successfully.
+#[test]
+fn validate_warns_when_no_activity_threshold_shorter_than_poll_interval() {
+    const SHORT_THRESHOLD_CONFIG: &str = r#"
+poll_interval_seconds = 3600
+
+[[contracts]]
+label       = "Test Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/test"
+
+  [[contracts.rules]]
+  type    = "NoActivity"
+  minutes = 1
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_no_activity_warning_test.toml");
+    fs::write(&path, SHORT_THRESHOLD_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert!(
+        output.status.success(),
+        "expected exit code 0 for an otherwise valid config:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("NoActivity") && combined.contains("poll_interval_seconds"),
+        "expected a NoActivity poll-interval warning in:\n{}",
+        combined
+    );
+}

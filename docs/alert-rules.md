@@ -303,9 +303,12 @@ threshold_xlm = 1
 | `accounts` | [G-address] | no | List of Stellar G-addresses to match against. |
 | `alert_unless` | [G-address] | no | Convenience alias: sets `accounts` and defaults `mode` to `"not_in"`. |
 | `allow` | [G-address] | no | (Deprecated) Legacy membership list. Use `mode = "in"` with `accounts`. |
-| `deny` | [G-address] | no | (Deprecated) Legacy membership list. Use `mode = "not_in"` with `accounts`. |
+| `deny` | [G-address] | no | (Deprecated) Legacy membership list. Use `mode = "in"` with `accounts`. |
 
-**Migration Note:** The legacy `allow` and `deny` fields are deprecated. Previously, both `allow` and `deny` fired on membership, which was counter-intuitive for users wanting to alert on unknown callers. To alert when the caller is **not** on an allowlist, use `mode = "not_in"` with `accounts = [...]` (or `alert_unless = [...]`). This also prevents false alerts on missing transaction source accounts.
+**Migration Note:** The legacy `allow` and `deny` fields are deprecated. Both `allow` and `deny` fired when the transaction source account was **in** the given list, so the equivalent current form for either is `mode = "in"` with `accounts = [...]`. To alert when the caller is **not** on an allowlist, use `mode = "not_in"` with `accounts = [...]` (or `alert_unless = [...]`). This also prevents false alerts on missing transaction source accounts.
+
+**Mutually exclusive fields:** `accounts` cannot be combined with any of the legacy fields `allow`, `deny`, or `alert_unless`. Combining them is a validation error that names the conflicting fields, because the legacy fields would otherwise be silently ignored.
+=======
 
 ```toml
 # Alert on any caller EXCEPT the approved admin (allowlist use case)
@@ -390,11 +393,14 @@ type = "TransactionFailed"
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `topic` | string | yes | Pattern that event topic 0 must match (see below) |
-| `topics` | [string] | no | Patterns for topics 1, 2, … in order; `"*"` matches any value |
+| `topics` | [string] | no | Patterns for topics 1, 2, … in order; `"*"` matches any value. At most **3** entries |
 | `data` | [matcher] | no | Matchers applied to the event's decoded data (see below) |
 
 Matches when the transaction emitted a contract event whose first topic matches `topic`, whose
 following topics match `topics` positionally, and whose data satisfies every `data` matcher.
+
+**Topic limit:** Soroban events carry at most four topics in total. Since `topic` matches topic 0,
+`topics` may contain at most three entries; a longer list is a validation error.
 
 #### Topic patterns
 
@@ -473,6 +479,26 @@ topic  = "admin_changed"
 [[contracts.rules.data]]
 pointer = ""
 eq      = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
+```
+
+### NoActivity
+
+Fires when the watched contract has had no matching activity for at least `minutes` minutes.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `minutes` | u64 | yes | Silence threshold in minutes (> 0) |
+
+**Poll interval relationship:** the contract is only checked once per poll interval, so a
+threshold shorter than the polling schedule can report silence that merely reflects when
+txwatch happened to poll. A warning is logged when `minutes` is less than two effective poll
+intervals, taking per-contract `poll_interval_seconds` overrides into account. Set `minutes`
+to at least twice the effective poll interval to avoid misleading alerts.
+
+```toml
+[[contracts.rules]]
+type    = "NoActivity"
+minutes = 60
 ```
 
 ### ContractUpgraded

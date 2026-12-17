@@ -22,6 +22,10 @@ const MAX_COOLDOWN_SECONDS: u64 = 7 * 24 * 3600;
 /// Wildcard accepted in `EventEmitted.topics` to match any value at that position.
 pub const EVENT_TOPIC_WILDCARD: &str = "*";
 
+/// Soroban events carry at most four topics in total. `EventEmitted.topic`
+/// occupies the first one, so at most three extra `topics` entries are allowed.
+pub const MAX_EVENT_EXTRA_TOPICS: usize = 3;
+
 /// Soroban function names are symbols: at most 32 characters from `[a-zA-Z0-9_]`.
 const MAX_SOROBAN_SYMBOL_LEN: usize = 32;
 
@@ -4648,6 +4652,30 @@ mod tests {
     }
 
     #[test]
+    fn event_emitted_accepts_three_extra_topics() {
+        let mut c = valid_contract();
+        c.rules = vec![event_rule("transfer", &["*", "GABC", "GABC"])];
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn event_emitted_rejects_more_than_three_extra_topics() {
+        let mut c = valid_contract();
+        c.rules = vec![event_rule("transfer", &["*", "GABC", "GABC", "GABC"])];
+        let err = c.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("at most 3"),
+            "error should state the limit, got: {}",
+            err
+        );
+        assert!(
+            err.contains("four topics"),
+            "error should explain Soroban's four-topic limit, got: {}",
+            err
+        );
+    }
+
+    #[test]
     fn event_emitted_on_mainnet_requires_rpc_url() {
         let mut c = valid_contract();
         c.network = Network::Mainnet;
@@ -5052,6 +5080,56 @@ mod tests {
             "got: {}",
             err
         );
+    }
+
+    #[test]
+    fn source_account_accounts_conflicts_with_legacy_fields() {
+        let addr = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWNA".to_string();
+        for (legacy, build) in [
+            (
+                "allow",
+                (|a: String| AlertRule::SourceAccount {
+                    mode: SourceAccountMode::In,
+                    field: SourceAccountField::Source,
+                    accounts: vec![a.clone()],
+                    alert_unless: vec![],
+                    allow: vec![a],
+                    deny: vec![],
+                }) as fn(String) -> AlertRule,
+            ),
+            (
+                "deny",
+                |a: String| AlertRule::SourceAccount {
+                    mode: SourceAccountMode::In,
+                    field: SourceAccountField::Source,
+                    accounts: vec![a.clone()],
+                    alert_unless: vec![],
+                    allow: vec![],
+                    deny: vec![a],
+                },
+            ),
+            (
+                "alert_unless",
+                |a: String| AlertRule::SourceAccount {
+                    mode: SourceAccountMode::In,
+                    field: SourceAccountField::Source,
+                    accounts: vec![a.clone()],
+                    alert_unless: vec![a],
+                    allow: vec![],
+                    deny: vec![],
+                },
+            ),
+        ] {
+            let mut c = valid_contract();
+            c.rules = vec![rule(build(addr.clone()))];
+            let err = c.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("accounts") && err.contains(legacy),
+                "error should name both 'accounts' and '{}', got: {}",
+                legacy,
+                err
+            );
+        }
     }
 
     #[test]
@@ -5979,6 +6057,34 @@ mod tests {
         let mut c = valid_contract();
         c.rules = vec![rule(AlertRule::NoActivity { minutes: 15 })];
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn warns_when_no_activity_is_shorter_than_two_poll_intervals() {
+        let mut c = valid_contract();
+        c.poll_interval_seconds = Some(3600);
+        c.rules = vec![rule(AlertRule::NoActivity { minutes: 1 })];
+        let warnings = c.validate().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("NoActivity") && w.contains("poll interval")),
+            "expected a NoActivity poll-interval warning, got: {:?}",
+            warnings
+        );
+    }
+
+    #[test]
+    fn no_activity_warning_uses_per_contract_poll_interval() {
+        let mut c = valid_contract();
+        c.poll_interval_seconds = Some(5);
+        c.rules = vec![rule(AlertRule::NoActivity { minutes: 1 })];
+        // 60s >= 2 * 5s: no warning.
+        assert!(c.validate().unwrap().is_empty());
+
+        c.poll_interval_seconds = Some(60);
+        // 60s < 2 * 60s: warning.
+        assert!(!c.validate().unwrap().is_empty());
     }
 
     #[test]

@@ -503,3 +503,160 @@ fn muxed_address_bad_checksum_is_rejected() {
     txwatch_config::validate_stellar_address(bad)
         .expect_err("muxed address with bad checksum should be rejected");
 }
+
+#[test]
+fn event_emitted_accepts_three_topics_and_rejects_four() {
+    let ok_toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "event_emitted"
+topic = ["transfer"]
+topics = ["a", "b", "c"]
+"#,
+        header = CONTRACT_HEADER
+    );
+    let ok_path = write_temp_config("event-emitted-three-topics", &ok_toml);
+    AppConfig::from_file(&ok_path).expect("three topics entries should be accepted");
+
+    let bad_toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "event_emitted"
+topic = ["transfer"]
+topics = ["a", "b", "c", "d"]
+"#,
+        header = CONTRACT_HEADER
+    );
+    let bad_path = write_temp_config("event-emitted-four-topics", &bad_toml);
+    let err = AppConfig::from_file(&bad_path).expect_err("four topics entries should be rejected");
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("topic") && (msg.contains("four") || msg.contains("4")),
+        "expected error mentioning the four-topic Soroban limit, got: {}",
+        err
+    );
+}
+
+#[test]
+fn source_account_rejects_legacy_and_current_field_combinations() {
+    let cases = [
+        ("accounts-allow", "allow", "allow"),
+        ("accounts-deny", "deny", "deny"),
+        ("accounts-alert-unless", "alert_unless", "alert_unless"),
+    ];
+
+    for (name, field, _) in cases {
+        let toml = format!(
+            r#"{header}
+[[contracts.rules]]
+type = "source_account"
+accounts = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+{field} = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+"#,
+            header = CONTRACT_HEADER,
+            field = field
+        );
+        let path = write_temp_config(name, &toml);
+        let err = AppConfig::from_file(&path)
+            .expect_err("combining accounts with a legacy field should be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("accounts") && msg.contains(field),
+            "expected error naming both `accounts` and `{}`, got: {}",
+            field,
+            msg
+        );
+    }
+}
+
+#[test]
+fn deny_rule_is_equivalent_to_mode_in() {
+    let deny_toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "source_account"
+deny = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+"#,
+        header = CONTRACT_HEADER
+    );
+    let deny_path = write_temp_config("deny-equivalence", &deny_toml);
+    let deny_cfg = AppConfig::from_file(&deny_path).expect("deny rule should parse");
+
+    let in_toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "source_account"
+mode = "in"
+accounts = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+"#,
+        header = CONTRACT_HEADER
+    );
+    let in_path = write_temp_config("mode-in-equivalence", &in_toml);
+    let in_cfg = AppConfig::from_file(&in_path).expect("mode = in rule should parse");
+
+    let deny_rule = &deny_cfg.contracts[0].rules[0];
+    let in_rule = &in_cfg.contracts[0].rules[0];
+
+    let listed = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let unlisted = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+
+    assert_eq!(
+        deny_rule.matches_source_account(listed),
+        in_rule.matches_source_account(listed),
+        "listed caller should evaluate identically"
+    );
+    assert_eq!(
+        deny_rule.matches_source_account(unlisted),
+        in_rule.matches_source_account(unlisted),
+        "unlisted caller should evaluate identically"
+    );
+}
+
+#[test]
+fn no_activity_warns_when_shorter_than_two_poll_intervals() {
+    let toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "no_activity"
+minutes = 1
+"#,
+        header = CONTRACT_HEADER
+    );
+    let path = write_temp_config("no-activity-short", &toml);
+    let cfg = AppConfig::from_file(&path).expect("no_activity rule should parse");
+    let warnings = cfg.warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("no_activity") || w.to_lowercase().contains("poll")),
+        "expected a warning about the poll interval, got: {:?}",
+        warnings
+    );
+}
+
+#[test]
+fn no_activity_warns_with_per_contract_poll_override() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+poll_interval_seconds = 3600
+
+[[contracts.rules]]
+type = "no_activity"
+minutes = 1
+"#;
+    let path = write_temp_config("no-activity-override", toml);
+    let cfg = AppConfig::from_file(&path).expect("no_activity rule should parse");
+    let warnings = cfg.warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("no_activity") || w.to_lowercase().contains("poll")),
+        "expected a warning accounting for the per-contract poll override, got: {:?}",
+        warnings
+    );
+}

@@ -133,12 +133,48 @@
         { "type": "object", "required": ["type"], "properties": { "type": { "const": "ContractEvent" }, "topic": { "type": ["string", "null"] } } },
         { "type": "object", "required": ["type"], "properties": { "type": { "const": "ContractUpgraded" } } },
         {
+          "type": "object", "required": ["type"],
+          "properties": {
+            "type": { "const": "SourceAccount" },
+            "accounts": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Account IDs to match. Cannot be combined with the legacy `allow`, `deny`, or `alert_unless` fields; the configuration is rejected if both are set."
+            },
+            "allow": {
+              "type": ["array", "null"],
+              "items": { "type": "string" },
+              "description": "Legacy allowlist of account IDs. Cannot be combined with `accounts`."
+            },
+            "deny": {
+              "type": ["array", "null"],
+              "items": { "type": "string" },
+              "description": "Legacy denylist of account IDs; fires when the caller is in the list. Cannot be combined with `accounts`. Equivalent to `mode = \"in\"` with the same list."
+            },
+            "alert_unless": {
+              "type": ["array", "null"],
+              "items": { "type": "string" },
+              "description": "Legacy inverted list of account IDs. Cannot be combined with `accounts`."
+            },
+            "mode": {
+              "enum": ["in", "not_in"],
+              "description": "Whether the rule fires when the caller is in (\"in\") or not in (\"not_in\") the account list."
+            }
+          }
+        },
+        {
           "type": "object", "required": ["type", "topic"],
           "properties": {
             "type": { "const": "EventEmitted" },
             "topic": {
               "type": "array",
               "description": "Positional topic patterns. Each pattern matches any scalar ScVal; a bare value matches its symbol/string form, and an optional type prefix (e.g. \"address:G...\", \"u32:5\", \"symbol:transfer\", \"string:hello\", \"bool:true\") constrains the ScVal type.",
+              "items": { "type": "string" }
+            },
+            "topics": {
+              "type": "array",
+              "maxItems": 3,
+              "description": "Additional positional topic patterns. Soroban events carry at most four topics in total, so at most three entries are allowed here (the required `topic` occupies the first slot).",
               "items": { "type": "string" }
             },
             "data": {

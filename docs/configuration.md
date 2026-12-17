@@ -629,9 +629,11 @@ Fires based on the transaction source account (the G-address that signed and sub
 | `accounts`     | [G-address]  | no       | Accounts the transaction source is matched against. |
 | `alert_unless` | [G-address]  | no       | Allowlist shorthand: sets `accounts` and `mode = "not_in"` in one field. |
 | `allow`        | [G-address]  | no       | *(Deprecated)* Legacy list; equivalent to `mode = "in"` with `accounts`. |
-| `deny`         | [G-address]  | no       | *(Deprecated)* Legacy list; equivalent to `mode = "not_in"` with `accounts`. |
+| `deny`         | [G-address]  | no       | *(Deprecated)* Legacy list; equivalent to `mode = "in"` with `accounts`. |
 
 At least one address must be provided in `accounts` (or the deprecated `allow`/`deny`). Each entry must be a valid 56-character Stellar G-address. When a transaction has no source account the rule never fires, so `mode = "not_in"` is safe for alerting on unknown callers.
+
+The legacy fields cannot be combined with the current ones: setting `accounts` together with any of `allow`, `deny` or `alert_unless` is rejected, and the error names the conflicting fields. Previously such a combination silently ignored the legacy list.
 
 ```toml
 # Alert when called by anyone except the known admin (allowlist use case)
@@ -646,7 +648,7 @@ type         = "SourceAccount"
 alert_unless = ["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWNA"]
 ```
 
-> **Migration Note:** The legacy `allow` and `deny` fields are deprecated. Both historically fired on list *membership*, which surprised users who expected `deny` to mean "alert unless listed". Use `mode = "in"` for a membership match and `mode = "not_in"` (or `alert_unless`) for an allowlist. The legacy fields continue to work.
+> **Migration Note:** The legacy `allow` and `deny` fields are deprecated. Both historically fired on list *membership*, which surprised users who expected `deny` to mean "alert unless listed". Replace `allow` with `mode = "in"` and `deny` with `mode = "in"` as well (both fire when the caller is in the list); use `mode = "not_in"` (or `alert_unless`) for an allowlist. The legacy fields continue to work, and a deprecation warning logs the exact replacement.
 
 The `source_account` field is included in the alert payload whenever a source account is present.
 
@@ -766,7 +768,9 @@ retention window (about 7 days on public endpoints) cannot be fetched, so this r
 | `bytes:deadbeef` | The bytes `de ad be ef` (hex) |
 
 `topics` optionally constrains the following topics positionally, using the same patterns; `"*"` matches any
-value. A bare word is a symbol, so a string topic must be written `string:…`.
+value. A bare word is a symbol, so a string topic must be written `string:…`. Soroban events carry at most
+four topics in total, and `topic` already occupies topic 0, so `topics` accepts at most three entries; more
+is rejected at validation time.
 
 `data` optionally constrains the event's decoded data. Each entry is a table with a JSON pointer into the data
 and a comparison:
@@ -812,6 +816,12 @@ type   = "EventEmitted"
 topic  = "string:Transfer"
 topics = ["address:GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"]
 ```
+
+### `NoActivity`
+Fires when the watched contract has had no transactions for at least `minutes` minutes. Because the contract
+is only checked once per poll interval, a threshold shorter than two effective poll intervals can report
+silence that merely reflects the polling schedule; TxWatch logs a warning in that case. The effective
+interval is the contract's own `poll_interval_seconds` when set, otherwise the top-level value.
 
 ### `ContractUpgraded`
 Fires when the watched contract's executable changes, i.e. its WASM hash is replaced. This catches upgrades
