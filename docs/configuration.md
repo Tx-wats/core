@@ -920,6 +920,9 @@ in an `alerts` array:
 |------------|---------|--------------------------------------------------|
 | `RUST_LOG` | `info`  | Log level: `error`, `warn`, `info`, `debug`, `trace` |
 
+Logs are written to stderr; stdout holds only command output. If `RUST_LOG` cannot be parsed
+(for example `txwatch=verbos`), TxWatch logs a warning naming the bad value and uses `info`.
+
 ## `watch --once` concurrency
 
 `txwatch watch --once` polls contracts concurrently, bounded by the top-level `concurrency` setting (default

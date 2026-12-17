@@ -382,6 +382,9 @@ TxWatch uses `tracing` spans to correlate work across each poll cycle and webhoo
 - `txwatch-notifier::send_webhook` creates a span with `contract` and `rule` fields before sending the webhook request.
 
 Set `RUST_LOG=info` or a more specific filter to view structured tracing output in the CLI.
+Logs are written to **stderr**, so stdout carries only command output (`validate --format json`,
+`schema`, `replay`, ...) and can be piped safely. An invalid `RUST_LOG` value is reported with a
+warning and the default `info` level is used.
 
 Logs are human-readable text by default. For log pipelines (Loki, Datadog, CloudWatch), pass
 `--log-format json` or set `TXWATCH_LOG_FORMAT=json` to emit one JSON object per line. Event

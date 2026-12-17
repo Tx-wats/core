@@ -1352,6 +1352,49 @@ fn required_config(path: &Path) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+/// What to do with a shutdown signal, given whether one was already seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownStep {
+    /// First signal: ask the poller to stop and flush state.
+    Begin,
+    /// Second Ctrl-C (SIGINT) while shutting down: exit immediately.
+    Force,
+    /// Any other repeat signal (e.g. a second SIGTERM): nothing to do.
+    Ignore,
+}
+
+/// Exit code for a forced exit: 128 + SIGINT, as shells report it.
+const FORCED_EXIT_CODE: i32 = 130;
+
+fn next_shutdown_step(shutting_down: bool, is_interrupt: bool) -> ShutdownStep {
+    match (shutting_down, is_interrupt) {
+        (false, _) => ShutdownStep::Begin,
+        (true, true) => ShutdownStep::Force,
+        (true, false) => ShutdownStep::Ignore,
+    }
+}
+
+/// Shared by the Unix and Windows handlers so both print the same messages
+/// and a second Ctrl-C forces an exit on every platform (#634).
+fn handle_shutdown_signal(
+    shutting_down: &mut bool,
+    is_interrupt: bool,
+    shutdown_tx: &watch::Sender<bool>,
+) {
+    match next_shutdown_step(*shutting_down, is_interrupt) {
+        ShutdownStep::Begin => {
+            *shutting_down = true;
+            info!("shutting down, press Ctrl-C again to force");
+            let _ = shutdown_tx.send(true);
+        }
+        ShutdownStep::Force => {
+            error!("second Ctrl-C received — exiting immediately, state may not be flushed");
+            std::process::exit(FORCED_EXIT_CODE);
+        }
+        ShutdownStep::Ignore => {}
+    }
+}
+
 /// Forward SIGINT, SIGTERM and SIGQUIT into `shutdown_tx` so containers and
 /// systemd (`docker stop`, Kubernetes) shut down cleanly. A second SIGINT
 /// forces an immediate exit.
@@ -1389,31 +1432,42 @@ fn spawn_signal_handlers(shutdown_tx: watch::Sender<bool>) {
                 _ = sigterm.recv() => false,
                 _ = sigquit.recv() => false,
             };
-            if shutting_down {
-                if is_sigint {
-                    error!(
-                        "second SIGINT received — exiting immediately, state may not be flushed"
-                    );
-                    std::process::exit(130);
-                }
-                continue;
-            }
-            shutting_down = true;
-            info!("shutting down, press Ctrl-C again to force");
-            let _ = shutdown_tx.send(true);
+            handle_shutdown_signal(&mut shutting_down, is_sigint, &shutdown_tx);
         }
     });
 }
 
-#[cfg(not(unix))]
+/// Windows: Ctrl-C starts a graceful shutdown and a second Ctrl-C forces an
+/// exit with code 130, matching the Unix handler. The listener is created once
+/// and kept, so presses after the first are not lost (#634).
+#[cfg(windows)]
 fn spawn_signal_handlers(shutdown_tx: watch::Sender<bool>) {
-    tokio::spawn(async move {
-        if let Err(e) = tokio::signal::ctrl_c().await {
+    let mut ctrl_c = match tokio::signal::windows::ctrl_c() {
+        Ok(s) => s,
+        Err(e) => {
             warn!(error = ?e, "failed to install Ctrl+C handler");
             return;
         }
-        info!("shutting down, press Ctrl-C again to force");
-        let _ = shutdown_tx.send(true);
+    };
+    tokio::spawn(async move {
+        let mut shutting_down = false;
+        while ctrl_c.recv().await.is_some() {
+            handle_shutdown_signal(&mut shutting_down, true, &shutdown_tx);
+        }
+    });
+}
+
+#[cfg(not(any(unix, windows)))]
+fn spawn_signal_handlers(shutdown_tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        let mut shutting_down = false;
+        loop {
+            if let Err(e) = tokio::signal::ctrl_c().await {
+                warn!(error = ?e, "failed to install Ctrl+C handler");
+                return;
+            }
+            handle_shutdown_signal(&mut shutting_down, true, &shutdown_tx);
+        }
     });
 }
 
@@ -1507,15 +1561,16 @@ fn spawn_config_watcher(
         let mut stamps: std::collections::HashMap<PathBuf, Option<(std::time::SystemTime, u64)>> =
             std::collections::HashMap::new();
         let mut last_hash = txwatch_config::compute_config_hash(&path).ok();
-        for file in watched_config_files(&path) {
-            stamps.insert(file.clone(), file_stamp(&file));
+        let initial_files = watched_config_files(&path);
+        for file in &initial_files {
+            stamps.insert(file.clone(), file_stamp(file));
         }
 
         // Notification channel: `notify` events are forwarded here. In polling
         // mode a timer feeds the same channel so the reload logic is shared.
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<()>(16);
 
-        let _watcher = if use_polling {
+        let mut watcher = if use_polling {
             info!(
                 path = %path.display(),
                 interval_ms = poll_interval.as_millis() as u64,
@@ -1532,7 +1587,7 @@ fn spawn_config_watcher(
             });
             None
         } else {
-            match start_notify_watcher(&path, event_tx.clone()) {
+            match start_notify_watcher(&path, &initial_files, event_tx.clone()) {
                 Ok(watcher) => {
                     info!(path = %path.display(), "watching config with filesystem notifications");
                     Some(watcher)
@@ -1591,34 +1646,112 @@ fn spawn_config_watcher(
                     break;
                 }
             }
-            // Includes may have changed; refresh the stamp cache.
-            for file in watched_config_files(&path) {
-                stamps.insert(file.clone(), file_stamp(&file));
+            // Includes, templates and certificates may have changed: refresh
+            // the stamp cache and watch any new directories they live in.
+            let files = watched_config_files(&path);
+            for file in &files {
+                stamps.insert(file.clone(), file_stamp(file));
+            }
+            if let Some(watcher) = watcher.as_mut() {
+                watcher.sync(&files);
             }
         }
     });
 }
 
-/// The root config plus every file it includes, resolved from the parsed
-/// config. Falls back to just the root file if parsing fails.
+/// Every file the config depends on: the root config, every included file,
+/// and each webhook's `template_file` and mTLS certificate/key files (#631).
+/// Paths are those resolved at load time. Falls back to just the root file if
+/// parsing fails.
 fn watched_config_files(path: &Path) -> Vec<PathBuf> {
+    match AppConfig::from_file(path) {
+        Ok(cfg) => config_dependency_files(path, &cfg),
+        Err(_) => vec![path.to_path_buf()],
+    }
+}
+
+fn config_dependency_files(path: &Path, cfg: &AppConfig) -> Vec<PathBuf> {
     let mut files = vec![path.to_path_buf()];
-    if let Ok(cfg) = AppConfig::from_file(path) {
-        for included in cfg.loaded_files {
-            if !files.contains(&included) {
-                files.push(included);
-            }
+    let mut push = |file: PathBuf| {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    };
+    for included in &cfg.loaded_files {
+        push(included.clone());
+    }
+    for destination in cfg.contracts.iter().flat_map(|c| &c.webhooks) {
+        for file in [
+            &destination.template_file,
+            &destination.client_cert,
+            &destination.client_key,
+            &destination.ca_cert,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push(PathBuf::from(file));
         }
     }
     files
 }
 
-/// Install a `notify` watcher on the config's parent directory (so atomic
-/// renames and symlink swaps are seen) and forward events to `event_tx`.
+/// The directory to watch for a file: its parent, or `.` for a bare name.
+fn watch_dir_of(file: &Path) -> PathBuf {
+    file.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+/// A `notify` watcher over the parent directory of every file the config
+/// depends on. Directories rather than files are watched so editors that
+/// write-then-rename (and Kubernetes ConfigMap symlink swaps) still produce
+/// events.
+struct ConfigDirWatcher {
+    watcher: notify::RecommendedWatcher,
+    dirs: std::collections::BTreeSet<PathBuf>,
+}
+
+impl ConfigDirWatcher {
+    /// Watch the directories `files` live in and stop watching ones no longer
+    /// needed. A directory that cannot be watched is logged and retried on the
+    /// next reload; its files are still checked on every event.
+    fn sync(&mut self, files: &[PathBuf]) {
+        use notify::{RecursiveMode, Watcher};
+
+        let wanted: std::collections::BTreeSet<PathBuf> =
+            files.iter().map(|f| watch_dir_of(f)).collect();
+        for dir in self.dirs.difference(&wanted).cloned().collect::<Vec<_>>() {
+            let _ = self.watcher.unwatch(&dir);
+            self.dirs.remove(&dir);
+        }
+        for dir in wanted {
+            if self.dirs.contains(&dir) {
+                continue;
+            }
+            match self.watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    self.dirs.insert(dir);
+                }
+                Err(e) => warn!(
+                    dir = %dir.display(),
+                    error = %e,
+                    "cannot watch config dependency directory"
+                ),
+            }
+        }
+    }
+}
+
+/// Install a `notify` watcher on the directory of the config and of every file
+/// it depends on, forwarding events to `event_tx`. Failing to watch the root
+/// config's directory is an error so the caller can fall back to polling.
 fn start_notify_watcher(
     path: &Path,
+    files: &[PathBuf],
     event_tx: tokio::sync::mpsc::Sender<()>,
-) -> Result<notify::RecommendedWatcher> {
+) -> Result<ConfigDirWatcher> {
     use notify::{RecursiveMode, Watcher};
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
@@ -1629,13 +1762,15 @@ fn start_notify_watcher(
     })
     .context("failed to create filesystem watcher")?;
 
-    // Watch the directory rather than the file so editors that write-then-rename
-    // (and Kubernetes ConfigMap symlink swaps) still produce events.
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let watch_root = dir.unwrap_or_else(|| Path::new("."));
+    let root = watch_dir_of(path);
     watcher
-        .watch(watch_root, RecursiveMode::NonRecursive)
-        .with_context(|| format!("failed to watch '{}'", watch_root.display()))?;
+        .watch(&root, RecursiveMode::NonRecursive)
+        .with_context(|| format!("failed to watch '{}'", root.display()))?;
+    let mut watcher = ConfigDirWatcher {
+        watcher,
+        dirs: std::collections::BTreeSet::from([root]),
+    };
+    watcher.sync(files);
     Ok(watcher)
 }
 
@@ -2298,12 +2433,17 @@ fn strkey_to_raw(contract_id: &str) -> [u8; 32] {
 }
 // ── Tracing initialisation ────────────────────────────────────────────────────
 
+/// Level used when `RUST_LOG` is unset, empty or invalid.
+const DEFAULT_LOG_FILTER: &str = "info";
+
+/// Logs go to stderr so they never mix with command output that scripts
+/// parse on stdout (`validate --format json`, `schema`, `replay`, …).
 fn init_tracing(format: LogFormat) {
-    use tracing_subscriber::{fmt, EnvFilter};
+    use tracing_subscriber::fmt;
+    let (filter, filter_warning) = env_filter(std::env::var(LOG_FILTER_ENV));
     let builder = fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
         .with_target(false);
     match format {
         LogFormat::Text => builder.init(),
@@ -2314,6 +2454,35 @@ fn init_tracing(format: LogFormat) {
             .with_current_span(true)
             .with_span_list(true)
             .init(),
+    }
+    // Emitted after the subscriber is installed so it honours --log-format.
+    if let Some(problem) = filter_warning {
+        warn!("{LOG_FILTER_ENV} is invalid ({problem}); falling back to \"{DEFAULT_LOG_FILTER}\"");
+    }
+}
+
+/// Environment variable holding the log filter directives.
+const LOG_FILTER_ENV: &str = tracing_subscriber::EnvFilter::DEFAULT_ENV;
+
+/// Build the log filter from the raw `RUST_LOG` lookup. An unset or blank
+/// variable quietly means "info"; a value that cannot be parsed also falls
+/// back to "info" but returns the parse error so it can be reported instead of
+/// silently hiding the logs someone asked for (#633).
+fn env_filter(
+    raw: Result<String, std::env::VarError>,
+) -> (tracing_subscriber::EnvFilter, Option<String>) {
+    use tracing_subscriber::EnvFilter;
+    let fallback = || EnvFilter::new(DEFAULT_LOG_FILTER);
+    match raw {
+        Err(std::env::VarError::NotPresent) => (fallback(), None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            (fallback(), Some("value is not valid Unicode".to_owned()))
+        }
+        Ok(value) if value.trim().is_empty() => (fallback(), None),
+        Ok(value) => match EnvFilter::try_new(value.trim()) {
+            Ok(filter) => (filter, None),
+            Err(e) => (fallback(), Some(format!("{:?}: {e}", value.trim()))),
+        },
     }
 }
 
@@ -2377,5 +2546,185 @@ mod cursors_lock_tests {
         std::fs::write(txwatch_poller::state_lock_path(&state), "424242\n").unwrap();
         let lock = cursors_state_lock(Some(&state), false).unwrap();
         assert!(lock.is_some_and(|l| l.is_held()));
+    }
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::env_filter;
+    use std::env::VarError;
+
+    /// #633: an unset or blank `RUST_LOG` is not an error.
+    #[test]
+    fn unset_or_blank_rust_log_is_silent() {
+        assert!(env_filter(Err(VarError::NotPresent)).1.is_none());
+        assert!(env_filter(Ok("  ".into())).1.is_none());
+    }
+
+    #[test]
+    fn valid_rust_log_is_used_without_warning() {
+        let (filter, warning) = env_filter(Ok("txwatch=debug,warn".into()));
+        assert!(warning.is_none());
+        let directives = filter.to_string();
+        assert!(directives.contains("txwatch=debug"), "{directives}");
+        assert!(directives.contains("warn"), "{directives}");
+    }
+
+    /// #633: a typo is reported with the parse error instead of being hidden.
+    #[test]
+    fn invalid_rust_log_falls_back_to_info_with_a_warning() {
+        let (filter, warning) = env_filter(Ok("txwatch=verbos".into()));
+        assert_eq!(filter.to_string(), "info");
+        let warning = warning.expect("invalid filter must be reported");
+        assert!(warning.contains("txwatch=verbos"), "{warning}");
+    }
+}
+
+#[cfg(test)]
+mod shutdown_signal_tests {
+    use super::{next_shutdown_step, ShutdownStep};
+
+    /// #634: the first signal of any kind starts a graceful shutdown.
+    #[test]
+    fn first_signal_begins_shutdown() {
+        assert_eq!(next_shutdown_step(false, true), ShutdownStep::Begin);
+        assert_eq!(next_shutdown_step(false, false), ShutdownStep::Begin);
+    }
+
+    /// #634: a second Ctrl-C forces the exit on every platform.
+    #[test]
+    fn second_ctrl_c_forces_exit() {
+        assert_eq!(next_shutdown_step(true, true), ShutdownStep::Force);
+    }
+
+    #[test]
+    fn repeated_terminate_is_ignored() {
+        assert_eq!(next_shutdown_step(true, false), ShutdownStep::Ignore);
+    }
+}
+
+#[cfg(test)]
+mod config_watch_tests {
+    use super::{config_dependency_files, watch_dir_of};
+    use std::path::{Path, PathBuf};
+    use txwatch_config::AppConfig;
+
+    const MTLS_FIXTURES: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../notifier/tests/fixtures/mtls"
+    );
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("txwatch_cli_watch_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn copy_fixture(name: &str, to: &Path) -> PathBuf {
+        let dest = to.join(name);
+        std::fs::copy(Path::new(MTLS_FIXTURES).join(name), &dest).unwrap();
+        // Config validation rejects a private key readable by others.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        dest
+    }
+
+    const CONTRACT: &str = r#"
+[[contracts]]
+label = "{label}"
+contract_id = "{id}"
+network = "testnet"
+webhook_url = "https://example.com/hook"
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    /// #631: includes in another directory, templates and certificates are
+    /// all dependencies, and each of their directories is watched.
+    #[test]
+    fn dependencies_include_templates_certificates_and_foreign_includes() {
+        let base = fresh_dir("deps");
+        let conf = base.join("conf");
+        let shared = base.join("shared");
+        let templates = base.join("templates");
+        let certs = base.join("certs");
+        for dir in [&conf, &shared, &templates, &certs] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let template = templates.join("body.j2");
+        std::fs::write(&template, "{{ label }}").unwrap();
+        let cert = copy_fixture("client.pem", &certs);
+        let key = copy_fixture("client.key", &certs);
+        let ca = copy_fixture("ca.pem", &certs);
+
+        let include = shared.join("beta.toml");
+        std::fs::write(
+            &include,
+            CONTRACT.replace("{label}", "Beta").replace(
+                "{id}",
+                "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526",
+            ),
+        )
+        .unwrap();
+
+        let root = conf.join("txwatch.toml");
+        std::fs::write(
+            &root,
+            format!(
+                r#"include = ["../shared/*.toml"]
+
+[[contracts]]
+label = "Alpha"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network = "testnet"
+  [[contracts.webhooks]]
+  url = "https://example.com/hook"
+  format = "template"
+  template_file = {template:?}
+  client_cert = {cert:?}
+  client_key = {key:?}
+  ca_cert = {ca:?}
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#,
+                template = template.to_string_lossy(),
+                cert = cert.to_string_lossy(),
+                key = key.to_string_lossy(),
+                ca = ca.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let cfg = AppConfig::from_file(&root).unwrap();
+        let files = config_dependency_files(&root, &cfg);
+        let canon = |p: &Path| p.canonicalize().unwrap();
+        let canon_files: Vec<PathBuf> = files.iter().map(|f| canon(f)).collect();
+        for expected in [&root, &include, &template, &cert, &key, &ca] {
+            assert!(
+                canon_files.contains(&canon(expected)),
+                "{} missing from {files:?}",
+                expected.display()
+            );
+        }
+
+        let dirs: Vec<PathBuf> = files.iter().map(|f| canon(&watch_dir_of(f))).collect();
+        for dir in [&conf, &shared, &templates, &certs] {
+            assert!(dirs.contains(&canon(dir)), "{} not watched", dir.display());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bare_file_name_watches_the_current_directory() {
+        assert_eq!(watch_dir_of(Path::new("txwatch.toml")), PathBuf::from("."));
+        assert_eq!(
+            watch_dir_of(Path::new("/etc/txwatch/txwatch.toml")),
+            PathBuf::from("/etc/txwatch")
+        );
     }
 }

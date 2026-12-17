@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `watch --watch-config` now watches the directory of every file the config depends on: included files in other directories (e.g. `../shared/*.toml`), and each webhook's `template_file`, `client_cert`, `client_key` and `ca_cert`. Templates and certificates are also checked for changes, so renewing a certificate triggers a reload. The set of watched directories is updated after every reload (#631).
+- An invalid `RUST_LOG` is no longer silently replaced by `info`: a warning names the bad value and the parse error. An unset or empty `RUST_LOG` still means `info` with no warning (#633).
+- On Windows a second Ctrl-C now forces an immediate exit with code 130, as on Unix; previously later presses were swallowed. Both platforms share the same shutdown logic and messages (#634).
 - State writer temp files now use unique names (`tempfile::NamedTempFile`) to prevent collisions between concurrent writers (async state writer, `save_cursors` on shutdown, reload migrations, `txwatch cursors` and `prune-cursors` commands) (#444).
 - State writer errors are now logged with `tracing::error!` instead of being silently discarded (#445).
 - `StateHandle::flush()` now waits for the writer to actually persist the latest state using a oneshot acknowledgement channel. The writer also batches queued updates with `try_recv` and runs writes in `spawn_blocking` to avoid blocking Tokio workers (#446).
@@ -32,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Logs are now written to stderr instead of stdout** (#632). Command output such as `validate --format json`, `schema` and `replay` is no longer mixed with log lines, so it can be parsed safely. If you collect logs by redirecting stdout (`txwatch watch > txwatch.log`), redirect stderr instead (`2> txwatch.log` or `> txwatch.log 2>&1`). `--log-format` is unchanged. Docker and systemd capture both streams, so no change is needed there.
 - `evaluate()` now accepts `&EvalContext` and an optional `&WarningSuppressor` instead of five positional string arguments and no suppressor (#59, #60).
 - `WatchedContract::collect_errors` and `AppConfig::validate` now collect all validation errors before returning instead of stopping at the first failure (#60).
 - Rule evaluation errors are rate-limited: only the first occurrence and every 100th recurrence are logged (#60).
