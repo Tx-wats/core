@@ -277,7 +277,22 @@ jobs:
         uses: taiki-e/install-action@cargo-hack
 
       - name: Check every feature combination
-        run: cargo hack check --workspace --feature-powerset --no-dev-deps --include-features soroban-xdr
+        run: cargo hack check --workspace --feature-powerset --no-dev-deps --include-features metrics,fuzzing
+
+  # ── Lockfile ────────────────────────────────────────────────────────────────
+  lockfile:
+    name: Cargo.lock is tracked and current
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify Cargo.lock is tracked by git
+        run: git ls-files --error-unmatch Cargo.lock
+
+      - name: Verify Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 > /dev/null
 
   # ── MSRV ────────────────────────────────────────────────────────────────────
   msrv:
@@ -377,18 +392,47 @@ jobs:
   e2e-quickstart:
     name: E2E (stellar/quickstart --local)
     runs-on: ubuntu-latest
-    services:
-      stellar:
-        image: stellar/quickstart:latest
-        ports:
-          - 8000:8000
-        options: >-
-          --health-cmd "curl -sf http://localhost:8000/friendbot"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 30
     steps:
       - uses: actions/checkout@v7
+
+      # Service containers cannot take arguments, so the standalone network
+      # never starts in --local mode. Start it explicitly instead.
+      - name: Start stellar/quickstart in --local mode
+        run: |
+          docker run -d --name stellar -p 8000:8000 \
+            stellar/quickstart:latest --local
+
+      - name: Wait for Horizon and Soroban RPC to be ready
+        run: |
+          echo "Waiting for Horizon..."
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8000/health > /dev/null; then
+              echo "Horizon is ready"
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "::error::Horizon did not become ready in time"
+              docker logs stellar || true
+              exit 1
+            fi
+            sleep 5
+          done
+
+          echo "Waiting for Soroban RPC..."
+          for i in $(seq 1 60); do
+            if curl -sf -X POST http://localhost:8000/soroban/rpc \
+              -H 'Content-Type: application/json' \
+              -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' > /dev/null; then
+              echo "Soroban RPC is ready"
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "::error::Soroban RPC did not become ready in time"
+              docker logs stellar || true
+              exit 1
+            fi
+            sleep 5
+          done
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -418,6 +462,10 @@ jobs:
           RPC_URL: http://localhost:8000/soroban/rpc
           NETWORK_PASSPHRASE: "Standalone Network ; February 2017"
         run: ./scripts/e2e-quickstart.sh
+
+      - name: Dump stellar container logs on failure
+        if: failure()
+        run: docker logs stellar || true
 
   # ── Build (release) ─────────────────────────────────────────────────────────
   build:
