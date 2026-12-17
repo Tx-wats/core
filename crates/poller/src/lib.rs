@@ -30,6 +30,8 @@ pub mod db_snapshot;
 pub use db_snapshot::{PostgresSnapshotRoutine, SnapshotMetadata};
 pub mod event_stream;
 pub use event_stream::{EventFilter, GetEventsParams, SorobanEvent};
+pub mod backtest;
+pub use backtest::{backtest, BacktestReport, RuleBacktest};
 pub mod persistence;
 pub use persistence::{
     acquire_state_lock, load_state, save_state, spawn_state_writer, state_lock_path, state_path,
@@ -1141,11 +1143,19 @@ pub struct CycleReport {
     pub skipped: u64,
     /// Rule matches dropped by a cooldown (#433).
     pub suppressed: u64,
+    /// Contracts whose poll was stopped early, or never started, because a
+    /// shutdown was requested (#635). Their state was still saved.
+    pub interrupted: u64,
 }
 
 impl CycleReport {
     pub fn is_success(&self) -> bool {
         self.poll_failures == 0 && self.webhook_failures == 0
+    }
+
+    /// Whether the run was cut short by a shutdown request.
+    pub fn was_interrupted(&self) -> bool {
+        self.interrupted > 0
     }
 }
 
@@ -1166,6 +1176,22 @@ pub async fn run_once_with_concurrency(
     cfg: AppConfig,
     dry_run: bool,
     concurrency: usize,
+) -> Result<CycleReport> {
+    // Never signalled: the sender is held until the cycle ends.
+    let (_stop_tx, stop) = watch::channel(false);
+    run_once_until(cfg, dry_run, concurrency, stop).await
+}
+
+/// Like [`run_once_with_concurrency`], but stops early when `stop` reports
+/// `true` (#635): each contract finishes the transaction it is processing,
+/// contracts not yet started are skipped, and cursors, cooldowns and
+/// NoActivity state are saved as usual. [`CycleReport::interrupted`] counts
+/// the contracts that were cut short.
+pub async fn run_once_until(
+    cfg: AppConfig,
+    dry_run: bool,
+    concurrency: usize,
+    stop: watch::Receiver<bool>,
 ) -> Result<CycleReport> {
     let client = build_poll_client(&cfg)?;
     // Issue #279: fail fast if another instance shares this cursor file.
@@ -1197,8 +1223,15 @@ pub async fn run_once_with_concurrency(
         state.no_activity_states =
             no_activity_by_index(&contract.rules, &no_activity.remove(&key).unwrap_or_default());
         let mut tracker = cooldowns.remove(&key).unwrap_or_default();
+        state.stop = Some(stop.clone());
         tasks.spawn(async move {
             let _permit = permit.acquire_owned().await;
+            if state.stop_requested() {
+                // Never started: keep its saved state untouched.
+                state.interrupted = true;
+                let result = Ok((0, 0, 0, 0));
+                return (key, contract, contract_cursors, state, tracker, result);
+            }
             let result = poll_contract(
                 &client,
                 &HorizonSource::new(&client, poll_base_url(&contract)),
@@ -1223,6 +1256,7 @@ pub async fn run_once_with_concurrency(
                 }
                 cooldowns.insert(key.clone(), tracker);
                 let suppressed = state.suppressed;
+                report.interrupted += u64::from(state.interrupted);
                 no_activity.insert(
                     key.clone(),
                     no_activity_by_rule(&contract.rules, &state.no_activity_states),
@@ -1547,6 +1581,17 @@ pub struct ContractPollState {
     pub last_ledger: Option<u32>,
     /// Whether the last poll cycle stopped with transactions still pending.
     pub backlogged: bool,
+    /// Set by `watch --once` (#635): when it reports `true`, the poll stops
+    /// after the transaction in progress so the state can be saved.
+    pub(crate) stop: Option<watch::Receiver<bool>>,
+    /// Whether the last poll cycle was cut short by `stop`.
+    pub interrupted: bool,
+}
+
+impl ContractPollState {
+    fn stop_requested(&self) -> bool {
+        self.stop.as_ref().is_some_and(|stop| *stop.borrow())
+    }
 }
 
 /// Env var holding the ledger lag above which a warning is logged.
@@ -1641,6 +1686,7 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
     let mut skipped = 0u64;
     state.suppressed = 0;
     state.backlogged = false;
+    state.interrupted = false;
     // Contract events per ledger, fetched at most once per cycle and only
     // when the contract has an EventEmitted rule.
     let mut events_by_ledger: HashMap<u32, Vec<RpcEvent>> = HashMap::new();
@@ -1660,7 +1706,12 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
 
     let mut page_cursor = cursor.clone();
     let mut pages_fetched = 0usize;
-    loop {
+    'pages: loop {
+        if state.stop_requested() {
+            state.interrupted = true;
+            state.backlogged = true;
+            break;
+        }
         if pages_fetched >= max_pages {
             warn!(
                 contract = %contract.label,
@@ -1723,6 +1774,14 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
         info!(contract = %contract.label, count = page_len, "fetched new transactions");
 
         for record in records {
+            // #635: finish the transaction in progress, then stop; the cursor
+            // has advanced exactly past what was processed and delivered.
+            if state.stop_requested() {
+                info!(contract = %contract.label, "stop requested — saving state after the current transaction");
+                state.interrupted = true;
+                state.backlogged = true;
+                break 'pages;
+            }
             let paging_token = record.tx.paging_token.clone();
             let tx_hash = record.tx.hash.clone();
 
@@ -1875,8 +1934,15 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 if contract.batch_alerts {
                     batch.push(payload);
                 } else {
-                    deliver_payload(client, contract, &payload, dry_run, &mut webhook_failures)
-                        .await;
+                    deliver_payload(
+                        client,
+                        contract,
+                        &payload,
+                        dry_run,
+                        LatencyRecording::On,
+                        &mut webhook_failures,
+                    )
+                    .await;
                 }
             }
         }
@@ -1892,6 +1958,9 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
 
     // ── NoActivity poll-cycle check ───────────────────────────────────────────
     let now = chrono::Utc::now();
+    // An interrupted cycle has not seen every transaction, so it cannot tell
+    // whether the contract went quiet.
+    let check_quiet = !state.interrupted;
     // Ensure we have enough slots for all rules.
     if state.no_activity_states.len() < contract.rules.len() {
         state
@@ -1899,7 +1968,7 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
             .resize_with(contract.rules.len(), Default::default);
     }
     for (idx, rule) in contract.rules.iter().enumerate() {
-        if !matches!(rule.rule, txwatch_config::AlertRule::NoActivity { .. }) {
+        if !check_quiet || !matches!(rule.rule, txwatch_config::AlertRule::NoActivity { .. }) {
             continue;
         }
         if let Some(payload) = check_no_activity(
@@ -1922,7 +1991,15 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
             if contract.batch_alerts {
                 batch.push(payload);
             } else {
-                deliver_payload(client, contract, &payload, dry_run, &mut webhook_failures).await;
+                deliver_payload(
+                    client,
+                    contract,
+                    &payload,
+                    dry_run,
+                    LatencyRecording::On,
+                    &mut webhook_failures,
+                )
+                .await;
             }
         }
     }
@@ -1939,7 +2016,15 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
         if contract.batch_alerts {
             batch.push(summary);
         } else {
-            deliver_payload(client, contract, &summary, dry_run, &mut webhook_failures).await;
+            deliver_payload(
+                client,
+                contract,
+                &summary,
+                dry_run,
+                LatencyRecording::On,
+                &mut webhook_failures,
+            )
+            .await;
         }
     }
 
@@ -1976,6 +2061,12 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
             delivery.is_ok(),
             started.elapsed().as_secs_f64(),
         );
+        #[cfg(feature = "metrics")]
+        if delivery.is_ok() {
+            for alert in chunk {
+                observe_alert_latency(&contract.label, "txwatch", alert);
+            }
+        }
         if let Err(e) = delivery {
             error!(contract = %contract.label, alerts = chunk.len(), error = %e,
                 "batched webhook delivery failed");
@@ -2003,8 +2094,37 @@ pub async fn deliver_alert(
     payload: &txwatch_rules::AlertPayload,
 ) -> u64 {
     let mut failures = 0u64;
-    deliver_payload(client, contract, payload, false, &mut failures).await;
+    // #642: a replay is not live; its latency would be meaningless.
+    deliver_payload(
+        client,
+        contract,
+        payload,
+        false,
+        LatencyRecording::Off,
+        &mut failures,
+    )
+    .await;
     failures
+}
+
+/// Whether successful deliveries feed `txwatch_alert_latency_seconds` (#642).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LatencyRecording {
+    /// Live alerts from a poll.
+    On,
+    /// `replay --send`.
+    Off,
+}
+
+/// Record the end-to-end latency of `payload` (#642). Synthetic alerts
+/// (`NoActivity`, cooldown summaries) have no transaction and are skipped.
+#[cfg(feature = "metrics")]
+fn observe_alert_latency(contract: &str, format: &str, payload: &txwatch_rules::AlertPayload) {
+    if payload.transaction_hash.is_empty() {
+        return;
+    }
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    metrics::observe_alert_latency(contract, format, now - payload.timestamp as f64);
 }
 
 /// Deliver a single `AlertPayload` to the contract's webhook, counting any
@@ -2014,6 +2134,7 @@ async fn deliver_payload(
     contract: &WatchedContract,
     payload: &txwatch_rules::AlertPayload,
     dry_run: bool,
+    latency: LatencyRecording,
     webhook_failures: &mut u64,
 ) {
     info!(contract = %contract.label, rule = %payload.rule_triggered,
@@ -2055,7 +2176,7 @@ async fn deliver_payload(
         .filter(|d| d.accepts(payload.severity.as_ref(), &payload.rule_type))
         .collect();
 
-    *webhook_failures += deliver_to_all(client, contract, &destinations, payload).await;
+    *webhook_failures += deliver_to_all(client, contract, &destinations, payload, latency).await;
 }
 
 /// Delivers `payload` to every destination concurrently; each destination has
@@ -2066,6 +2187,7 @@ async fn deliver_to_all(
     contract: &WatchedContract,
     destinations: &[WebhookDestination],
     payload: &txwatch_rules::AlertPayload,
+    latency: LatencyRecording,
 ) -> u64 {
     let deliveries = destinations
         .iter()
@@ -2083,8 +2205,12 @@ async fn deliver_to_all(
                 delivery.is_ok(),
                 started.elapsed().as_secs_f64(),
             );
+            #[cfg(feature = "metrics")]
+            if delivery.is_ok() && latency == LatencyRecording::On {
+                observe_alert_latency(&contract.label, &destination.format.to_string(), payload);
+            }
             #[cfg(not(feature = "metrics"))]
-            let _ = index;
+            let _ = (index, latency);
             (destination, delivery)
         });
 

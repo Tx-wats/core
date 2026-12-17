@@ -230,6 +230,45 @@
       ]
     },
     {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Alert latency (ledger close to delivery)",
+      "description": "Seconds from the transaction's ledger close to successful webhook delivery (txwatch_alert_latency_seconds). Includes Horizon ingestion delay, the poll interval and delivery retries.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 29
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, sum by (le, contract) (rate(txwatch_alert_latency_seconds_bucket{contract=~\"$contract\"}[$__rate_interval])))",
+          "legendFormat": "{{contract}} p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le, contract) (rate(txwatch_alert_latency_seconds_bucket{contract=~\"$contract\"}[$__rate_interval])))",
+          "legendFormat": "{{contract}} p95"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le, contract) (rate(txwatch_alert_latency_seconds_bucket{contract=~\"$contract\"}[$__rate_interval])))",
+          "legendFormat": "{{contract}} p99"
+        }
+      ]
+    },
+    {
       "id": 7,
       "type": "table",
       "title": "Build info",

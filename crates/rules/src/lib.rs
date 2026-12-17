@@ -1378,7 +1378,9 @@ fn matched_events(rule: &AlertRule, tx: &EnrichedTransaction) -> Vec<ContractEve
 // NOTE: When adding a new AlertRule variant, update both `eval_rule()` and
 // `rule_label()` together. Rust's exhaustive matching catches missing arms,
 // but this convention should be preserved for new rule variants.
-fn rule_label(rule: &AlertRule) -> String {
+/// The label a rule fires under (`rule_triggered` in alert payloads), e.g.
+/// `LargeTransfer(>=100XLM)`.
+pub fn rule_label(rule: &AlertRule) -> String {
     match rule {
         AlertRule::AnyTransaction => "AnyTransaction".into(),
         AlertRule::TransactionFailed => "TransactionFailed".into(),

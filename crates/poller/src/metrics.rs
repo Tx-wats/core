@@ -13,6 +13,9 @@
 //! - `txwatch_webhook_deliveries_total{contract,format,destination,outcome}` — webhook deliveries;
 //!   `destination` is the destination's index in the contract's list, never its URL
 //! - `txwatch_webhook_delivery_duration_seconds{format,outcome}` — webhook delivery latency (incl. retries)
+//! - `txwatch_alert_latency_seconds{contract,format}` — end-to-end latency: from the ledger close
+//!   of the alert's transaction until a receiver accepted the alert. Synthetic alerts (`NoActivity`,
+//!   cooldown summaries) and `replay --send` are not observed
 //! - `txwatch_webhook_destination_unhealthy{contract,destination}` — 1 when a webhook
 //!   destination is persistently failing, 0 otherwise; `destination` is the
 //!   destination's index in the contract's list, never its URL
@@ -204,6 +207,34 @@ fn webhook_delivery_duration() -> &'static HistogramVec {
         )
         .expect("register txwatch_webhook_delivery_duration_seconds")
     })
+}
+
+/// End-to-end latency buckets: a poll interval (≥ 5 s) plus enrichment and
+/// delivery, up to a backlog of an hour.
+const ALERT_LATENCY_BUCKETS: &[f64] = &[
+    1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+];
+
+fn alert_latency() -> &'static HistogramVec {
+    static H: OnceLock<HistogramVec> = OnceLock::new();
+    H.get_or_init(|| {
+        register_histogram_vec!(
+            "txwatch_alert_latency_seconds",
+            "Seconds from the ledger close of an alert's transaction until a receiver accepted the alert",
+            &["contract", "format"],
+            ALERT_LATENCY_BUCKETS.to_vec()
+        )
+        .expect("register txwatch_alert_latency_seconds")
+    })
+}
+
+/// Observe one alert's end-to-end latency (#642): `seconds` from its
+/// transaction's ledger close until successful delivery. Negative values
+/// (clock skew) are recorded as 0.
+pub fn observe_alert_latency(contract: &str, format: &str, seconds: f64) {
+    alert_latency()
+        .with_label_values(&[contract, format])
+        .observe(seconds.max(0.0));
 }
 
 fn webhook_destination_unhealthy() -> &'static IntGaugeVec {

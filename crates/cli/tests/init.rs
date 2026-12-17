@@ -415,3 +415,78 @@ fn init_create_new_prevents_silent_overwrite() {
         "existing file must not be overwritten without --force"
     );
 }
+
+fn init_args() -> Vec<&'static str> {
+    vec![
+        "--contract-id",
+        CONTRACT_ID,
+        "--webhook-url",
+        "https://hooks.example.com/alerts",
+    ]
+}
+
+/// #636: by default the starter config saves its position next to itself and
+/// explains why.
+#[test]
+fn init_adds_a_cursor_file_by_default() {
+    let output = fresh_output("cursor_default");
+    let result = init(&output, &init_args());
+    assert!(
+        result.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let written = fs::read_to_string(&output).unwrap();
+    let expected = output.with_file_name("txwatch_init_cursor_default-cursors.json");
+    let line = format!(
+        "cursor_file = {}",
+        serde_json::to_string(&expected.to_string_lossy()).unwrap()
+    );
+    assert!(written.contains(&line), "missing {line:?} in:\n{written}");
+    assert!(written.contains("resumes where it stopped"), "{written}");
+
+    let cfg = txwatch_config::AppConfig::from_file(&output).unwrap();
+    assert_eq!(
+        cfg.cursor_file.as_deref(),
+        Some(expected.to_string_lossy().as_ref())
+    );
+}
+
+#[test]
+fn init_uses_the_given_cursor_file() {
+    let output = fresh_output("cursor_custom");
+    let mut args = init_args();
+    args.extend(["--cursor-file", "/var/lib/txwatch/cursors.json"]);
+    let result = init(&output, &args);
+    assert!(result.status.success());
+    let cfg = txwatch_config::AppConfig::from_file(&output).unwrap();
+    assert_eq!(
+        cfg.cursor_file.as_deref(),
+        Some("/var/lib/txwatch/cursors.json")
+    );
+}
+
+/// #636: `--no-cursor-file` leaves it out but still explains the trade-off.
+#[test]
+fn init_can_leave_the_cursor_file_out() {
+    let output = fresh_output("cursor_none");
+    let mut args = init_args();
+    args.push("--no-cursor-file");
+    let result = init(&output, &args);
+    assert!(result.status.success());
+    let written = fs::read_to_string(&output).unwrap();
+    assert!(written.contains("# cursor_file ="), "{written}");
+    assert!(written.contains("skips whatever happened"), "{written}");
+    let cfg = txwatch_config::AppConfig::from_file(&output).unwrap();
+    assert_eq!(cfg.cursor_file, None);
+}
+
+#[test]
+fn cursor_file_flags_conflict() {
+    let output = fresh_output("cursor_conflict");
+    let mut args = init_args();
+    args.extend(["--cursor-file", "x.json", "--no-cursor-file"]);
+    let result = init(&output, &args);
+    assert!(!result.status.success());
+    assert!(!output.exists());
+}

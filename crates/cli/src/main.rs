@@ -278,6 +278,16 @@ enum Command {
         #[arg(long, default_value = "txwatch.toml")]
         output: PathBuf,
 
+        /// File that saves each contract's position so a restart resumes where
+        /// it stopped. Default: `<output name>-cursors.json` next to the config
+        #[arg(long, value_name = "PATH", conflicts_with = "no_cursor_file")]
+        cursor_file: Option<PathBuf>,
+
+        /// Leave `cursor_file` out: every start begins at the newest
+        /// transaction and skips whatever happened while TxWatch was down
+        #[arg(long)]
+        no_cursor_file: bool,
+
         /// Overwrite the output file if it already exists
         #[arg(long)]
         force: bool,
@@ -307,6 +317,30 @@ enum Command {
         /// Replay even when the transaction does not appear to involve the contract
         #[arg(long)]
         force: bool,
+    },
+
+    /// Count what a contract's rules would have produced over a ledger range
+    ///
+    /// Runs every rule against the contract's transactions in ledgers
+    /// --from..=--to, measuring cooldowns, Rate windows and NoActivity quiet
+    /// periods in ledger time, and prints matches, alerts and suppressed
+    /// matches per rule. Never sends a webhook.
+    Backtest {
+        /// Label of the configured contract whose rules to evaluate
+        #[arg(long)]
+        contract: String,
+
+        /// First ledger of the range (inclusive)
+        #[arg(long, value_name = "LEDGER")]
+        from: u32,
+
+        /// Last ledger of the range (inclusive)
+        #[arg(long, value_name = "LEDGER")]
+        to: u32,
+
+        /// Output format: a table, or one JSON object on stdout
+        #[arg(long, value_enum, default_value = "text")]
+        format: OutputFormat,
     },
 
     /// Inspect, set, or reset saved poll cursors
@@ -724,6 +758,8 @@ async fn main() -> Result<()> {
             ref label,
             ref rules,
             ref output,
+            ref cursor_file,
+            no_cursor_file,
             force,
             non_interactive,
         } => {
@@ -804,6 +840,13 @@ async fn main() -> Result<()> {
                 }
             };
 
+            // #636: persist the position by default so a restart does not skip
+            // what happened while the process was down.
+            let cursor_file = (!no_cursor_file).then(|| {
+                cursor_file
+                    .clone()
+                    .unwrap_or_else(|| default_init_cursor_file(output))
+            });
             let raw = render_init_config(
                 &contract_id,
                 &network,
@@ -811,6 +854,7 @@ async fn main() -> Result<()> {
                 &webhook_url,
                 &label,
                 rules,
+                cursor_file.as_deref(),
             )?;
 
             // Validate with the config crate before touching the filesystem.
@@ -1038,6 +1082,23 @@ async fn main() -> Result<()> {
             }
         }
 
+        Command::Backtest {
+            ref contract,
+            from,
+            to,
+            format,
+        } => {
+            let cfg = load_config(&cli)?;
+            let contract = find_contract_by_label(&cfg, contract)?;
+            let client = build_client().context("failed to build HTTP client")?;
+            // #637: evaluation only; this path never reaches the notifier.
+            let report = txwatch_poller::backtest(&client, &contract, from, to).await?;
+            match format {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                OutputFormat::Text => print_backtest(&report),
+            }
+        }
+
         Command::Schema { payload, batch } => {
             if batch {
                 println!(
@@ -1074,6 +1135,11 @@ async fn main() -> Result<()> {
                 None => cfg.effective_concurrency(),
             };
 
+            // Graceful shutdown: installed before the `--once` branch so a cron
+            // or CronJob run that is stopped still saves its state (#635).
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            spawn_signal_handlers(shutdown_tx);
+
             if once {
                 info!(
                     version = VERSION,
@@ -1083,7 +1149,7 @@ async fn main() -> Result<()> {
                     "running a single TxWatch poll cycle"
                 );
                 let report =
-                    txwatch_poller::run_once_with_concurrency(cfg, dry_run, concurrency).await?;
+                    txwatch_poller::run_once_until(cfg, dry_run, concurrency, shutdown_rx).await?;
                 info!(
                     transactions = report.transactions,
                     alerts = report.alerts,
@@ -1091,8 +1157,16 @@ async fn main() -> Result<()> {
                     webhook_failures = report.webhook_failures,
                     skipped = report.skipped,
                     suppressed = report.suppressed,
+                    interrupted = report.interrupted,
                     "poll cycle finished"
                 );
+                if report.was_interrupted() {
+                    warn!(
+                        contracts = report.interrupted,
+                        "poll cycle interrupted — state saved; the next run resumes from it"
+                    );
+                    std::process::exit(INTERRUPTED_EXIT_CODE);
+                }
                 if !report.is_success() {
                     return Err(anyhow::anyhow!(
                         "poll cycle had {} failed contract poll(s) and {} failed webhook delivery(ies)",
@@ -1110,10 +1184,6 @@ async fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-
-            // Graceful shutdown: allow the current poll cycle to finish before exiting.
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            spawn_signal_handlers(shutdown_tx);
 
             #[cfg(feature = "metrics")]
             if let Some(addr) = metrics_addr {
@@ -1241,6 +1311,17 @@ fn value_or_prompt(value: &Option<String>, label: &str) -> Result<String> {
 ///   large-transfer=<xlm>   → type = "LargeTransfer" with threshold_xlm = <xlm>
 ///   high-fee=<stroops>     → type = "HighFee" with threshold_stroops = <stroops>
 ///   function=<name>        → type = "FunctionCalled" with function_name = <name>
+/// `txwatch init`'s default `cursor_file`: `<config stem>-cursors.json` in the
+/// config's directory, e.g. `txwatch.toml` → `txwatch-cursors.json`.
+fn default_init_cursor_file(output: &Path) -> PathBuf {
+    let stem = output
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "txwatch".to_owned());
+    output.with_file_name(format!("{stem}-cursors.json"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_init_config(
     contract_id: &str,
     network: &str,
@@ -1248,6 +1329,7 @@ fn render_init_config(
     webhook_url: &str,
     label: &str,
     rule_presets: &[String],
+    cursor_file: Option<&Path>,
 ) -> Result<String> {
     // TOML basic strings share JSON's escaping, so serde_json quotes values safely.
     let quote = |s: &str| serde_json::to_string(s);
@@ -1271,10 +1353,28 @@ fn render_init_config(
         None => quote(network)?,
     };
 
+    // #636: explain what the position file is for, whether or not it is set.
+    let cursor_toml = match cursor_file {
+        Some(path) => format!(
+            "# Saves each contract's position, so a restart resumes where it stopped\n\
+             # instead of skipping whatever happened while TxWatch was down. Relative\n\
+             # paths are resolved against the working directory. Remove this line to\n\
+             # always start from the newest transaction.\n\
+             cursor_file = {}\n",
+            quote(&path.to_string_lossy())?
+        ),
+        None => "# cursor_file = \"txwatch-cursors.json\"\n\
+                 # Without cursor_file every start begins at the newest transaction and\n\
+                 # skips whatever happened while TxWatch was down. Uncomment it to resume\n\
+                 # from the saved position instead.\n"
+            .to_owned(),
+    };
+
     Ok(format!(
         r#"# Generated by `txwatch init`. See docs/configuration.md for every option.
 poll_interval_seconds = 10
 
+{cursor_toml}
 [[contracts]]
 label       = {label}
 contract_id = {contract_id}
@@ -1288,6 +1388,7 @@ webhook_url = {webhook_url}
         network = network_value,
         webhook_url = quote(webhook_url)?,
         rule_toml = rule_toml,
+        cursor_toml = cursor_toml,
     ))
 }
 
@@ -1351,6 +1452,53 @@ fn required_config(path: &Path) -> Result<PathBuf> {
     }
     Ok(path.to_path_buf())
 }
+
+fn print_backtest(report: &txwatch_poller::BacktestReport) {
+    println!(
+        "Backtest of '{}' ({}) over ledgers {}..={}",
+        report.contract, report.network, report.from_ledger, report.to_ledger
+    );
+    if let (Some(from), Some(to)) = (report.from_time, report.to_time) {
+        println!("  {} → {}", from.to_rfc3339(), to.to_rfc3339());
+    }
+    println!(
+        "  {} transaction(s) evaluated{}",
+        report.transactions,
+        if report.skipped > 0 {
+            format!(", {} skipped", report.skipped)
+        } else {
+            String::new()
+        }
+    );
+    let width = report
+        .rules
+        .iter()
+        .map(|r| r.rule.chars().count())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    println!();
+    println!(
+        "  {:<width$}  {:>8}  {:>8}  {:>10}",
+        "rule", "matches", "alerts", "suppressed"
+    );
+    for rule in &report.rules {
+        println!(
+            "  {:<width$}  {:>8}  {:>8}  {:>10}",
+            rule.rule, rule.matches, rule.alerts, rule.suppressed
+        );
+    }
+    println!();
+    println!(
+        "{} alert(s) would have been sent. No webhooks were sent.",
+        report.alerts
+    );
+}
+
+/// Exit code of a `watch --once` run stopped by a signal after saving its
+/// state (#635): `EX_TEMPFAIL` from sysexits(3), "try again later". Distinct
+/// from 0 (success), 1 (failure) and 130 (forced exit, state not saved).
+const INTERRUPTED_EXIT_CODE: i32 = 75;
 
 /// Forward SIGINT, SIGTERM and SIGQUIT into `shutdown_tx` so containers and
 /// systemd (`docker stop`, Kubernetes) shut down cleanly. A second SIGINT
