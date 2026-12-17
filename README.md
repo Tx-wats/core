@@ -176,6 +176,8 @@ Commands:
   replay --contract <label> --tx <hash> [--send]
                                  Evaluate a contract's rules against one transaction
   init                           Write a starter config (prompts for anything not passed)
+  status [--format text|json] [--stale-after <SECONDS>]
+                                 Show each contract's cursor, last poll, incidents and cooldowns
   completions <shell>            Print a completion script (bash, zsh, fish, powershell, elvish)
   man                            Print the txwatch(1) man page
 ```
@@ -193,6 +195,14 @@ The generated file is validated before it's written, and an existing file is onl
 `replay` fetches a historical transaction and its operations from Horizon, runs the named
 contract's rules against it and prints every matched rule with its webhook payload, so rule authors
 can check "would my rules have fired for transaction X?". Nothing is sent unless `--send` is given.
+
+`status` reads the state file (`state_file`, else `cursor_file`) and shows, per contract, the saved
+cursor and its ledger, when it last polled successfully and how long ago, open `NoActivity`
+incidents and rules inside their cooldown window. It does not take the state lock, so it works
+while `txwatch watch` is running, and needs no metrics build. It exits `1` when an enabled contract
+is stale: never polled, or not polled within `--stale-after` seconds (default: twice its poll
+interval plus 60 s, since poll times are written to the state file at most once a minute). Use
+`--format json` for scripts and health checks.
 
 `validate --format json` prints the parsed config as a single JSON object (webhook secrets are
 redacted to `webhook_secret_set`), or `{"valid": false, "error": "..."}` with exit code 1.
@@ -412,8 +422,14 @@ is the destination's index, never its URL), the Horizon request latency histogra
 delivery latency histogram `txwatch_webhook_delivery_duration_seconds` (`format`, `outcome`;
 buckets up to 60 s), per-contract freshness gauges, `txwatch_ledger_lag` (ledgers behind
 Horizon's latest ledger; a warning is logged above `TXWATCH_LEDGER_LAG_WARN_THRESHOLD`,
-default 720) and `txwatch_build_info`. Series of contracts removed or relabelled by a reload
-are deleted. Without the feature (the default build), the `--metrics-addr` flag doesn't exist.
+default 720), `txwatch_webhook_destination_unhealthy` (`contract`, `destination` index; 1 while a
+destination's last delivery failed after all retries) and `txwatch_build_info`. Config reloads
+(`SIGHUP` or `--watch-config`) are counted by `txwatch_config_reloads_total{outcome}`, with
+`txwatch_config_last_reload_success_timestamp_seconds` and `txwatch_config_out_of_sync` (1 while
+a rejected reload leaves the previous config running). Series of contracts removed or relabelled
+by a reload, and of webhook destinations removed by one, are deleted. Set
+`readiness_include_webhooks = true` to make `/readyz` fail while a destination is unhealthy.
+Without the feature (the default build), the `--metrics-addr` flag doesn't exist.
 
 Library users can call `txwatch_poller::serve_metrics(addr, shutdown)` themselves before
 `run_with_shutdown`, with `txwatch-poller`'s `metrics` feature enabled.

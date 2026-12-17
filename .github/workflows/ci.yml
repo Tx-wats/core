@@ -27,6 +27,9 @@ jobs:
 
   # Issue #376: the default Docker image builds with `--features metrics`, so
   # check that exact feature set on its own, fast job.
+  # NOTE (#639): this job must be configured as a required status check for
+  # merges (branch protection on `main`); while it was optional, four type
+  # errors landed and the Docker image could not be built.
   check-metrics:
     name: Cargo check (metrics feature)
     runs-on: ubuntu-latest

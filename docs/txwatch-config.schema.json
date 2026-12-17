@@ -1,183 +1,1296 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/txwatch/txwatch/docs/txwatch-config.schema.json",
   "title": "AppConfig",
-  "description": "Schema for txwatch TOML configuration files.",
   "type": "object",
-  "required": ["contracts"],
   "properties": {
-    "poll_interval_seconds": { "type": "integer", "minimum": 5, "maximum": 3600, "default": 10 },
-    "cursor_file": { "type": ["string", "null"] },
-    "http_pool_max_idle_per_host": { "type": "integer", "minimum": 1, "maximum": 100, "default": 10 },
-    "http_tcp_keepalive_secs": { "type": "integer", "minimum": 0, "maximum": 7200, "default": 30 },
-    "http_connection_verbose": { "type": ["boolean", "null"] },
-    "max_pages_per_cycle": { "type": ["integer", "null"], "minimum": 1, "maximum": 1000, "description": "Maximum Horizon pages (200 transactions each) fetched per contract in one poll cycle. Default: 10." },
-    "max_contracts": { "type": ["integer", "null"], "minimum": 1, "maximum": 10000, "description": "Maximum number of [[contracts]] entries. Default: 100." },
-    "concurrency": { "type": ["integer", "null"], "minimum": 1, "maximum": 256, "description": "Maximum number of contracts polled concurrently in one cycle (used by watch and watch --once). Default: 8. Maximum: 256." },
-    "state_file": { "type": ["string", "null"], "description": "Path to the JSON state file used to persist per-contract cursors and rule state across restarts. When unset, state is kept in memory only and cursors restart from the beginning on each run." },
-    "readiness_policy": { "$ref": "#/$defs/ReadinessPolicy" },
-    "include": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Glob patterns selecting additional TOML files to merge into this configuration (e.g. \"contracts/*.toml\"). Matched files are loaded and their [[contracts]] entries appended." },
-    "cooldown_summary": { "type": ["boolean", "null"], "description": "When true, log a summary of alerts suppressed by rule cooldowns at the end of each poll cycle. Default: false." },
-    "min_severity": { "$ref": "#/$defs/Severity", "description": "Minimum severity an alert must have to be delivered. Alerts below this level are dropped before dispatch. Default: \"info\"." },
-    "rule_types": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Allowlist of rule type names (e.g. \"LargeTransfer\", \"EventEmitted\"). When set, only rules whose type appears in this list are evaluated; all others are skipped." },
-    "contracts": { "type": "array", "items": { "$ref": "#/$defs/WatchedContract" }, "minItems": 1, "description": "Watched contracts. Each entry defines a contract, its network, and the rules evaluated against its transactions and events." }
-    "concurrency": { "type": ["integer", "null"], "minimum": 1, "maximum": 256, "description": "Maximum number of contracts polled concurrently in one cycle (used by watch and watch --once). Default: 10." },
-    "state_file": { "type": ["string", "null"], "description": "Path to the persisted watcher state file. Defaults to the platform state directory." },
-    "readiness_policy": { "$ref": "#/$defs/ReadinessPolicy" },
-    "include": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Glob patterns of additional config files to merge into this one." },
-    "cooldown_summary": { "type": ["boolean", "null"], "description": "Emit a summary alert when a rule is suppressed by its cooldown. Default: false." },
-    "min_severity": { "$ref": "#/$defs/Severity" },
-    "rule_types": { "type": ["array", "null"], "items": { "type": "string" }, "description": "Restrict alerting to these rule types; unset means all types." },
-    "template_file": { "type": ["string", "null"], "description": "Path to a custom alert message template file." },
-    "contracts": { "type": "array", "items": { "$ref": "#/$defs/WatchedContract" }, "minItems": 1 }
-  },
-  "$defs": {
-    "WatchedContract": {
-      "type": "object", "required": ["label", "contract_id", "network", "rules"], "additionalProperties": false,
-      "anyOf": [
-        { "required": ["webhook_url"] },
-        { "required": ["webhooks"], "properties": { "webhooks": { "minItems": 1 } } }
+    "concurrency": {
+      "description": "Maximum number of contracts polled concurrently by `watch --once`.\nMust be between 1 and 256. Default: 8.",
+      "type": [
+        "integer",
+        "null"
       ],
-      "properties": {
-        "label": { "type": "string", "maxLength": 128, "description": "Human-readable name used in logs and alert payloads." },
-        "contract_id": { "type": "string", "pattern": "^C[A-Z2-7]{55}$", "description": "Stellar contract ID (strkey, starting with \"C\")." },
-        "network": { "oneOf": [
-          { "enum": ["mainnet", "testnet", "futurenet"] },
-          { "type": "object", "required": ["horizon_url"], "additionalProperties": false,
-            "properties": {
-              "horizon_url": { "type": "string", "format": "uri", "description": "Horizon endpoint for this network." },
-              "rpc_url": { "type": ["string", "null"], "format": "uri", "description": "Soroban RPC endpoint for this network." },
-              "explorer_url": { "type": ["string", "null"], "format": "uri", "description": "Block explorer base URL used to build links in alert payloads." },
-              "passphrase": { "type": ["string", "null"], "description": "Network passphrase used when signing or decoding transactions." }
-            } }
-        ], "description": "Network name (\"mainnet\", \"testnet\", \"futurenet\") or an inline table with explicit endpoints." },
-        "soroban_rpc_url": { "type": ["string", "null"], "format": "uri", "description": "Soroban RPC endpoint used for contract event lookups." },
-        "webhook_url": { "type": "string", "format": "uri", "description": "Shorthand for a single destination; described by the webhook_* fields." },
-        "webhook_secret": { "type": ["string", "null"], "description": "HMAC secret used to sign requests to the shorthand webhook_url destination." },
-        "webhook_format": { "$ref": "#/$defs/WebhookFormat", "description": "Payload format for the shorthand webhook_url destination. Default: \"txwatch\"." },
-        "webhook_headers": { "$ref": "#/$defs/WebhookHeaders", "description": "Extra HTTP headers for the shorthand webhook_url destination." },
-        "webhook_routing_key": { "type": ["string", "null"], "description": "PagerDuty routing key; required when webhook_format = \"pagerduty\"." },
-        "webhooks": { "type": "array", "items": { "$ref": "#/$defs/WebhookDestination" }, "description": "Additional webhook destinations. May be combined with webhook_url." },
-        "poll_interval_seconds": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600, "description": "Per-contract poll interval override in seconds. Defaults to the top-level poll_interval_seconds." },
-        "batch_alerts": { "type": "boolean", "default": false, "description": "Deliver each poll cycle's alerts as one {\"alerts\": [...]} POST (split into batches of at most 50)." },
-        "rules": { "type": "array", "items": { "$ref": "#/$defs/AlertRule" }, "minItems": 1, "description": "Alert rules evaluated for this contract." }
+      "format": "uint",
+      "default": null,
+      "minimum": 0
+    },
+    "contracts": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/WatchedContract"
       }
     },
-    "WebhookFormat": { "enum": ["txwatch", "slack", "discord", "pagerduty", "teams", "template"], "default": "txwatch" },
-    "WebhookFormat": { "enum": ["txwatch", "slack", "discord", "pagerduty", "teams"], "default": "txwatch" },
-    "Severity": { "enum": ["info", "warning", "critical"], "default": "info", "description": "Minimum severity an alert must have to be delivered." },
-    "ReadinessPolicy": {
-      "oneOf": [
-        { "enum": ["strict", "lenient", "disabled"] },
-        {
-          "type": "object", "additionalProperties": false,
-          "properties": {
-            "require_horizon": { "type": "boolean", "default": true },
-            "require_rpc": { "type": "boolean", "default": false },
-            "require_webhooks": { "type": "boolean", "default": false },
-            "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 30 }
-          }
-        }
+    "cursor_file": {
+      "description": "Optional path to a JSON file used to persist the cursor map across restarts.\nWhen set, the poller will load cursors from this file on startup and write\nthe updated cursor map after each poll cycle. If absent, cursors default\nto the Horizon keyword `now` and are not persisted.",
+      "type": [
+        "string",
+        "null"
       ],
-      "description": "Controls which dependencies must be reachable before the watcher starts. Default: \"strict\"."
+      "default": null
     },
-    "WebhookHeaders": {
+    "http_connection_verbose": {
+      "description": "Enable verbose output for HTTP connection pool debug information.\nOnly useful for troubleshooting connection issues.\nDefault: false.",
+      "type": [
+        "boolean",
+        "null"
+      ],
+      "default": null
+    },
+    "http_pool_max_idle_per_host": {
+      "description": "Maximum number of idle connections per host in the HTTP connection pool.\nLower values reduce memory usage; higher values improve throughput for many contracts.\nMust be 1–100. Default: 10.",
+      "type": "integer",
+      "format": "uint",
+      "default": 10,
+      "minimum": 0
+    },
+    "http_tcp_keepalive_secs": {
+      "description": "TCP keepalive interval in seconds for idle HTTP connections.\nHelps detect stalled connections quickly; 0 disables keepalive.\nMust be <= 7200. Default: 30 seconds.",
+      "type": "integer",
+      "format": "uint64",
+      "default": 30,
+      "minimum": 0
+    },
+    "include": {
+      "description": "Optional list of glob patterns for files to include.\nLoaded in deterministic order (sorted lexicographically).",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "max_contracts": {
+      "description": "Maximum number of `[[contracts]]` entries (1–10000). Default: 100.\nRaise it only when the Horizon instance (typically your own) can take\nthe extra polling load.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "default": null,
+      "minimum": 0
+    },
+    "max_pages_per_cycle": {
+      "description": "Maximum Horizon pages (200 transactions each) fetched per contract in one\npoll cycle (1–1000). When the cap is hit the poller logs a warning and\ncontinues from the saved cursor on the next cycle. Default: 10.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint",
+      "default": null,
+      "minimum": 0
+    },
+    "poll_interval_seconds": {
+      "description": "Default polling interval in seconds for every contract (5–3600).\nDefault: 10.",
+      "type": "integer",
+      "format": "uint64",
+      "default": 10,
+      "minimum": 0
+    },
+    "poll_jitter_percent": {
+      "description": "Per-contract poll start offset jitter, as a percentage of poll_interval_seconds (0–100).\nSpreads contract polls over time to avoid thundering herd. Can be overridden by\nthe `TXWATCH_POLL_JITTER_PERCENT` environment variable. Default: 10.",
+      "type": "integer",
+      "format": "uint64",
+      "default": 10,
+      "minimum": 0
+    },
+    "readiness_include_webhooks": {
+      "description": "When `true`, `/readyz` also reports not ready while any webhook\ndestination is unhealthy (its last delivery failed after all retries),\nso a delivery outage fails the readiness probe instead of staying\ngreen while alerts are dropped. Default: `false`.",
+      "type": "boolean",
+      "default": false
+    },
+    "readiness_policy": {
+      "description": "How `/readyz` combines per-contract health: `\"all\"` (default), `\"any\"`,\nor a percentage of enabled contracts such as `\"80%\"`. A contract is\nhealthy when it polled successfully within 2 × its effective\n`poll_interval_seconds`.",
+      "$ref": "#/$defs/ReadinessPolicy",
+      "default": "all"
+    },
+    "state_file": {
+      "description": "Optional path to a JSON file used to persist state (cursors, cooldowns,\nno-activity tracking) across restarts.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "ArgMatcher": {
+      "description": "Matches one invocation argument of a `FunctionCalled` rule (issue #266).\n\n`index` is the zero-based position in the invocation's parameter list;\n`eq` is the expected value, compared against the decoded `ScVal`\n(Address, Symbol, U32/I128 and String are supported).",
       "type": "object",
-      "description": "Extra HTTP headers; values support ${ENV_VAR}. Content-Type, Content-Length and X-TxWatch-* are reserved.",
-      "propertyNames": { "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$" },
-      "additionalProperties": { "type": "string" }
-    },
-    "WebhookDestination": {
-      "type": "object", "required": ["url"], "additionalProperties": false,
       "properties": {
-        "url": { "type": "string", "format": "uri" },
-        "secret": { "type": ["string", "null"] },
-        "format": { "$ref": "#/$defs/WebhookFormat" },
-        "headers": { "$ref": "#/$defs/WebhookHeaders" },
-        "routing_key": { "type": ["string", "null"], "description": "PagerDuty routing key; required when format = \"pagerduty\"." },
-        "content_type": { "type": ["string", "null"], "description": "Content-Type sent with the request body; only valid when format = \"template\". Defaults to application/json." }
-        "url": { "type": "string", "format": "uri", "description": "Destination URL that receives alert POSTs." },
-        "secret": { "type": ["string", "null"], "description": "HMAC secret used to sign requests to this destination (sent as the X-TxWatch-Signature header)." },
-        "format": { "$ref": "#/$defs/WebhookFormat", "description": "Payload format for this destination. Default: \"txwatch\"." },
-        "headers": { "$ref": "#/$defs/WebhookHeaders", "description": "Extra HTTP headers sent with each request to this destination." },
-        "routing_key": { "type": ["string", "null"], "description": "PagerDuty routing key; required when format = \"pagerduty\"." },
-        "tls_ca_file": { "type": ["string", "null"], "description": "Path to a PEM CA bundle used to verify this destination's TLS certificate." },
-        "tls_client_cert_file": { "type": ["string", "null"], "description": "Path to a PEM client certificate presented for mutual TLS to this destination." },
-        "tls_client_key_file": { "type": ["string", "null"], "description": "Path to the PEM private key matching tls_client_cert_file." },
-        "tls_insecure": { "type": ["boolean", "null"], "description": "When true, skip TLS certificate verification for this destination. Not recommended outside testing. Default: false." }
+        "eq": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
       },
-      "if": { "properties": { "format": { "const": "pagerduty" } }, "required": ["format"] },
-      "then": { "required": ["routing_key"] }
+      "additionalProperties": false,
+      "required": [
+        "index",
+        "eq"
+      ]
     },
-    "AlertRule": {
-      "oneOf": [
-        { "type": "object", "required": ["type"], "properties": { "type": { "const": "AnyTransaction" } } },
-        { "type": "object", "required": ["type"], "properties": { "type": { "const": "TransactionFailed" } } },
-        { "type": "object", "required": ["type", "threshold_xlm"], "properties": { "type": { "const": "LargeTransfer" }, "threshold_xlm": { "type": "integer", "minimum": 1, "description": "Minimum transfer amount in XLM that triggers the alert." }, "direction": { "$ref": "#/$defs/TransferDirection" } } },
-        { "type": "object", "required": ["type", "function_name"], "properties": { "type": { "const": "FunctionCalled" }, "function_name": { "type": "string", "pattern": "^[a-zA-Z0-9_]{1,32}$", "description": "Contract function name to match." }, "args": { "type": "array", "items": { "$ref": "#/$defs/FunctionArg" }, "description": "Match invocation parameters by position; all entries must match." } } },
-        { "type": "object", "required": ["type", "function_names"], "properties": { "type": { "const": "AdminFunctionCalled" }, "function_names": { "type": "array", "items": { "type": "string", "pattern": "^[a-zA-Z0-9_]{1,32}$" }, "description": "Function names treated as administrative; any invocation of one triggers the alert." } } },
-        { "type": "object", "required": ["type"], "properties": { "type": { "const": "HighFee" }, "threshold_stroops": { "type": "integer", "description": "Fee threshold in stroops; transactions at or above it trigger the alert." }, "threshold_xlm": { "type": ["integer", "null"], "description": "Convenience fee threshold in XLM; converted to stroops and merged with threshold_stroops." } } },
-        { "type": "object", "required": ["type", "rule", "count", "window_seconds"], "properties": { "type": { "const": "Rate" }, "rule": { "$ref": "#/$defs/AlertRule", "description": "Nested rule whose matches are counted." }, "count": { "type": "integer", "minimum": 1, "maximum": 1000000, "description": "Number of nested-rule matches required within the window to fire." }, "window_seconds": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Length of the sliding window in seconds (max 7 days)." } }, "description": "Fires once per breach when the nested rule matches at least `count` times within a sliding `window_seconds` window." },
-        { "type": "object", "required": ["type"], "properties": { "type": { "const": "Memo" }, "memo_type": { "enum": ["none", "text", "id", "hash", "return"], "description": "Restrict matching to a specific memo type." }, "equals": { "type": "string", "minLength": 1, "description": "Exact memo value to match." }, "prefix": { "type": "string", "minLength": 1, "description": "Memo prefix to match." } }, "oneOf": [ { "required": ["equals"] }, { "required": ["prefix"] } ], "description": "Matches the transaction memo; exactly one of `equals` or `prefix` is required." },
-        { "type": "object", "required": ["type", "asset_code"], "properties": { "type": { "const": "AssetTransfer" }, "asset_code": { "type": "string", "pattern": "^[A-Z0-9]{1,12}$", "description": "Asset code to match (e.g. \"USDC\")." }, "issuer": { "type": ["string", "null"], "description": "Asset issuer account; when set, only transfers of this issuer's asset match." }, "min_amount": { "type": ["integer", "null"], "minimum": 0, "description": "Minimum transfer amount in the asset's smallest unit." } } },
-        { "type": "object", "required": ["type", "function_name"], "properties": { "type": { "const": "FunctionArgumentMatched" }, "function_name": { "type": "string", "pattern": "^[a-zA-Z0-9_]{1,32}$", "description": "Contract function name to match." }, "argument_index": { "type": "integer", "minimum": 0, "description": "Zero-based position of the argument to inspect." }, "argument_value": { "type": "string", "description": "Expected argument value (address, symbol, integer, or string)." } } },
-        { "type": "object", "required": ["type"], "properties": { "type": { "const": "ContractEvent" }, "topic": { "type": ["string", "null"], "description": "Optional topic filter; when set, only events whose first topic matches are considered." } } },
-        { "type": "object", "required": ["type", "threshold_xlm"], "properties": { "type": { "const": "LargeTransfer" }, "threshold_xlm": { "type": "integer", "minimum": 1 }, "direction": { "$ref": "#/$defs/TransferDirection" } } },
-        { "type": "object", "required": ["type", "function_name"], "properties": { "type": { "const": "FunctionCalled" }, "function_name": { "type": "string", "pattern": "^[a-zA-Z0-9_]{1,32}$" }, "args": { "type": "array", "items": { "$ref": "#/$defs/FunctionArg" }, "description": "Match invocation parameters by position; all entries must match." } } },
-        { "type": "object", "required": ["type", "function_names"], "properties": { "type": { "const": "AdminFunctionCalled" }, "function_names": { "type": "array", "items": { "type": "string", "pattern": "^[a-zA-Z0-9_]{1,32}$" } } } },
-        { "type": "object", "required": ["type"], "properties": { "type": { "const": "HighFee" }, "threshold_stroops": { "type": "integer" }, "threshold_xlm": { "type": ["integer", "null"] } } },
-        { "type": "object", "required": ["type", "rule", "count", "window_seconds"], "properties": { "type": { "const": "Rate" }, "rule": { "$ref": "#/$defs/AlertRule" }, "count": { "type": "integer", "minimum": 1, "maximum": 1000000 }, "window_seconds": { "type": "integer", "minimum": 1, "maximum": 604800 } }, "description": "Fires once per breach when the nested rule matches at least `count` times within a sliding `window_seconds` window." },
-        { "type": "object", "required": ["type"], "properties": { "type": { "const": "Memo" }, "memo_type": { "enum": ["none", "text", "id", "hash", "return"] }, "equals": { "type": "string", "minLength": 1 }, "prefix": { "type": "string", "minLength": 1 } }, "oneOf": [ { "required": ["equals"] }, { "required": ["prefix"] } ], "description": "Matches the transaction memo; exactly one of `equals` or `prefix` is required." },
-        { "type": "object", "required": ["type", "asset_code"], "properties": { "type": { "const": "AssetTransfer" }, "asset_code": { "type": "string", "pattern": "^[A-Z0-9]{1,12}$" }, "issuer": { "type": ["string", "null"] }, "min_amount": { "type": ["integer", "null"], "minimum": 0 } } },
-        { "type": "object", "required": ["type", "function_name"], "properties": { "type": { "const": "FunctionArgumentMatched" }, "function_name": { "type": "string", "pattern": "^[a-zA-Z0-9_]{1,32}$" }, "argument_index": { "type": "integer", "minimum": 0 }, "argument_value": { "type": "string" } } },
-        { "type": "object", "required": ["type"], "properties": { "type": { "const": "ContractEvent" }, "topic": { "type": ["string", "null"] } } },
-        { "type": "object", "required": ["type"], "properties": { "type": { "const": "ContractUpgraded" } } },
+    "CustomNetwork": {
+      "description": "A standalone or private network reached through its own Horizon instance.",
+      "type": "object",
+      "properties": {
+        "explorer_url": {
+          "description": "Optional block-explorer base URL; transaction links are `<explorer_url>/tx/<hash>`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "horizon_url": {
+          "description": "Horizon base URL, e.g. `http://localhost:8000` for stellar/quickstart.",
+          "type": "string"
+        },
+        "passphrase": {
+          "description": "Optional network passphrase, e.g. `Standalone Network ; February 2017`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "rpc_url": {
+          "description": "Optional Soroban RPC URL, e.g. `http://localhost:8000/rpc` for stellar/quickstart.\nUsed to fetch contract events for `EventEmitted` rules.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "horizon_url"
+      ]
+    },
+    "DataMatcher": {
+      "description": "A matcher on event data.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "type": "string",
+          "default": ""
+        },
+        "pointer": {
+          "type": "string",
+          "default": ""
+        },
+        "value": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    },
+    "FunctionMatchMode": {
+      "description": "Match mode for the `FunctionCalled` rule (issue #55).\n\n- `Exact`  — the invoked name must equal `function_name` exactly (default, pre-existing behaviour).\n- `Prefix` — the invoked name must start with `function_name`.\n- `Glob`   — the invoked name must match the glob pattern in `function_name`\n  (`*` matches any sequence of characters, `?` matches exactly one character).",
+      "type": "string",
+      "enum": [
+        "exact",
+        "prefix",
+        "glob"
+      ]
+    },
+    "NamedNetworkSchema": {
+      "type": "string",
+      "enum": [
+        "mainnet",
+        "testnet",
+        "futurenet"
+      ]
+    },
+    "Network": {
+      "description": "A public Stellar network name, or a custom network table with `horizon_url`.",
+      "anyOf": [
         {
-          "type": "object", "required": ["type", "topic"],
-          "properties": {
-            "type": { "const": "EventEmitted" },
-            "topic": {
-              "type": "array",
-              "description": "Positional topic patterns. Each pattern matches any scalar ScVal; a bare value matches its symbol/string form, and an optional type prefix (e.g. \"address:G...\", \"u32:5\", \"symbol:transfer\", \"string:hello\", \"bool:true\") constrains the ScVal type.",
-              "items": { "type": "string" }
-            },
-            "data": {
-              "type": "array",
-              "description": "Matchers over the decoded event data (JSON). All matchers must hold. i128/u128 values are compared as integers.",
-              "items": { "$ref": "#/$defs/DataMatcher" }
-            }
-          }
+          "$ref": "#/$defs/NamedNetworkSchema"
+        },
+        {
+          "$ref": "#/$defs/CustomNetwork"
         }
       ]
     },
-    "FunctionArg": {
-      "type": "object", "required": ["index", "eq"], "additionalProperties": false,
-      "properties": {
-        "index": { "type": "integer", "minimum": 0, "description": "Zero-based position in the invocation parameters." },
-        "eq": { "type": "string", "maxLength": 128, "description": "Expected value: address (G…/C…), symbol, integer, or string." }
-      }
-    },
-    "TransferDirection": {
-      "enum": ["in", "out", "any"],
-      "default": "any",
-      "description": "For LargeTransfer: only count balance changes where the watched contract is the recipient (\"in\"), the sender (\"out\"), or either (\"any\")."
-    },
     "ReadinessPolicy": {
-      "enum": ["strict", "lenient", "disabled"],
-      "default": "strict",
-      "description": "How startup readiness checks behave: \"strict\" fails startup if any contract cannot be reached, \"lenient\" logs a warning and continues, and \"disabled\" skips readiness checks entirely."
+      "description": "Readiness policy for `/readyz`; see [`AppConfig::readiness_policy`].",
+      "type": "string"
+    },
+    "RuleConfig": {
+      "description": "One `[[contracts.rules]]` entry: the rule itself plus per-rule delivery\nsettings that apply to every rule type.",
+      "type": "object",
+      "properties": {
+        "cooldown_seconds": {
+          "description": "Minimum number of seconds between two alerts for this rule on this\ncontract. Matches inside the window are suppressed and counted; the next\nalert that fires reports them in `suppressed_count`. Unset or 0 disables\nthe cooldown.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cooldown_summary": {
+          "description": "When true, emit a summary alert if suppressed_count > 0 when the cooldown window expires.",
+          "type": "boolean"
+        },
+        "enabled": {
+          "description": "Set `enabled = false` to silence a rule without removing it.",
+          "type": "boolean",
+          "default": true
+        },
+        "severity": {
+          "description": "Optional severity level included in the alert payload.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Severity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "webhook_secret": {
+          "description": "Override the webhook secret for this rule.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "webhook_url": {
+          "description": "Override the webhook URL for this rule (falls back to the contract's URL).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "AnyTransaction"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "TransactionFailed"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "direction": {
+              "type": "string",
+              "default": ""
+            },
+            "threshold_xlm": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "LargeTransfer"
+            }
+          },
+          "required": [
+            "type",
+            "threshold_xlm"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "args": {
+              "description": "Optional argument matchers (issue #266): every listed argument must\nequal its expected value for the rule to fire.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ArgMatcher"
+              }
+            },
+            "function_name": {
+              "type": "string"
+            },
+            "match_mode": {
+              "description": "How `function_name` is matched against the invoked Soroban function.\nDefaults to `\"exact\"` for backward compatibility.",
+              "$ref": "#/$defs/FunctionMatchMode",
+              "default": "exact"
+            },
+            "type": {
+              "type": "string",
+              "const": "FunctionCalled"
+            }
+          },
+          "required": [
+            "type",
+            "function_name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "function_names": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "AdminFunctionCalled"
+            }
+          },
+          "required": [
+            "type",
+            "function_names"
+          ]
+        },
+        {
+          "description": "Fires when the transaction's fee is greater than or equal to the threshold.\nSpecify either `threshold_stroops` (raw stroops) or `threshold_xlm` (whole XLM,\nconverted to stroops during validation); the two are mutually exclusive.",
+          "type": "object",
+          "properties": {
+            "threshold_stroops": {
+              "type": "integer",
+              "format": "uint64",
+              "default": 0,
+              "minimum": 0
+            },
+            "threshold_xlm": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "default": null,
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "HighFee"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Fires when the transaction source account is in (or not in) a list of G-addresses.",
+          "type": "object",
+          "properties": {
+            "accounts": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "alert_unless": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "allow": {
+              "description": "Deprecated: use `accounts` with `mode = \"in\"`.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "deny": {
+              "description": "Deprecated: use `accounts` with `mode = \"not_in\"`.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "field": {
+              "description": "Which account to match: `\"source\"` (the inner source account,\nthe default) or `\"fee_account\"` (the fee payer — the fee-bump\nsource account for fee-bump transactions).",
+              "$ref": "#/$defs/SourceAccountField",
+              "default": "source"
+            },
+            "mode": {
+              "$ref": "#/$defs/SourceAccountMode",
+              "default": "in"
+            },
+            "type": {
+              "type": "string",
+              "const": "SourceAccount"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Fires when **all** nested rules match.",
+          "type": "object",
+          "properties": {
+            "rules": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RuleEntry"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "All"
+            }
+          },
+          "required": [
+            "type",
+            "rules"
+          ]
+        },
+        {
+          "description": "Fires when **any** nested rule matches.",
+          "type": "object",
+          "properties": {
+            "rules": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RuleEntry"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "Any"
+            }
+          },
+          "required": [
+            "type",
+            "rules"
+          ]
+        },
+        {
+          "description": "Fires when the nested rule does **not** match.",
+          "type": "object",
+          "properties": {
+            "rule": {
+              "$ref": "#/$defs/RuleEntry"
+            },
+            "type": {
+              "type": "string",
+              "const": "Not"
+            }
+          },
+          "required": [
+            "type",
+            "rule"
+          ]
+        },
+        {
+          "description": "Fires once when a contract has produced no transactions for longer than\n`minutes` minutes, and again (with `resolved = true`) when activity\nresumes.  Evaluated per poll cycle, not per transaction.",
+          "type": "object",
+          "properties": {
+            "minutes": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "NoActivity"
+            }
+          },
+          "required": [
+            "type",
+            "minutes"
+          ]
+        },
+        {
+          "description": "Fires when the transaction emitted a Soroban contract event whose first\ntopic is the symbol `topic` (e.g. `transfer`, `mint`, `admin_changed`).\n`topics` optionally constrains the following topics positionally\n(`topics[0]` matches event topic 1, and so on); `\"*\"` matches anything.",
+          "type": "object",
+          "properties": {
+            "data": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/DataMatcher"
+              }
+            },
+            "topic": {
+              "type": "string"
+            },
+            "topics": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "EventEmitted"
+            }
+          },
+          "required": [
+            "type",
+            "topic"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "ContractUpgraded"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Fires when the nested rule matches at least `count` times within a\nsliding `window_seconds` window (issue #267). Emits one alert per\nbreach with the observed count.",
+          "type": "object",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "rule": {
+              "$ref": "#/$defs/RuleEntry"
+            },
+            "type": {
+              "type": "string",
+              "const": "Rate"
+            },
+            "window_seconds": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "rule",
+            "count",
+            "window_seconds"
+          ]
+        },
+        {
+          "description": "Fires when the transaction memo matches (issue #268). Exactly one of\n`equals` or `prefix` must be set; `memo_type` optionally constrains the\nmemo type (`text`, `id`, `hash`, `return` or `none`).",
+          "type": "object",
+          "properties": {
+            "equals": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "memo_type": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "prefix": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "type": {
+              "type": "string",
+              "const": "Memo"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "RuleEntry": {
+      "description": "A rule entry with optional per-rule overrides.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Set `enabled = false` to silence a rule without removing it.",
+          "type": "boolean",
+          "default": true
+        },
+        "severity": {
+          "description": "Optional severity level included in the alert payload.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Severity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "webhook_secret": {
+          "description": "Override the webhook secret for this rule.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "webhook_url": {
+          "description": "Override the webhook URL for this rule (falls back to the contract's URL).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "AnyTransaction"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "TransactionFailed"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "direction": {
+              "type": "string",
+              "default": ""
+            },
+            "threshold_xlm": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "LargeTransfer"
+            }
+          },
+          "required": [
+            "type",
+            "threshold_xlm"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "args": {
+              "description": "Optional argument matchers (issue #266): every listed argument must\nequal its expected value for the rule to fire.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ArgMatcher"
+              }
+            },
+            "function_name": {
+              "type": "string"
+            },
+            "match_mode": {
+              "description": "How `function_name` is matched against the invoked Soroban function.\nDefaults to `\"exact\"` for backward compatibility.",
+              "$ref": "#/$defs/FunctionMatchMode",
+              "default": "exact"
+            },
+            "type": {
+              "type": "string",
+              "const": "FunctionCalled"
+            }
+          },
+          "required": [
+            "type",
+            "function_name"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "function_names": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "AdminFunctionCalled"
+            }
+          },
+          "required": [
+            "type",
+            "function_names"
+          ]
+        },
+        {
+          "description": "Fires when the transaction's fee is greater than or equal to the threshold.\nSpecify either `threshold_stroops` (raw stroops) or `threshold_xlm` (whole XLM,\nconverted to stroops during validation); the two are mutually exclusive.",
+          "type": "object",
+          "properties": {
+            "threshold_stroops": {
+              "type": "integer",
+              "format": "uint64",
+              "default": 0,
+              "minimum": 0
+            },
+            "threshold_xlm": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "default": null,
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "HighFee"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Fires when the transaction source account is in (or not in) a list of G-addresses.",
+          "type": "object",
+          "properties": {
+            "accounts": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "alert_unless": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "allow": {
+              "description": "Deprecated: use `accounts` with `mode = \"in\"`.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "deny": {
+              "description": "Deprecated: use `accounts` with `mode = \"not_in\"`.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "field": {
+              "description": "Which account to match: `\"source\"` (the inner source account,\nthe default) or `\"fee_account\"` (the fee payer — the fee-bump\nsource account for fee-bump transactions).",
+              "$ref": "#/$defs/SourceAccountField",
+              "default": "source"
+            },
+            "mode": {
+              "$ref": "#/$defs/SourceAccountMode",
+              "default": "in"
+            },
+            "type": {
+              "type": "string",
+              "const": "SourceAccount"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Fires when **all** nested rules match.",
+          "type": "object",
+          "properties": {
+            "rules": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RuleEntry"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "All"
+            }
+          },
+          "required": [
+            "type",
+            "rules"
+          ]
+        },
+        {
+          "description": "Fires when **any** nested rule matches.",
+          "type": "object",
+          "properties": {
+            "rules": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RuleEntry"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "Any"
+            }
+          },
+          "required": [
+            "type",
+            "rules"
+          ]
+        },
+        {
+          "description": "Fires when the nested rule does **not** match.",
+          "type": "object",
+          "properties": {
+            "rule": {
+              "$ref": "#/$defs/RuleEntry"
+            },
+            "type": {
+              "type": "string",
+              "const": "Not"
+            }
+          },
+          "required": [
+            "type",
+            "rule"
+          ]
+        },
+        {
+          "description": "Fires once when a contract has produced no transactions for longer than\n`minutes` minutes, and again (with `resolved = true`) when activity\nresumes.  Evaluated per poll cycle, not per transaction.",
+          "type": "object",
+          "properties": {
+            "minutes": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "NoActivity"
+            }
+          },
+          "required": [
+            "type",
+            "minutes"
+          ]
+        },
+        {
+          "description": "Fires when the transaction emitted a Soroban contract event whose first\ntopic is the symbol `topic` (e.g. `transfer`, `mint`, `admin_changed`).\n`topics` optionally constrains the following topics positionally\n(`topics[0]` matches event topic 1, and so on); `\"*\"` matches anything.",
+          "type": "object",
+          "properties": {
+            "data": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/DataMatcher"
+              }
+            },
+            "topic": {
+              "type": "string"
+            },
+            "topics": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "EventEmitted"
+            }
+          },
+          "required": [
+            "type",
+            "topic"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "ContractUpgraded"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Fires when the nested rule matches at least `count` times within a\nsliding `window_seconds` window (issue #267). Emits one alert per\nbreach with the observed count.",
+          "type": "object",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "rule": {
+              "$ref": "#/$defs/RuleEntry"
+            },
+            "type": {
+              "type": "string",
+              "const": "Rate"
+            },
+            "window_seconds": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "rule",
+            "count",
+            "window_seconds"
+          ]
+        },
+        {
+          "description": "Fires when the transaction memo matches (issue #268). Exactly one of\n`equals` or `prefix` must be set; `memo_type` optionally constrains the\nmemo type (`text`, `id`, `hash`, `return` or `none`).",
+          "type": "object",
+          "properties": {
+            "equals": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "memo_type": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "prefix": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "type": {
+              "type": "string",
+              "const": "Memo"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
     },
     "Severity": {
-      "enum": ["info", "warning", "critical"],
-      "default": "info",
-      "description": "Alert severity level, ordered info < warning < critical."
+      "description": "Allowed severity levels for alert rules, ordered from least to most severe.",
+      "type": "string",
+      "enum": [
+        "info",
+        "warning",
+        "critical"
+      ]
     },
-    "DataMatcher": {
-      "type": "object", "required": ["path", "op", "value"], "additionalProperties": false,
+    "SourceAccountField": {
+      "description": "Which transaction account a `SourceAccount` rule matches against.\n\nHorizon reports the account that signed the inner transaction in\n`source_account` and the account that paid the fee in `fee_account`.\nFor regular transactions the two are equal; for fee-bump transactions\n`fee_account` is the fee-bump (outer) source account — the account\nthat actually paid for the transaction.",
+      "oneOf": [
+        {
+          "description": "Match `source_account` (the inner source account). Default.",
+          "type": "string",
+          "const": "source"
+        },
+        {
+          "description": "Match `fee_account` (the fee payer; the fee-bump source account\nfor fee-bump transactions).",
+          "type": "string",
+          "const": "fee_account"
+        }
+      ]
+    },
+    "SourceAccountMode": {
+      "description": "Mode for `SourceAccount` rule matching.",
+      "type": "string",
+      "enum": [
+        "in",
+        "not_in"
+      ]
+    },
+    "WatchedContract": {
+      "type": "object",
       "properties": {
-        "path": { "type": "string", "description": "RFC 6901 JSON pointer into the decoded event data (e.g. \"/amount\", \"/0/to\"). Empty string refers to the whole data value." },
-        "op": { "enum": ["eq", "gte", "lte"], "description": "Comparison operator. gte/lte require a numeric value." },
-        "value": { "description": "Expected value: string, number, boolean or null. Numbers are compared as integers when the target is i128/u128." }
+        "batch_alerts": {
+          "description": "Deliver all alerts from one poll cycle as a single `{\"alerts\": [...]}`\nPOST (split into batches of at most 50) instead of one POST per alert.\nDefault: false.",
+          "type": "boolean",
+          "default": false
+        },
+        "contract_id": {
+          "type": "string"
+        },
+        "enabled": {
+          "description": "Set `enabled = false` to pause monitoring this contract without removing it.",
+          "type": "boolean",
+          "default": true
+        },
+        "label": {
+          "type": "string"
+        },
+        "network": {
+          "$ref": "#/$defs/Network"
+        },
+        "poll_interval_seconds": {
+          "description": "Per-contract polling interval in seconds, overriding the top-level\n`poll_interval_seconds`. Same bounds (5–3600).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RuleConfig"
+          }
+        },
+        "soroban_rpc_url": {
+          "description": "Soroban RPC endpoint used to fetch contract events for `EventEmitted`\nrules. Defaults to the network's RPC URL (see [`Network::soroban_rpc_url`]);\nrequired for mainnet, which has no default.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "webhook_format": {
+          "description": "Body shape for `webhook_url` (default `txwatch`).",
+          "$ref": "#/$defs/WebhookFormat",
+          "default": "txwatch"
+        },
+        "webhook_headers": {
+          "description": "Extra HTTP headers for `webhook_url`, with `${ENV_VAR}` interpolation.",
+          "$ref": "#/$defs/WebhookHeaders"
+        },
+        "webhook_routing_key": {
+          "description": "PagerDuty routing key for `webhook_url` when `webhook_format = \"pagerduty\"`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "webhook_secret": {
+          "description": "Optional secret sent as X-TxWatch-Secret header on every webhook POST.\n\n`webhook_url`, `webhook_secret`, the custom network fields and\n`cursor_file` support `${ENV_VAR}` interpolation anywhere in the value\n(e.g. `webhook_url = \"https://hooks.example.com/${TOKEN}\"`), with\n`${VAR:-default}` for a fallback and `$${` for a literal `${`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "webhook_url": {
+          "description": "Shorthand for a single destination; the `webhook_*` fields below\ndescribe it. Use `webhooks` for more than one destination. Optional when\n`webhooks` is non-empty.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "webhooks": {
+          "description": "Additional destinations (`[[contracts.webhooks]]`). Every alert is\ndelivered to each destination independently.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/WebhookDestination"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "label",
+        "contract_id",
+        "network",
+        "rules"
+      ]
+    },
+    "WebhookDestination": {
+      "description": "One place alerts are delivered to: a `[[contracts.webhooks]]` entry, or\nthe contract's `webhook_*` shorthand.",
+      "type": "object",
+      "properties": {
+        "ca_cert": {
+          "description": "PEM CA certificate trusted for this destination in addition to the\nsystem roots. Supports `${ENV_VAR}` interpolation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_cert": {
+          "description": "PEM client certificate for mutual TLS; requires `client_key`.\nSupports `${ENV_VAR}` interpolation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_key": {
+          "description": "PEM private key for `client_cert`. Supports `${ENV_VAR}` interpolation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "content_type": {
+          "description": "`Content-Type` sent with the body for `format = \"template\"`, e.g.\n`application/x-www-form-urlencoded`, `text/plain` or `application/xml`.\nDefaults to `application/json`. Only valid with `format = \"template\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "description": "Body shape: `txwatch` (default), `slack`, `discord`, `pagerduty` or `template`.",
+          "$ref": "#/$defs/WebhookFormat",
+          "default": "txwatch"
+        },
+        "headers": {
+          "description": "Extra HTTP headers. Values support `${ENV_VAR}` interpolation.",
+          "$ref": "#/$defs/WebhookHeaders"
+        },
+        "min_severity": {
+          "description": "Only deliver alerts at or above this severity. Alerts without a\nseverity are skipped when set.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Severity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "routing_key": {
+          "description": "PagerDuty integration (routing) key; required for `format = \"pagerduty\"`.\nSupports `${ENV_VAR}` interpolation.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "rule_types": {
+          "description": "Only deliver alerts whose rule type is listed (e.g. `\"LargeTransfer\"`).\nEmpty (default) delivers every rule type.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "secret": {
+          "description": "Optional secret: sent as `X-TxWatch-Secret` and used for the\n`X-TxWatch-Signature` HMAC. Supports `${ENV_VAR}` interpolation.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "template": {
+          "description": "Body template for `format = \"template\"` (minijinja syntax; values are\nJSON-escaped). Mutually exclusive with `template_file`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "template_file": {
+          "description": "Path to a file holding the body template; read at config load.\nSupports `${ENV_VAR}` interpolation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "http(s) URL the alert is POSTed to.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url"
+      ]
+    },
+    "WebhookFormat": {
+      "description": "Body shape sent to a webhook destination.",
+      "oneOf": [
+        {
+          "description": "TxWatch's own alert JSON.",
+          "type": "string",
+          "const": "txwatch"
+        },
+        {
+          "description": "Slack incoming webhook (`text` plus Block Kit `blocks`).",
+          "type": "string",
+          "const": "slack"
+        },
+        {
+          "description": "Discord webhook (`content` plus one embed).",
+          "type": "string",
+          "const": "discord"
+        },
+        {
+          "description": "PagerDuty Events API v2 `trigger` event; requires `routing_key`.",
+          "type": "string",
+          "const": "pagerduty"
+        },
+        {
+          "description": "Microsoft Teams Incoming Webhook / Workflows message with an Adaptive Card.",
+          "type": "string",
+          "const": "teams"
+        },
+        {
+          "description": "User-defined body rendered from `template` or `template_file`.",
+          "type": "string",
+          "const": "template"
+        }
+      ]
+    },
+    "WebhookHeaders": {
+      "description": "Extra HTTP headers sent with every POST to a destination, e.g.\n`{ \"Authorization\" = \"Bearer ${TOKEN}\" }`. Values often hold credentials,\nso `Debug` prints only the header names.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
       }
     }
   }

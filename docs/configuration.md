@@ -44,20 +44,23 @@ Unknown top-level keys are rejected.
 By default `/readyz` only reflects Horizon polling: if every webhook destination has been down for an
 extended period, `/readyz` stays green while alerts are silently dropped. Set
 `readiness_include_webhooks = true` to make readiness also depend on webhook delivery health. When
-enabled, `/readyz` reports unhealthy while any destination is in a persistent failure state (the same
-condition tracked internally as `webhook_unhealthy`).
+enabled, `/readyz` reports unhealthy while any destination is unhealthy: its last delivery failed
+after all retries. The next successful delivery to it clears the state. The setting is re-read on
+reload.
 
 The per-destination state is always exposed as a Prometheus gauge, regardless of this setting:
 
 ```
-txwatch_webhook_destination_unhealthy{contract="<label>",destination="<url>"} 0|1
+txwatch_webhook_destination_unhealthy{contract="<label>",destination="<index>"} 0|1
 ```
 
-`1` means the destination is currently considered unhealthy (repeated delivery failures); `0` means it
-is healthy. `contract` is the contract label and `destination` is the destination URL (with any
-credentials redacted). Use this metric to alert on failing receivers even when
-`readiness_include_webhooks` is left at its default.
+`1` means the destination's last delivery failed after all retries; `0` means it succeeded. `contract`
+is the contract label and `destination` is the destination's index in the contract's list (the
+`webhook_url` shorthand first, then each `[[contracts.webhooks]]` entry), never its URL. When a reload
+shortens the list, the series of the removed indexes are deleted. Use this metric to alert on
+failing receivers even when `readiness_include_webhooks` is left at its default.
 | `cooldown_summary`            | bool            | no       | `false` | When `true`, the periodic summary line includes, per contract, the rules currently in cooldown and the seconds remaining. Has no effect when `summary_interval_seconds = 0`. |
+| `readiness_include_webhooks`  | bool            | no       | `false` | When `true`, `/readyz` also reports not ready while any webhook destination's last delivery failed after all retries. See [Readiness and webhook health](#readiness-and-webhook-health). |
 | `readiness_policy`            | string          | no       | `"any"` | How `txwatch watch` decides it is ready for its readiness probe: `"any"` (ready as soon as the process is up), `"first_poll"` (ready after every contract has completed one poll cycle) or `"all_healthy"` (ready only when no contract is in a failing streak). |
 | `include`                     | array of strings | no      | unset   | Paths of additional TOML files to merge into this configuration, relative to the including file. Each file is parsed as a partial config; `contracts` are appended and scalar fields in the including file win. Includes are resolved recursively with a depth limit of 8 and cycles are rejected. |
 

@@ -21,6 +21,12 @@
 //! - `txwatch_ledger_lag{contract,network}`              — ledgers between Horizon's latest ledger
 //!   and the last processed transaction (0 when caught up)
 //! - `txwatch_build_info{version,git_sha}`               — always 1
+//! - `txwatch_config_reloads_total{outcome}`             — config reloads (`SIGHUP` or
+//!   `--watch-config`), `outcome` is `success` or `failure`
+//! - `txwatch_config_last_reload_success_timestamp_seconds` — Unix time of the last
+//!   successful reload (0 until the first one)
+//! - `txwatch_config_out_of_sync`                        — 1 while the running config differs
+//!   from the file on disk because the last reload was rejected, 0 otherwise
 //!
 //! An optional HTTP server can be started by calling [`serve_metrics`]:
 //!
@@ -28,7 +34,9 @@
 //! - `GET /healthz` — `200` while the process is running
 //! - `GET /readyz`  — `200` when enough contracts (see `readiness_policy`)
 //!   have polled successfully within 2 × their own effective
-//!   `poll_interval_seconds`, `503` otherwise
+//!   `poll_interval_seconds`, `503` otherwise. With
+//!   `readiness_include_webhooks = true` it is also `503` while any webhook
+//!   destination is unhealthy.
 //!
 //! `HEAD` is accepted wherever `GET` is, with an empty body. Any other path
 //! returns `404`, and any other method `405` with an `Allow: GET, HEAD` header.
@@ -40,11 +48,11 @@
 
 use anyhow::{Context, Result};
 use prometheus::{
-    register_histogram_vec, register_int_counter_vec, register_int_gauge_vec, HistogramVec,
-    IntCounterVec, IntGaugeVec,
+    core::Collector, register_histogram_vec, register_int_counter_vec, register_int_gauge,
+    register_int_gauge_vec, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -56,7 +64,7 @@ use hyper::{
     header::{HeaderValue, ALLOW, CONTENT_TYPE},
     Request, Response, StatusCode,
 };
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::{
     net::TcpListener,
     sync::{watch, Semaphore},
@@ -254,6 +262,62 @@ fn ledger_lag() -> &'static IntGaugeVec {
     })
 }
 
+fn config_reloads_total() -> &'static IntCounterVec {
+    static C: OnceLock<IntCounterVec> = OnceLock::new();
+    C.get_or_init(|| {
+        register_int_counter_vec!(
+            "txwatch_config_reloads_total",
+            "Config reloads (SIGHUP or --watch-config) by outcome: success or failure",
+            &["outcome"]
+        )
+        .expect("register txwatch_config_reloads_total")
+    })
+}
+
+fn config_last_reload_success() -> &'static IntGauge {
+    static G: OnceLock<IntGauge> = OnceLock::new();
+    G.get_or_init(|| {
+        register_int_gauge!(
+            "txwatch_config_last_reload_success_timestamp_seconds",
+            "Unix time of the last successful config reload (0 until the first one)"
+        )
+        .expect("register txwatch_config_last_reload_success_timestamp_seconds")
+    })
+}
+
+fn config_out_of_sync() -> &'static IntGauge {
+    static G: OnceLock<IntGauge> = OnceLock::new();
+    G.get_or_init(|| {
+        register_int_gauge!(
+            "txwatch_config_out_of_sync",
+            "1 while the running config differs from the file because the last reload was rejected"
+        )
+        .expect("register txwatch_config_out_of_sync")
+    })
+}
+
+/// Register the config reload series with their initial values, so they are
+/// scrapeable (and alert rules can be evaluated) before the first reload.
+pub fn register_config_reload_metrics() {
+    for outcome in ["success", "failure"] {
+        config_reloads_total().with_label_values(&[outcome]);
+    }
+    config_last_reload_success();
+    config_out_of_sync();
+}
+
+/// Record the outcome of a config reload (#641). A rejected reload leaves the
+/// previous config running, so the running config no longer matches the file
+/// until a later reload succeeds.
+pub fn record_config_reload(success: bool) {
+    let outcome = if success { "success" } else { "failure" };
+    config_reloads_total().with_label_values(&[outcome]).inc();
+    if success {
+        config_last_reload_success().set(now_secs() as i64);
+    }
+    config_out_of_sync().set(i64::from(!success));
+}
+
 /// Registers `txwatch_build_info{version,git_sha} 1`.
 ///
 /// The build information is supplied by the caller (the CLI passes its own
@@ -358,6 +422,9 @@ pub fn record_webhook_delivery(
     webhook_delivery_duration()
         .with_label_values(&[format, outcome])
         .observe(seconds);
+    // A delivery has already been retried, so a failure here means the
+    // destination is persistently failing; the next success clears it.
+    set_webhook_destination_unhealthy(contract, destination, !success);
 }
 
 /// Set `txwatch_webhook_destination_unhealthy` for a contract's destination.
@@ -366,6 +433,52 @@ pub fn set_webhook_destination_unhealthy(contract: &str, destination: &str, unhe
     webhook_destination_unhealthy()
         .with_label_values(&[contract, destination])
         .set(i64::from(unhealthy));
+    let key = (contract.to_owned(), destination.to_owned());
+    let mut readiness = lock_readiness();
+    if unhealthy {
+        readiness.unhealthy_destinations.insert(key);
+    } else {
+        readiness.unhealthy_destinations.remove(&key);
+    }
+}
+
+/// The `destination` label values of every `txwatch_webhook_destination_unhealthy`
+/// series of `contract`, read through [`Collector::collect`].
+fn destination_series(contract: &str) -> Vec<String> {
+    webhook_destination_unhealthy()
+        .collect()
+        .iter()
+        .flat_map(|family| family.get_metric())
+        .filter(|m| {
+            m.get_label()
+                .iter()
+                .any(|l| l.name() == "contract" && l.value() == contract)
+        })
+        .filter_map(|m| {
+            m.get_label()
+                .iter()
+                .find(|l| l.name() == "destination")
+                .map(|l| l.value().to_owned())
+        })
+        .collect()
+}
+
+/// Delete the destination series of `contract` whose index is `keep` or
+/// higher: after a reload that shortened its destination list they would
+/// otherwise report a destination that no longer exists. Pass `0` to drop
+/// them all.
+pub fn remove_destinations_from(contract: &str, keep: usize) {
+    let gauge = webhook_destination_unhealthy();
+    let mut readiness = lock_readiness();
+    for destination in destination_series(contract) {
+        let stale = destination.parse::<usize>().map_or(true, |i| i >= keep);
+        if stale {
+            let _ = gauge.remove_label_values(&[contract, &destination]);
+            readiness
+                .unhealthy_destinations
+                .remove(&(contract.to_owned(), destination));
+        }
+    }
 }
 
 /// Set `txwatch_ledger_lag` for a contract.
@@ -385,28 +498,9 @@ pub fn remove_contract(contract: &str, network: &str) {
     ] {
         let _ = gauge.remove_label_values(&[contract, network]);
     }
-    // The destination index is not known here, so drop every series of the
-    // contract by collecting and removing the matching label sets.
-    let gauge = webhook_destination_unhealthy();
-    let stale: Vec<_> = gauge
-        .collect()
-        .into_iter()
-        .flat_map(|family| family.into_metric())
-        .filter(|m| {
-            m.get_label()
-                .iter()
-                .any(|l| l.name() == "contract" && l.value() == contract)
-        })
-        .filter_map(|m| {
-            m.get_label()
-                .iter()
-                .find(|l| l.name() == "destination")
-                .map(|l| l.value().to_owned())
-        })
-        .collect();
-    for destination in stale {
-        let _ = gauge.remove_label_values(&[contract, &destination]);
-    }
+    // The destination indexes are not known here, so drop every series of
+    // the contract.
+    remove_destinations_from(contract, 0);
     lock_readiness()
         .contracts
         .remove(&(contract.to_owned(), network.to_owned()));
@@ -444,8 +538,13 @@ struct ContractReadiness {
 #[derive(Default)]
 struct Readiness {
     policy: ReadinessPolicy,
+    /// Whether an unhealthy webhook destination makes `/readyz` fail.
+    include_webhooks: bool,
     /// Keyed by `(contract label, network)`, like the per-contract gauges.
     contracts: HashMap<(String, String), ContractReadiness>,
+    /// `(contract label, destination index)` of every destination whose last
+    /// delivery failed after all retries.
+    unhealthy_destinations: HashSet<(String, String)>,
 }
 
 fn lock_readiness() -> std::sync::MutexGuard<'static, Readiness> {
@@ -465,6 +564,12 @@ fn now_secs() -> u64 {
 /// Set the policy `/readyz` applies (called at start-up and on reload).
 pub fn set_readiness_policy(policy: ReadinessPolicy) {
     lock_readiness().policy = policy;
+}
+
+/// Set whether an unhealthy webhook destination fails `/readyz`
+/// (`readiness_include_webhooks`; called at start-up and on reload).
+pub fn set_readiness_include_webhooks(include: bool) {
+    lock_readiness().include_webhooks = include;
 }
 
 /// Start tracking a polled contract's readiness against its effective poll
@@ -515,6 +620,7 @@ fn evaluate<'a>(
 fn is_ready() -> bool {
     let r = lock_readiness();
     evaluate(r.policy, r.contracts.values(), now_secs())
+        && !(r.include_webhooks && !r.unhealthy_destinations.is_empty())
 }
 
 // ── HTTP server ───────────────────────────────────────────────────────────────
@@ -526,7 +632,8 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on the lifetime of a single connection.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Serve `/metrics`, `/healthz` and `/readyz` on `addr` until `shutdown` fires.
+/// Serve `/metrics`, `/healthz` and `/readyz` on `addr` until `shutdown` fires
+/// or its sender is dropped.
 ///
 /// Binds the listener, starts serving on a background task and returns the
 /// address that was actually bound. Callers may pass port `0`, so the returned
@@ -556,48 +663,72 @@ pub async fn serve_metrics(
     Ok(bound)
 }
 
+/// Resolves once shutdown is requested, or when the sender is dropped: no
+/// shutdown can be signalled any more, so serving on would leak the task and,
+/// before #640, made `changed()` fail instantly and spin a CPU core.
+async fn shutdown_requested(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow_and_update() {
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Pause after a failed `accept()` (e.g. out of file descriptors) so a
+/// persistent error does not turn into a busy loop.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
 async fn accept_loop(listener: TcpListener, mut shutdown: watch::Receiver<bool>) -> Result<()> {
     let permits = std::sync::Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let stop = shutdown_requested(&mut shutdown);
+    tokio::pin!(stop);
     loop {
-        tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    break;
+        // Wait for a free connection slot and for shutdown together, so a full
+        // set of slow clients cannot delay shutdown (#640).
+        let permit = tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            permit = permits.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
+        let stream = tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _peer)) => stream,
+                Err(err) => {
+                    tracing::warn!(error = %err, "metrics accept failed");
+                    tokio::select! {
+                        biased;
+                        _ = &mut stop => break,
+                        _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => continue,
+                    }
+                }
+            },
+        };
+        tokio::spawn(async move {
+            // Held until the connection task ends.
+            let _permit = permit;
+            let io = TokioIo::new(stream);
+            let service = hyper::service::service_fn(handle_request);
+            // `header_read_timeout` needs a timer, or hyper panics on the
+            // first connection.
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT)
+                .serve_connection(io, service);
+            match tokio::time::timeout(CONNECTION_TIMEOUT, conn).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!(error = %err, "metrics connection error");
+                }
+                Err(_) => {
+                    tracing::debug!("metrics connection timed out");
                 }
             }
-            accepted = listener.accept() => {
-                let (stream, _peer) = match accepted {
-                    Ok(pair) => pair,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "metrics accept failed");
-                        continue;
-                    }
-                };
-                // Bound concurrency: wait for a free slot before spawning.
-                let permit = match permits.clone().acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                };
-                tokio::spawn(async move {
-                    // Held until the connection task ends.
-                    let _permit = permit;
-                    let io = TokioIo::new(stream);
-                    let service = hyper::service::service_fn(handle_request);
-                    let conn = hyper::server::conn::http1::Builder::new()
-                        .header_read_timeout(HEADER_READ_TIMEOUT)
-                        .serve_connection(io, service);
-                    match tokio::time::timeout(CONNECTION_TIMEOUT, conn).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            tracing::debug!(error = %err, "metrics connection error");
-                        }
-                        Err(_) => {
-                            tracing::debug!("metrics connection timed out");
-                        }
-                    }
-                });
-            }
-        }
+        });
     }
     Ok(())
 }

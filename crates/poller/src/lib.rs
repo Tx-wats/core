@@ -398,6 +398,7 @@ pub async fn run_with_reload(
     #[cfg(feature = "metrics")]
     {
         metrics::set_readiness_policy(cfg.readiness_policy);
+        metrics::set_readiness_include_webhooks(cfg.readiness_include_webhooks);
     }
     let summary_every = Duration::from_secs(60);
     let counters = Arc::new(Counters::default());
@@ -621,6 +622,7 @@ pub async fn run_with_reload(
         #[cfg(feature = "metrics")]
         {
             metrics::set_readiness_policy(new_cfg.readiness_policy);
+            metrics::set_readiness_include_webhooks(new_cfg.readiness_include_webhooks);
             // Drop the series of contracts no longer polled under the same
             // label and network, or freshness alerts would fire for them forever.
             for old in cfg.contracts.iter().filter(|c| c.enabled) {
@@ -628,9 +630,14 @@ pub async fn run_with_reload(
                 let still_polled = new_cfg
                     .contracts
                     .iter()
-                    .any(|c| c.enabled && c.label == old.label && c.network.as_str() == network);
-                if !still_polled {
-                    metrics::remove_contract(&old.label, network);
+                    .find(|c| c.enabled && c.label == old.label && c.network.as_str() == network);
+                match still_polled {
+                    None => metrics::remove_contract(&old.label, network),
+                    // A shorter destination list leaves series for indexes
+                    // that no longer exist; drop them (#639).
+                    Some(new) => {
+                        metrics::remove_destinations_from(&new.label, new.destinations().len())
+                    }
                 }
             }
         }
@@ -930,6 +937,10 @@ async fn poll_contract_forever(
                     metrics::record_poll_success(&contract.label, network);
                     metrics::mark_poll_success(&contract.label, network, interval.as_secs());
                 }
+                // #638: `txwatch status` reports the last successful poll.
+                persist
+                    .writer
+                    .record_poll(&key, chrono::Utc::now().timestamp());
                 // Issue #403: an incident (or a cooldown window) may have
                 // changed even though the cursor did not, so persist on either.
                 let alerting_changed = state.no_activity_states != no_activity_before
@@ -1755,7 +1766,11 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                         "could not fetch operation details — evaluating rules without them"
                     );
                     #[cfg(feature = "metrics")]
-                    metrics::inc_transactions_degraded(&contract.label, contract.network.as_str());
+                    metrics::inc_transactions_degraded(
+                        &contract.label,
+                        contract.network.as_str(),
+                        1,
+                    );
                     SorobanDetails::default()
                 }
             };
@@ -2050,9 +2065,13 @@ async fn deliver_payload(
         warn!(contract = %contract.label, "no webhook destination configured — dropping alert");
         return;
     }
-    let destinations: Vec<WebhookDestination> = destinations
+    // Keep each destination's index in the contract's list: it is the
+    // `destination` metric label, so it must not shift when a filter skips an
+    // earlier destination.
+    let destinations: Vec<(usize, WebhookDestination)> = destinations
         .into_iter()
-        .filter(|d| d.accepts(payload.severity.as_ref(), &payload.rule_type))
+        .enumerate()
+        .filter(|(_, d)| d.accepts(payload.severity.as_ref(), &payload.rule_type))
         .collect();
 
     *webhook_failures += deliver_to_all(client, contract, &destinations, payload).await;
@@ -2064,29 +2083,26 @@ async fn deliver_payload(
 async fn deliver_to_all(
     client: &Client,
     contract: &WatchedContract,
-    destinations: &[WebhookDestination],
+    destinations: &[(usize, WebhookDestination)],
     payload: &txwatch_rules::AlertPayload,
 ) -> u64 {
-    let deliveries = destinations
-        .iter()
-        .enumerate()
-        .map(|(index, destination)| async move {
-            let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-            #[cfg(feature = "metrics")]
-            let started = std::time::Instant::now();
-            let delivery = send_to_destination(client, destination, payload, shutdown_rx).await;
-            #[cfg(feature = "metrics")]
-            metrics::record_webhook_delivery(
-                &contract.label,
-                &destination.format.to_string(),
-                &index.to_string(),
-                delivery.is_ok(),
-                started.elapsed().as_secs_f64(),
-            );
-            #[cfg(not(feature = "metrics"))]
-            let _ = index;
-            (destination, delivery)
-        });
+    let deliveries = destinations.iter().map(|(index, destination)| async move {
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        #[cfg(feature = "metrics")]
+        let started = std::time::Instant::now();
+        let delivery = send_to_destination(client, destination, payload, shutdown_rx).await;
+        #[cfg(feature = "metrics")]
+        metrics::record_webhook_delivery(
+            &contract.label,
+            &destination.format.to_string(),
+            &index.to_string(),
+            delivery.is_ok(),
+            started.elapsed().as_secs_f64(),
+        );
+        #[cfg(not(feature = "metrics"))]
+        let _ = index;
+        (destination, delivery)
+    });
 
     let mut failures = 0;
     for (destination, delivery) in futures::future::join_all(deliveries).await {
@@ -3618,6 +3634,7 @@ mod tests {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             cursor_file: None,
             contracts: vec![
                 WatchedContract {
@@ -3716,6 +3733,7 @@ mod tests {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             ..Default::default()
         }
     }

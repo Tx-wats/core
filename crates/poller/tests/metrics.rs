@@ -59,6 +59,7 @@ async fn mocked_poll_is_reflected_in_metrics_endpoint() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -137,6 +138,7 @@ async fn horizon_rate_limit_is_reflected_in_metrics_endpoint() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -222,6 +224,7 @@ async fn operations_fetch_failure_is_reflected_in_degraded_metric() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -276,6 +279,7 @@ async fn reload_removes_series_of_dropped_contracts() {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             ..Default::default()
         }
     };
@@ -360,6 +364,7 @@ async fn all_documented_metric_families_are_emitted() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 

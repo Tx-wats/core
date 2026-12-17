@@ -329,6 +329,24 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+
+    /// Show each contract's cursor, ledger, last poll, open incidents and
+    /// active cooldowns from the state file
+    ///
+    /// Reads the state file without taking the lock, so it works while
+    /// `txwatch watch` is running. Exits 1 when any enabled contract is stale:
+    /// never polled, or not polled successfully within --stale-after.
+    Status {
+        /// Output format: a table, or one JSON object on stdout
+        #[arg(long, value_enum, default_value = "text")]
+        format: OutputFormat,
+
+        /// Seconds since the last successful poll after which a contract is
+        /// stale. Default: 2 × its poll interval + 60 (the state file records
+        /// poll times at most once a minute)
+        #[arg(long, value_name = "SECONDS")]
+        stale_after: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1038,6 +1056,47 @@ async fn main() -> Result<()> {
             }
         }
 
+        Command::Status {
+            format,
+            stale_after,
+        } => {
+            let cfg = load_config(&cli)?;
+            let Some(state_path) = cfg.state_path().map(str::to_owned) else {
+                bail!("txwatch status reads the state file: set state_file (or cursor_file) in the config");
+            };
+            let state_exists = Path::new(&state_path).exists();
+            // Read-only, no lock: the writer replaces the file atomically.
+            let doc = txwatch_poller::load_state(&cfg);
+            let now = chrono::Utc::now();
+            let statuses = contract_statuses(&cfg, &doc, now, stale_after);
+            let stale = statuses.iter().filter(|s| s.stale).count();
+            match format {
+                OutputFormat::Json => {
+                    let report = serde_json::json!({
+                        "state_file": state_path,
+                        "state_file_exists": state_exists,
+                        "checked_at": now.to_rfc3339(),
+                        "stale": stale,
+                        "contracts": statuses,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                OutputFormat::Text => {
+                    if !state_exists {
+                        println!("State file '{state_path}' does not exist yet; has `txwatch watch` run?");
+                    }
+                    print_status_table(&statuses);
+                }
+            }
+            if stale > 0 {
+                eprintln!(
+                    "{stale} contract{} stale",
+                    if stale == 1 { " is" } else { "s are" }
+                );
+                std::process::exit(1);
+            }
+        }
+
         Command::Schema { payload, batch } => {
             if batch {
                 println!(
@@ -1122,12 +1181,10 @@ async fn main() -> Result<()> {
                     env!("CARGO_PKG_VERSION"),
                     env!("TXWATCH_GIT_SHA"),
                 );
-                txwatch_poller::serve_metrics(
-                    addr,
-                    shutdown_rx.clone(),
-                    cfg.readiness_include_webhooks,
-                )
-                .await?;
+                txwatch_poller::metrics::register_config_reload_metrics();
+                // `readiness_include_webhooks` is applied by the poller at
+                // start-up and on every reload, like `readiness_policy`.
+                txwatch_poller::serve_metrics(addr, shutdown_rx.clone()).await?;
             }
             // On Unix this installs a SIGHUP handler; on Windows it is a no-op.
             let (reload_tx, reload_rx) = tokio::sync::mpsc::channel(1);
@@ -1641,7 +1698,12 @@ fn start_notify_watcher(
 
 /// Re-read and validate the config file.
 fn reload_config(path: &Path, horizon_url: Option<&str>) -> Option<AppConfig> {
-    match AppConfig::from_file(path) {
+    let loaded = AppConfig::from_file(path);
+    // #641: expose the outcome so a rejected config is visible to monitoring,
+    // not just as one log line while the old config keeps running.
+    #[cfg(feature = "metrics")]
+    txwatch_poller::metrics::record_config_reload(loaded.is_ok());
+    match loaded {
         Ok(mut cfg) => {
             warn_empty_include_globs(&cfg);
             if let Some(url) = horizon_url {
@@ -1774,6 +1836,141 @@ fn find_contract_by_label(
 /// ledger sequence occupies the high 32 bits.
 fn ledger_to_toid_paging_token(ledger: u64) -> String {
     (ledger << 32).to_string()
+}
+
+/// One contract's line in `txwatch status` (#638).
+#[derive(Debug, serde::Serialize)]
+struct ContractStatus {
+    label: String,
+    network: String,
+    enabled: bool,
+    /// Saved paging token, `None` when the contract has not advanced yet.
+    cursor: Option<String>,
+    /// Ledger of the cursor (the upper 32 bits of the TOID paging token).
+    ledger: Option<u64>,
+    /// Last successful poll (RFC 3339) and its age in seconds.
+    last_poll: Option<String>,
+    age_seconds: Option<u64>,
+    stale_after_seconds: u64,
+    stale: bool,
+    /// Labels of `NoActivity` rules with an open incident.
+    open_incidents: Vec<String>,
+    active_cooldowns: Vec<txwatch_rules::ActiveCooldown>,
+}
+
+/// Build the status of every configured contract from the state document.
+/// Disabled contracts are listed but never stale.
+fn contract_statuses(
+    cfg: &AppConfig,
+    doc: &txwatch_poller::StateDocument,
+    now: chrono::DateTime<chrono::Utc>,
+    stale_after: Option<u64>,
+) -> Vec<ContractStatus> {
+    cfg.contracts
+        .iter()
+        .map(|contract| {
+            let key = contract.cursor_key();
+            let cursor = doc.cursors.get(&key).filter(|c| *c != "now").cloned();
+            let ledger = cursor
+                .as_deref()
+                .and_then(|c| c.parse::<u64>().ok())
+                .map(|toid| toid >> 32);
+            let polled_at = doc
+                .polled_at
+                .get(&key)
+                .and_then(|at| chrono::DateTime::from_timestamp(*at, 0));
+            let age_seconds = polled_at
+                .map(|at| u64::try_from(now.signed_duration_since(at).num_seconds()).unwrap_or(0));
+            let interval = contract.effective_poll_interval(cfg.poll_interval_seconds);
+            let stale_after_seconds = stale_after.unwrap_or_else(|| {
+                interval
+                    .saturating_mul(2)
+                    .saturating_add(txwatch_poller::persistence::POLL_HEARTBEAT_SECS.unsigned_abs())
+            });
+            let stale = contract.enabled && age_seconds.is_none_or(|age| age > stale_after_seconds);
+            let incidents = doc.no_activity.get(&key);
+            let open_incidents = contract
+                .rules
+                .iter()
+                .filter(|rule| {
+                    incidents
+                        .and_then(|states| states.get(&txwatch_rules::rule_identity(rule)))
+                        .is_some_and(|state| {
+                            matches!(state, txwatch_rules::NoActivityState::Alerting { .. })
+                        })
+                })
+                .map(|rule| txwatch_rules::rule_label(&rule.rule))
+                .collect();
+            let active_cooldowns = doc
+                .cooldowns
+                .get(&key)
+                .map(|tracker| tracker.active_windows(&contract.rules, now))
+                .unwrap_or_default();
+            ContractStatus {
+                label: contract.label.clone(),
+                network: contract.network.as_str().to_owned(),
+                enabled: contract.enabled,
+                cursor,
+                ledger,
+                last_poll: polled_at.map(|at| at.to_rfc3339()),
+                age_seconds,
+                stale_after_seconds,
+                stale,
+                open_incidents,
+                active_cooldowns,
+            }
+        })
+        .collect()
+}
+
+fn print_status_table(statuses: &[ContractStatus]) {
+    for s in statuses {
+        let state = if !s.enabled {
+            "disabled"
+        } else if s.stale {
+            "STALE"
+        } else {
+            "ok"
+        };
+        println!("{} ({}) — {}", s.label, s.network, state);
+        println!(
+            "  cursor          : {}",
+            s.cursor.as_deref().unwrap_or("none (starts from now)")
+        );
+        println!(
+            "  ledger          : {}",
+            s.ledger.map_or("-".to_owned(), |l| l.to_string())
+        );
+        match (&s.last_poll, s.age_seconds) {
+            (Some(at), Some(age)) => println!(
+                "  last poll       : {at} ({age}s ago, stale after {}s)",
+                s.stale_after_seconds
+            ),
+            _ => println!("  last poll       : never"),
+        }
+        if s.open_incidents.is_empty() {
+            println!("  open incidents  : none");
+        } else {
+            println!("  open incidents  : {}", s.open_incidents.join(", "));
+        }
+        if s.active_cooldowns.is_empty() {
+            println!("  active cooldowns: none");
+        } else {
+            for (i, c) in s.active_cooldowns.iter().enumerate() {
+                println!(
+                    "  {}: {} ({}s left, {} suppressed)",
+                    if i == 0 {
+                        "active cooldowns"
+                    } else {
+                        "                "
+                    },
+                    c.rule,
+                    c.remaining_seconds,
+                    c.suppressed
+                );
+            }
+        }
+    }
 }
 
 /// Validate a `--horizon-url` / `--explorer-url` value: it must be an absolute
@@ -2377,5 +2574,118 @@ mod cursors_lock_tests {
         std::fs::write(txwatch_poller::state_lock_path(&state), "424242\n").unwrap();
         let lock = cursors_state_lock(Some(&state), false).unwrap();
         assert!(lock.is_some_and(|l| l.is_held()));
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::contract_statuses;
+    use std::path::Path;
+    use txwatch_config::AppConfig;
+    use txwatch_poller::StateDocument;
+
+    const CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Live"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/live"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+  cooldown_seconds = 300
+
+  [[contracts.rules]]
+  type = "NoActivity"
+  minutes = 60
+
+[[contracts]]
+label       = "Paused"
+contract_id = "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/paused"
+enabled     = false
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    fn cfg() -> AppConfig {
+        AppConfig::parse(CONFIG, Path::new("status.toml")).unwrap()
+    }
+
+    fn now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+
+    #[test]
+    fn never_polled_contract_is_stale_and_disabled_one_is_not() {
+        let statuses = contract_statuses(&cfg(), &StateDocument::default(), now(), None);
+        assert!(statuses[0].stale);
+        assert!(statuses[0].last_poll.is_none());
+        assert!(statuses[0].cursor.is_none());
+        assert!(!statuses[1].enabled);
+        assert!(!statuses[1].stale, "a disabled contract is never stale");
+    }
+
+    #[test]
+    fn recent_poll_is_fresh_and_cursor_gives_the_ledger() {
+        let cfg = cfg();
+        let key = cfg.contracts[0].cursor_key();
+        let mut doc = StateDocument::default();
+        let toid = (51_234_567u64 << 32) | 4096;
+        doc.cursors.insert(key.clone(), toid.to_string());
+        doc.polled_at.insert(key, now().timestamp() - 30);
+
+        let live = &contract_statuses(&cfg, &doc, now(), None)[0];
+        assert_eq!(live.ledger, Some(51_234_567));
+        assert_eq!(live.age_seconds, Some(30));
+        // Default threshold: 2 × 10 s interval + 60 s heartbeat.
+        assert_eq!(live.stale_after_seconds, 80);
+        assert!(!live.stale);
+    }
+
+    #[test]
+    fn old_poll_is_stale_unless_the_threshold_is_raised() {
+        let cfg = cfg();
+        let mut doc = StateDocument::default();
+        doc.polled_at
+            .insert(cfg.contracts[0].cursor_key(), now().timestamp() - 200);
+        assert!(contract_statuses(&cfg, &doc, now(), None)[0].stale);
+        assert!(!contract_statuses(&cfg, &doc, now(), Some(300))[0].stale);
+    }
+
+    #[test]
+    fn open_incidents_and_active_cooldowns_are_reported() {
+        let cfg = cfg();
+        let contract = &cfg.contracts[0];
+        let key = contract.cursor_key();
+        let mut doc = StateDocument::default();
+        doc.polled_at.insert(key.clone(), now().timestamp());
+
+        let no_activity = &contract.rules[1];
+        doc.no_activity.insert(
+            key.clone(),
+            std::collections::HashMap::from([(
+                txwatch_rules::rule_identity(no_activity),
+                txwatch_rules::NoActivityState::Alerting {
+                    incident_alert_id: "abc".into(),
+                },
+            )]),
+        );
+        let mut cooldowns = txwatch_rules::CooldownTracker::new();
+        let fired = now() - chrono::TimeDelta::seconds(100);
+        cooldowns.check(&contract.contract_id, "AnyTransaction", 300, fired);
+        cooldowns.check(&contract.contract_id, "AnyTransaction", 300, now());
+        doc.cooldowns.insert(key, cooldowns);
+
+        let live = &contract_statuses(&cfg, &doc, now(), None)[0];
+        assert_eq!(live.open_incidents, vec!["NoActivity(60min)".to_owned()]);
+        assert_eq!(live.active_cooldowns.len(), 1);
+        assert_eq!(live.active_cooldowns[0].rule, "AnyTransaction");
+        assert_eq!(live.active_cooldowns[0].remaining_seconds, 200);
+        assert_eq!(live.active_cooldowns[0].suppressed, 1);
     }
 }

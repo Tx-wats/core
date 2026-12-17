@@ -75,6 +75,7 @@ async fn run_polls_once_and_fires_webhook() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -149,6 +150,7 @@ async fn poll_includes_fee_charged_and_fires_high_fee_rule() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -197,6 +199,7 @@ async fn cursor_file_is_loaded_and_used_for_initial_cursor() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -975,6 +978,7 @@ async fn run_polls_once_and_skips_webhook_in_dry_run() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1043,6 +1047,7 @@ async fn large_transfer_poll_fires_webhook_and_advances_cursor() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1123,6 +1128,7 @@ async fn horizon_link_uses_canonical_url_not_mock_server() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1224,6 +1230,7 @@ async fn contracts_polled_concurrently() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         cursor_file: None,
         ..Default::default()
     };
@@ -1346,6 +1353,7 @@ async fn slow_contract_does_not_block_fast_contract() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         cursor_file: None,
         ..Default::default()
     };
@@ -1423,6 +1431,7 @@ async fn reload_keeps_existing_cursors_and_starts_new_contracts() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1516,6 +1525,7 @@ async fn per_contract_poll_interval_is_scheduled_independently() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1575,6 +1585,7 @@ async fn horizon_rejects_a_contract_address_on_the_accounts_endpoint() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1651,6 +1662,7 @@ async fn cursor_file_is_persisted_after_a_poll_cycle() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1971,6 +1983,7 @@ async fn transactions_request_includes_failed() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -2103,6 +2116,7 @@ async fn source_account_rule_matches_muxed_and_base_accounts() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -2322,6 +2336,7 @@ async fn crash_restart_does_not_skip_or_double_alert() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -2548,6 +2563,7 @@ async fn no_activity_incident_survives_a_crash() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -2611,6 +2627,7 @@ async fn no_activity_incident_survives_a_crash() {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             ..Default::default()
         },
         true,

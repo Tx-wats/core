@@ -1378,7 +1378,9 @@ fn matched_events(rule: &AlertRule, tx: &EnrichedTransaction) -> Vec<ContractEve
 // NOTE: When adding a new AlertRule variant, update both `eval_rule()` and
 // `rule_label()` together. Rust's exhaustive matching catches missing arms,
 // but this convention should be preserved for new rule variants.
-fn rule_label(rule: &AlertRule) -> String {
+/// The label a rule fires under (`rule_triggered` in alert payloads), e.g.
+/// `LargeTransfer(>=100XLM)`.
+pub fn rule_label(rule: &AlertRule) -> String {
     match rule {
         AlertRule::AnyTransaction => "AnyTransaction".into(),
         AlertRule::TransactionFailed => "TransactionFailed".into(),
@@ -1713,10 +1715,48 @@ impl From<CooldownTracker> for Vec<((String, String), CooldownState)> {
     }
 }
 
+/// A rule that is inside its cooldown window, as reported by
+/// [`CooldownTracker::active_windows`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActiveCooldown {
+    /// The rule's label (`rule_triggered` in alert payloads).
+    pub rule: String,
+    /// Seconds until the window closes.
+    pub remaining_seconds: u64,
+    /// Matches suppressed so far in this window.
+    pub suppressed: u64,
+}
+
 impl CooldownTracker {
     /// An empty tracker with no recorded cooldown state.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The rules of `rules` that are still inside their cooldown window at
+    /// `now`, sorted by rule label. Read-only: used by `txwatch status`.
+    pub fn active_windows(&self, rules: &[RuleConfig], now: DateTime<Utc>) -> Vec<ActiveCooldown> {
+        let mut active: Vec<ActiveCooldown> = self
+            .state
+            .iter()
+            .filter_map(|((_contract, rule), state)| {
+                let cooldown = rules
+                    .iter()
+                    .find(|r| rule_label(&r.rule) == *rule)
+                    .and_then(|r| r.cooldown_seconds)?;
+                let elapsed = now.signed_duration_since(state.last_fired).num_seconds();
+                let remaining = i64::try_from(cooldown)
+                    .unwrap_or(i64::MAX)
+                    .saturating_sub(elapsed.max(0));
+                (remaining > 0).then(|| ActiveCooldown {
+                    rule: rule.clone(),
+                    remaining_seconds: remaining as u64,
+                    suppressed: state.suppressed,
+                })
+            })
+            .collect();
+        active.sort_by(|a, b| a.rule.cmp(&b.rule));
+        active
     }
 
     /// Filter `payloads` (as returned by [`evaluate`] for `rules`) through each
