@@ -1902,6 +1902,13 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
         if !matches!(rule.rule, txwatch_config::AlertRule::NoActivity { .. }) {
             continue;
         }
+        // Snapshot the per-rule state before `check_no_activity` mutates it.
+        // Issue #557: if the incident it emits is then suppressed by cooldown,
+        // we restore this snapshot so the state machine does not believe an
+        // incident is active — otherwise a later "activity resumed" would emit
+        // a recovery for an incident that was never delivered.
+        let state_snapshot = state.no_activity_states[idx].clone();
+
         if let Some(payload) = check_no_activity(
             &rule.rule,
             idx,
@@ -1910,19 +1917,59 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
             &mut state.no_activity_states[idx],
             &eval_ctx,
         ) {
-            let resolved = payload.resolved;
-            if resolved {
+            if payload.resolved {
+                // Recovery of an already-delivered incident: never suppressed
+                // by cooldown (issue #557). If the incident had been suppressed
+                // we restored the state to inactive, so `check_no_activity`
+                // would not have returned a recovery here.
                 info!(contract = %contract.label, rule = %payload.rule_triggered,
                     "NoActivity resolved — activity resumed");
+                alert_count += 1;
+                if contract.batch_alerts {
+                    batch.push(payload);
+                } else {
+                    deliver_payload(client, contract, &payload, dry_run, &mut webhook_failures)
+                        .await;
+                }
             } else {
-                info!(contract = %contract.label, rule = %payload.rule_triggered,
-                    "NoActivity threshold exceeded — firing alert");
-            }
-            alert_count += 1;
-            if contract.batch_alerts {
-                batch.push(payload);
-            } else {
-                deliver_payload(client, contract, &payload, dry_run, &mut webhook_failures).await;
+                // New NoActivity incident: route through CooldownTracker so
+                // `cooldown_seconds` on the rule is honoured (issue #557).
+                let rule_type = payload.rule_type.clone();
+                let rule_triggered = payload.rule_triggered.clone();
+                let delivered = cooldowns.apply(&contract.rules, vec![payload], now);
+
+                if delivered.is_empty() {
+                    // Suppressed. Restore the state snapshot so no recovery
+                    // fires for an incident that was never delivered.
+                    state.no_activity_states[idx] = state_snapshot;
+                    state.suppressed += 1;
+                    #[cfg(feature = "metrics")]
+                    metrics::inc_alerts_suppressed(
+                        &contract.label,
+                        contract.network.as_str(),
+                        &rule_type,
+                    );
+                    debug!(contract = %contract.label, rule = %rule_triggered,
+                        "NoActivity incident suppressed by cooldown");
+                } else {
+                    info!(contract = %contract.label, rule = %rule_triggered,
+                        "NoActivity threshold exceeded — firing alert");
+                    alert_count += 1;
+                    if contract.batch_alerts {
+                        batch.extend(delivered);
+                    } else {
+                        for payload in delivered {
+                            deliver_payload(
+                                client,
+                                contract,
+                                &payload,
+                                dry_run,
+                                &mut webhook_failures,
+                            )
+                            .await;
+                        }
+                    }
+                }
             }
         }
     }

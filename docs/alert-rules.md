@@ -542,6 +542,23 @@ that rule: it inherits the rule's `severity` and any `webhook_url` / `webhook_se
 so a `severity = "critical"` rule routed to a dedicated PagerDuty endpoint sends its summary to
 that endpoint with `severity = "critical"` — not to the contract's default webhook.
 
+### Cooldowns and NoActivity recoveries
+
+For `NoActivity` rules, `cooldown_seconds` limits how often **new incidents** are emitted. It
+does **not** apply to recoveries:
+
+- A `NoActivity` **incident** fires the first time the contract crosses the inactivity
+  threshold. Further incidents for the same `(contract, rule)` within `cooldown_seconds` are
+  suppressed and counted, and the next delivered incident carries `suppressed_count`.
+- A `NoActivity` **recovery** is delivered whenever activity resumes, regardless of whether a
+  cooldown window is currently open. Suppressing a recovery would leave operators seeing a
+  silent contract that has actually recovered, and would hide the flapping pattern
+  (outage → recovery → outage) that a cooldown is meant to make visible, not invisible.
+- A recovery is only emitted for an incident that was **delivered**. When an incident is
+  suppressed by the cooldown, the contract's `NoActivity` state stays inactive, so activity
+  resuming produces no recovery — there is no delivered incident to recover from, and no
+  `incident_alert_id` to correlate the recovery with.
+
 ## Evaluation order
 
 - Rules are evaluated in the order they appear in the config file.
