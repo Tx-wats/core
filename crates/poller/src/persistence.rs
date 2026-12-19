@@ -149,6 +149,24 @@ pub fn acquire_state_lock(state_path: Option<&str>) -> Result<StateLock> {
     })
 }
 
+/// Parse a persisted state file. The legacy format is a flat
+/// `{cursor_key: cursor}` map; the current format is a [`StateDocument`].
+/// Every field of `StateDocument` is `#[serde(default)]`, so a legacy map
+/// would parse as an empty document — try the flat map first (issue #375).
+///
+/// Shared between [`load_state`] and [`write_state_update_blocking`] so a
+/// legacy file is never rewritten as empty when one cursor is updated
+/// (issue #561).
+fn parse_state_document(content: &str) -> StateDocument {
+    if let Ok(cursors) = serde_json::from_str::<HashMap<String, String>>(content) {
+        StateDocument::from_cursors(cursors)
+    } else if let Ok(doc) = serde_json::from_str::<StateDocument>(content) {
+        doc
+    } else {
+        StateDocument::default()
+    }
+}
+
 pub fn load_state(cfg: &AppConfig) -> StateDocument {
     let Some(path) = state_path(cfg) else {
         return StateDocument::default();
@@ -156,17 +174,7 @@ pub fn load_state(cfg: &AppConfig) -> StateDocument {
     let Ok(content) = fs::read_to_string(path) else {
         return StateDocument::default();
     };
-    // Issue #375: try the legacy cursor-only map first. Every field of
-    // `StateDocument` is `#[serde(default)]`, so a legacy map would otherwise
-    // parse as an empty document and its cursors would be lost.
-    let doc = if let Ok(cursors) = serde_json::from_str::<HashMap<String, String>>(&content) {
-        StateDocument::from_cursors(cursors)
-    } else if let Ok(doc) = serde_json::from_str::<StateDocument>(&content) {
-        doc
-    } else {
-        StateDocument::default()
-    };
-    prune_state(cfg, doc)
+    prune_state(cfg, parse_state_document(&content))
 }
 
 /// Prune persisted tracker entries whose rule no longer exists in the config.
@@ -212,24 +220,28 @@ pub fn write_state_blocking(path: &Path, doc: &StateDocument) -> Result<()> {
     use std::io::Write;
 
     let raw = serde_json::to_string_pretty(doc).context("failed to serialize state document")?;
-    
+
     // Issue #444: use a unique temp file name to prevent collisions between
     // concurrent writers (async state writer, save_cursors, reload migration, etc.)
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
-    
+
     let mut temp_file = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("failed to create temp file in '{}'", parent.display()))?;
-    
-    temp_file.write_all(raw.as_bytes())
-        .with_context(|| format!("failed to write temp state file"))?;
-    temp_file.as_file().sync_all()
-        .with_context(|| format!("failed to fsync temp state file"))?;
-    
-    temp_file.persist(path)
+
+    temp_file
+        .write_all(raw.as_bytes())
+        .with_context(|| "failed to write temp state file")?;
+    temp_file
+        .as_file()
+        .sync_all()
+        .with_context(|| "failed to fsync temp state file")?;
+
+    temp_file
+        .persist(path)
         .with_context(|| format!("failed to rename state file to '{}'", path.display()))?;
-    
+
     sync_parent_dir(path)?;
     Ok(())
 }
@@ -256,16 +268,15 @@ fn sync_parent_dir(_path: &Path) -> Result<()> {
 /// Merge a single [`StateUpdate`] into the state document already on disk and
 /// write the result atomically.
 ///
-/// This is the synchronous counterpart of the background writer task: it lets
-/// callers (notably crash-survival tests) persist an update immediately without
-/// waiting for the writer task to drain its channel. The on-disk document is
-/// re-read first so unrelated keys are preserved.
-pub fn write_state_update_blocking(path: &Path, update: &StateUpdate) -> Result<()> {
-    let mut doc = if let Ok(content) = fs::read_to_string(path) {
-        serde_json::from_str::<StateDocument>(&content).unwrap_or_default()
-    } else {
-        StateDocument::default()
-    };
+/// Synchronous counterpart of the background writer task; used by tests that
+/// need an immediate durable write. Parses through [`parse_state_document`]
+/// so a legacy flat cursor file keeps every other cursor on rewrite
+/// (issue #561). `pub(crate)` because nothing outside this crate calls it —
+/// the live path goes through [`StateHandle::send`].
+pub(crate) fn write_state_update_blocking(path: &Path, update: &StateUpdate) -> Result<()> {
+    let mut doc = fs::read_to_string(path)
+        .map(|content| parse_state_document(&content))
+        .unwrap_or_default();
     doc.cursors
         .insert(update.cursor_key.clone(), update.cursor.clone());
     doc.cooldowns
@@ -433,7 +444,7 @@ mod tests {
             cursor_key: key.into(),
             cursor: cursor.into(),
             cooldowns: CooldownTracker::new(),
-            no_activity: Vec::new(),
+            no_activity: HashMap::new(),
         }
     }
 
@@ -564,6 +575,67 @@ mod tests {
             Some("9")
         );
         drop(outstanding);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Issue #561: `write_state_update_blocking` must not drop other cursors
+    /// when the file on disk is a legacy flat `{contract_key: cursor}` map.
+    /// Every field of `StateDocument` is `#[serde(default)]`, so a naive
+    /// `serde_json::from_str::<StateDocument>` on the legacy map parses as an
+    /// empty document and the rewrite loses every cursor but the one being
+    /// updated.
+    #[test]
+    fn write_state_update_blocking_preserves_cursors_in_a_legacy_file() {
+        let path = temp_state_path("legacy_update");
+        // Legacy format: a bare map, no `version`, no `contracts` wrapper.
+        let legacy = serde_json::json!({
+            "testnet:A": "100",
+            "testnet:B": "200",
+            "mainnet:C": "300",
+        });
+        fs::write(&path, legacy.to_string()).unwrap();
+
+        // Confirm the file really is the legacy shape, not a StateDocument
+        // that happens to serialize flat — guards the test from silently
+        // passing if the on-disk format ever changes.
+        assert!(
+            serde_json::from_str::<StateDocument>(&legacy.to_string()).is_ok(),
+            "legacy map must parse as a StateDocument for this test to be meaningful",
+        );
+        assert!(
+            serde_json::from_str::<HashMap<String, String>>(&legacy.to_string()).is_ok(),
+            "legacy map must parse as a flat cursor map",
+        );
+
+        // Update one contract's cursor through the blocking helper.
+        write_state_update_blocking(&path, &update("testnet:A", "150")).unwrap();
+
+        let on_disk = read_doc(&path);
+        assert_eq!(
+            on_disk.cursors.get("testnet:A").map(String::as_str),
+            Some("150"),
+            "the updated cursor must be written",
+        );
+        assert_eq!(
+            on_disk.cursors.get("testnet:B").map(String::as_str),
+            Some("200"),
+            "legacy cursor for B must survive the rewrite",
+        );
+        assert_eq!(
+            on_disk.cursors.get("mainnet:C").map(String::as_str),
+            Some("300"),
+            "legacy cursor for C must survive the rewrite",
+        );
+
+        // A fresh load must see every cursor, migrated into StateDocument
+        // form (a reload after this update is the common path).
+        let reloaded = parse_state_document(&fs::read_to_string(&path).unwrap());
+        assert_eq!(
+            reloaded.cursors.len(),
+            3,
+            "reloading the rewritten file must keep every contract's cursor",
+        );
+
         let _ = fs::remove_file(&path);
     }
 }
