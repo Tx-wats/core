@@ -639,6 +639,30 @@ pub async fn run_with_reload(
         state_handle.flush().await;
 
         let Some(new_cfg) = new_cfg else { break };
+        // Issue #554: diff old and new contract lists so operators and logs
+        // immediately identify which contracts were added, removed, or kept
+        // unchanged across a config reload.
+        let old_keys: std::collections::HashSet<String> = cfg
+            .contracts
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| c.cursor_key())
+            .collect();
+        let new_keys: std::collections::HashSet<String> = new_cfg
+            .contracts
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| c.cursor_key())
+            .collect();
+        let added = new_keys.difference(&old_keys).count();
+        let removed = old_keys.difference(&new_keys).count();
+        let unchanged = old_keys.intersection(&new_keys).count();
+        info!(
+            added,
+            removed,
+            unchanged,
+            "diffed contract lists on config reload"
+        );
         let start = load_start_state(&new_cfg).cursors;
         // Issue #277: keep cursors for contracts that are no longer configured
         // so that temporarily removing and re-adding a contract does not lose
