@@ -2604,13 +2604,25 @@ fn native_transfers_moved(op: &HorizonOperation) -> Result<Vec<NativeTransfer>> 
                 if change.change_type != "transfer" || !is_native(&change.asset_type) {
                     continue;
                 }
-                if let Some(stroops) = change.amount.as_deref().map(parse_stroops).transpose()? {
-                    transfers.push(NativeTransfer {
-                        from: change.from.clone(),
-                        to: change.to.clone(),
-                        stroops,
-                    });
-                }
+                let stroops = match change.amount.as_deref().map(parse_stroops).transpose() {
+                    Ok(Some(stroops)) => stroops,
+                    Ok(None) => continue,
+                    Err(err) => {
+                        warn!(
+                            amount = ?change.amount,
+                            from = ?change.from,
+                            to = ?change.to,
+                            error = %err,
+                            "skipping malformed native transfer amount in invoke_host_function"
+                        );
+                        continue;
+                    }
+                };
+                transfers.push(NativeTransfer {
+                    from: change.from.clone(),
+                    to: change.to.clone(),
+                    stroops,
+                });
             }
         }
         _ => {}
@@ -2721,7 +2733,18 @@ fn extract_soroban_details(
 
     for op in ops {
         details.involves_contract |= operation_involves_contract(&op, contract_id);
-        for transfer in native_transfers_moved(&op)? {
+        let transfers = match native_transfers_moved(&op) {
+            Ok(transfers) => transfers,
+            Err(err) => {
+                warn!(
+                    op_type = %op.op_type,
+                    error = %err,
+                    "skipping transfer with malformed amount while extracting Soroban details"
+                );
+                continue;
+            }
+        };
+        for transfer in transfers {
             let direction = match (transfer.from.as_deref(), transfer.to.as_deref()) {
                 (Some(from), _) if from == contract_id => "out",
                 (_, Some(to)) if to == contract_id => "in",
