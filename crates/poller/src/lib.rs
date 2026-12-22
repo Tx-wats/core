@@ -421,7 +421,7 @@ pub async fn run_with_reload(
     // second instance pointed at the same file fails fast instead of silently
     // overwriting our state. The guard lives for the whole run.
     // Issue #440: the lock, loader and writer all use `AppConfig::state_path`.
-    let _state_lock = acquire_state_lock(cfg.state_path())?;
+    let mut _state_lock = acquire_state_lock(cfg.state_path())?;
     // Issue #281: load the versioned state document (cursors, cooldowns and
     // NoActivity states), migrating a legacy cursor-only file if needed.
     // Issue #375: this is the single source of truth for start-up state.
@@ -660,6 +660,20 @@ pub async fn run_with_reload(
         // migrate the cursor file when the path changed.
         let new_state_file = state_path(&new_cfg).map(PathBuf::from);
         if new_state_file != state_file {
+            // Issue #538: acquire the new path's exclusive lock before
+            // shutting down the writer or migrating saved state.
+            let new_lock = match acquire_state_lock(new_cfg.state_path()) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    error!(
+                        old_path = ?state_file,
+                        new_path = ?new_state_file,
+                        error = %err,
+                        "failed to acquire lock for new state path on reload — keeping previous state path"
+                    );
+                    continue;
+                }
+            };
             // The writer owns one path; restart it on the new one, seeded with
             // the full current state so nothing is lost in the move.
             let doc = full_state_document(
@@ -671,6 +685,7 @@ pub async fn run_with_reload(
             state_writer.shutdown().await;
             state_writer = spawn_state_writer(state_path(&new_cfg), doc.clone());
             state_handle = state_writer.handle();
+            _state_lock = new_lock;
             match (&state_file, &new_state_file) {
                 (Some(old), Some(new)) => {
                     warn!(
