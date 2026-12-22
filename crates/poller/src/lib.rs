@@ -608,9 +608,23 @@ pub async fn run_with_reload(
             ));
         }
 
-        let new_cfg = tokio::select! {
-            () = wait_for_shutdown(&mut shutdown) => None,
-            Some(new_cfg) = reload.recv() => Some(new_cfg),
+        let new_cfg = loop {
+            tokio::select! {
+                () = wait_for_shutdown(&mut shutdown) => break None,
+                Some(new_cfg) = reload.recv() => break Some(new_cfg),
+                Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                    match joined {
+                        Ok((key, cursor, state)) => {
+                            lock(&cursors).insert(key.clone(), cursor);
+                            lock(&runtime_states).insert(key, state);
+                        }
+                        Err(err) => {
+                            error!(error = ?err, "contract polling task panicked — triggering reload cycle to restart");
+                            break Some(cfg.clone());
+                        }
+                    }
+                }
+            }
         };
 
         // Tasks finish their in-flight poll, then hand back their cursor.
