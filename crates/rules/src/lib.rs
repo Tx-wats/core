@@ -24,6 +24,11 @@ use txwatch_config::{AlertRule, FunctionMatchMode, RuleConfig, Severity, EVENT_T
 /// [`EnrichedTransaction::from_horizon`] discards them as malformed.
 pub const MAX_XLM_SUPPLY_STROOPS: u64 = 500_000_000_000_000_000;
 
+/// Maximum number of contributing transaction hashes included in a `Rate`
+/// alert payload (issue #582). Keeps payloads and chat messages bounded when
+/// a breach spans many matches.
+pub const MAX_CONTRIBUTING_TRANSACTIONS: usize = 20;
+
 /// Returns `value` if it is a possible on-chain stroop amount, logging and
 /// discarding anything above [`MAX_XLM_SUPPLY_STROOPS`].
 fn sanitize_stroops(value: Option<u64>, field: &str, tx_hash: &str) -> Option<u64> {
@@ -691,6 +696,12 @@ pub struct AlertPayload {
     /// every other rule type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_count: Option<u64>,
+    /// Hashes of the most recent matching transactions in the window for a
+    /// `Rate` rule breach (issue #582), capped at
+    /// [`MAX_CONTRIBUTING_TRANSACTIONS`] and in chronological order. Empty for
+    /// every other rule type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contributing_transactions: Vec<String>,
     /// `true` only for synthetic payloads sent by `txwatch test-webhook`;
     /// omitted from the JSON otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -749,6 +760,7 @@ impl Default for AlertPayload {
             matched_events: Vec::new(),
             suppressed_count: 0,
             observed_count: None,
+            contributing_transactions: Vec::new(),
             test: false,
             old_wasm_hash: None,
             new_wasm_hash: None,
@@ -1031,6 +1043,7 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                         matched_events: matched_events(rule, tx),
                         suppressed_count: 0,
                         observed_count: None,
+                        contributing_transactions: Vec::new(),
                         test: false,
                         old_wasm_hash: upgrade_hashes(rule, tx).and_then(|(o, _)| o),
                         new_wasm_hash: upgrade_hashes(rule, tx).and_then(|(_, n)| n),
@@ -1210,10 +1223,9 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
                     tx.source_account.as_deref(),
                     tx.source_account_muxed.as_deref(),
                 ),
-                txwatch_config::SourceAccountField::FeeAccount if tx.fee_account.is_some() => (
-                    tx.fee_account.as_deref(),
-                    tx.fee_account_muxed.as_deref(),
-                ),
+                txwatch_config::SourceAccountField::FeeAccount if tx.fee_account.is_some() => {
+                    (tx.fee_account.as_deref(), tx.fee_account_muxed.as_deref())
+                }
                 txwatch_config::SourceAccountField::FeeAccount => (
                     tx.source_account.as_deref(),
                     tx.source_account_muxed.as_deref(),
@@ -1530,6 +1542,7 @@ fn synthetic_payload(
         matched_events: vec![],
         suppressed_count: 0,
         observed_count: None,
+        contributing_transactions: Vec::new(),
         test: false,
         old_wasm_hash: None,
         new_wasm_hash: None,
@@ -1883,16 +1896,33 @@ impl CooldownTracker {
 
 // ── Rate rules (issue #267) ───────────────────────────────────────────────────
 
+/// One matching transaction recorded in a `Rate` rule's sliding window.
+#[derive(Debug, Clone)]
+struct RateHit {
+    timestamp: DateTime<Utc>,
+    tx_hash: String,
+}
+
+/// Result of a `Rate` rule breach: observed match count and the hashes of the
+/// most recent contributing transactions, capped at
+/// [`MAX_CONTRIBUTING_TRANSACTIONS`].
+#[derive(Debug, Clone)]
+struct RateBreach {
+    observed: u64,
+    transactions: Vec<String>,
+}
+
 /// Evaluates `Rate` rules, which fire when their nested rule matches at least
 /// `count` times within a sliding `window_seconds` window.
 ///
-/// Matches are tracked per (contract, rule). A breach emits one alert carrying
-/// `observed_count` and clears the window, so the next alert needs another
-/// `count` matches. The current time is passed in by the caller, so tests
-/// control the clock.
+/// Matches are tracked per (contract, rule) with their timestamps and
+/// transaction hashes. A breach emits one alert carrying `observed_count` and
+/// `contributing_transactions` and clears the window, so the next alert needs
+/// another `count` matches. The current time is passed in by the caller, so
+/// tests control the clock.
 #[derive(Debug, Clone, Default)]
 pub struct RateTracker {
-    hits: HashMap<(String, String), VecDeque<DateTime<Utc>>>,
+    hits: HashMap<(String, String), VecDeque<RateHit>>,
 }
 
 impl RateTracker {
@@ -1940,9 +1970,14 @@ impl RateTracker {
             }
 
             let label = rule.label();
-            let Some(observed) =
-                self.record(ctx.contract_id, &label, *count, *window_seconds, now)
-            else {
+            let Some(breach) = self.record(
+                ctx.contract_id,
+                &label,
+                *count,
+                *window_seconds,
+                now,
+                &tx.hash,
+            ) else {
                 continue;
             };
 
@@ -1960,7 +1995,8 @@ impl RateTracker {
                     rule_index,
                 );
                 payload.rule_triggered = label;
-                payload.observed_count = Some(observed);
+                payload.observed_count = Some(breach.observed);
+                payload.contributing_transactions = breach.transactions;
                 payload.severity = entry.severity().cloned();
                 payload.effective_webhook_url = entry.webhook_url().map(str::to_owned);
                 payload.effective_webhook_secret = entry.webhook_secret().map(str::to_owned);
@@ -1981,11 +2017,12 @@ impl RateTracker {
         window_seconds: u64,
         now: DateTime<Utc>,
     ) -> bool {
-        self.record(contract_id, rule, u64::from(count), window_seconds, now)
+        self.record(contract_id, rule, u64::from(count), window_seconds, now, "")
             .is_some()
     }
 
-    /// [`check`](Self::check), returning the observed match count on a breach.
+    /// [`check`](Self::check), returning the observed match count and the
+    /// contributing transaction hashes on a breach.
     fn record(
         &mut self,
         contract_id: &str,
@@ -1993,7 +2030,8 @@ impl RateTracker {
         count: u64,
         window_seconds: u64,
         now: DateTime<Utc>,
-    ) -> Option<u64> {
+        tx_hash: &str,
+    ) -> Option<RateBreach> {
         let window = i64::try_from(window_seconds)
             .ok()
             .and_then(chrono::TimeDelta::try_seconds)
@@ -2002,14 +2040,17 @@ impl RateTracker {
             .hits
             .entry((contract_id.to_owned(), rule.to_owned()))
             .or_default();
-        hits.push_back(now);
+        hits.push_back(RateHit {
+            timestamp: now,
+            tx_hash: tx_hash.to_owned(),
+        });
         while hits
             .front()
-            .is_some_and(|t| now.signed_duration_since(*t) >= window)
+            .is_some_and(|hit| now.signed_duration_since(hit.timestamp) >= window)
         {
             hits.pop_front();
         }
-        // #401: never keep more than `count` timestamps per rule.
+        // #401: never keep more than `count` hits per rule.
         let cap = usize::try_from(count).unwrap_or(usize::MAX).max(1);
         while hits.len() > cap {
             hits.pop_front();
@@ -2018,8 +2059,19 @@ impl RateTracker {
         if observed < count {
             return None;
         }
+        // #582: report the most recent matches (including the triggering
+        // transaction), capped so payloads and chat messages stay bounded.
+        let start = hits.len().saturating_sub(MAX_CONTRIBUTING_TRANSACTIONS);
+        let transactions = hits
+            .iter()
+            .skip(start)
+            .map(|hit| hit.tx_hash.clone())
+            .collect();
         hits.clear();
-        Some(observed)
+        Some(RateBreach {
+            observed,
+            transactions,
+        })
     }
 
     /// Drop every entry whose `(contract, rule)` key is not present in
@@ -2111,7 +2163,10 @@ mod tests {
     ) -> EnrichedTransaction {
         let function_names: Vec<String> = function_names.iter().map(|s| s.to_string()).collect();
 
-        EnrichedTransaction { fee_account_muxed: None, source_account_muxed: None, source_account_muxed_id: None,
+        EnrichedTransaction {
+            fee_account_muxed: None,
+            source_account_muxed: None,
+            source_account_muxed_id: None,
             hash: "abc123".into(),
             timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
             successful,
@@ -2212,7 +2267,8 @@ mod tests {
             "AdminFunctionCalled([set_admin, upgrade])"
         );
         assert_eq!(
-            AlertRule::HighFee { computed_threshold_stroops: 0,
+            AlertRule::HighFee {
+                computed_threshold_stroops: 0,
                 threshold_stroops: 10_000,
                 threshold_xlm: None
             }
@@ -2255,7 +2311,8 @@ mod tests {
             "AdminFunctionCalled"
         );
         assert_eq!(
-            AlertRule::HighFee { computed_threshold_stroops: 0,
+            AlertRule::HighFee {
+                computed_threshold_stroops: 0,
                 threshold_stroops: 1,
                 threshold_xlm: None
             }
@@ -2283,13 +2340,17 @@ mod tests {
             AlertRule::AdminFunctionCalled {
                 function_names: vec!["set_admin".into(), "upgrade".into()],
             },
-            AlertRule::HighFee { computed_threshold_stroops: 0,
+            AlertRule::HighFee {
+                computed_threshold_stroops: 0,
                 threshold_stroops: 50_000,
                 threshold_xlm: None,
             },
         ];
         // A transaction that will satisfy every rule.
-        let mut tx = EnrichedTransaction { fee_account_muxed: None, source_account_muxed: None, source_account_muxed_id: None,
+        let mut tx = EnrichedTransaction {
+            fee_account_muxed: None,
+            source_account_muxed: None,
+            source_account_muxed_id: None,
             hash: "abc123".into(),
             timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
             successful: false,
@@ -2551,7 +2612,10 @@ mod tests {
     fn url_fields_have_no_trailing_slash_and_exact_format() {
         // Verify both link fields are normalised even when base URLs have trailing slashes.
         fn run_with_bases(horizon_base: &str, explorer_base: Option<&str>) -> AlertPayload {
-            let tx = EnrichedTransaction { fee_account_muxed: None, source_account_muxed: None, source_account_muxed_id: None,
+            let tx = EnrichedTransaction {
+                fee_account_muxed: None,
+                source_account_muxed: None,
+                source_account_muxed_id: None,
                 hash: "deadbeef".into(),
                 timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
                 successful: true,
@@ -2614,7 +2678,8 @@ mod tests {
         let mut tx = make_tx(true, &[], None);
         tx.fee_charged_stroops = Some(10_000);
         let payloads = run(
-            &[entry(AlertRule::HighFee { computed_threshold_stroops: 0,
+            &[entry(AlertRule::HighFee {
+                computed_threshold_stroops: 0,
                 threshold_stroops: 10_000,
                 threshold_xlm: None,
             })],
@@ -2629,7 +2694,8 @@ mod tests {
         let mut tx = make_tx(true, &[], None);
         tx.fee_charged_stroops = Some(9_999);
         let payloads = run(
-            &[entry(AlertRule::HighFee { computed_threshold_stroops: 0,
+            &[entry(AlertRule::HighFee {
+                computed_threshold_stroops: 0,
                 threshold_stroops: 10_000,
                 threshold_xlm: None,
             })],
@@ -2642,7 +2708,8 @@ mod tests {
     fn high_fee_no_fee_does_not_fire() {
         let tx = make_tx(true, &[], None);
         let payloads = run(
-            &[entry(AlertRule::HighFee { computed_threshold_stroops: 0,
+            &[entry(AlertRule::HighFee {
+                computed_threshold_stroops: 0,
                 threshold_stroops: 1,
                 threshold_xlm: None,
             })],
@@ -2798,7 +2865,9 @@ mod tests {
 
     #[test]
     fn alert_payload_serialises_to_valid_json_with_all_fields_present() {
-        let payload = AlertPayload { amount_in_stroops: None, amount_out_stroops: None,
+        let payload = AlertPayload {
+            amount_in_stroops: None,
+            amount_out_stroops: None,
             schema_version: 1,
             alert_id: "0123456789abcdef0123456789abcdef".into(),
             label: "My Contract".into(),
@@ -2831,6 +2900,7 @@ mod tests {
             matched_events: vec![],
             suppressed_count: 0,
             observed_count: None,
+            contributing_transactions: Vec::new(),
             test: false,
             old_wasm_hash: None,
             new_wasm_hash: None,
@@ -3505,10 +3575,7 @@ mod tests {
             })],
             &tx,
         );
-        assert!(
-            payloads.is_empty(),
-            "a different M… entry must not match"
-        );
+        assert!(payloads.is_empty(), "a different M… entry must not match");
     }
 
     #[test]
@@ -3521,9 +3588,7 @@ mod tests {
             &[entry(AlertRule::SourceAccount {
                 mode: txwatch_config::SourceAccountMode::In,
                 field: txwatch_config::SourceAccountField::Source,
-                accounts: vec![
-                    "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
-                ],
+                accounts: vec!["GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into()],
                 alert_unless: vec![],
                 allow: vec![],
                 deny: vec![],
@@ -3699,11 +3764,25 @@ mod tests {
         assert_eq!(p.observed_count, Some(1));
         assert_eq!(
             p.alert_id,
-            alert_id("testnet", ctx.contract_id, &tx.hash, "Rate", &rate.label(), 1)
+            alert_id(
+                "testnet",
+                ctx.contract_id,
+                &tx.hash,
+                "Rate",
+                &rate.label(),
+                1
+            )
         );
         assert_ne!(
             p.alert_id,
-            alert_id("testnet", ctx.contract_id, &tx.hash, "Rate", &rate.label(), 0)
+            alert_id(
+                "testnet",
+                ctx.contract_id,
+                &tx.hash,
+                "Rate",
+                &rate.label(),
+                0
+            )
         );
     }
 
@@ -3845,7 +3924,8 @@ mod prop_tests {
         function_names: Vec<String>,
         successful: bool,
     ) -> EnrichedTransaction {
-        EnrichedTransaction { invocations: Vec::new(),
+        EnrichedTransaction {
+            invocations: Vec::new(),
             hash: "proptesthash".into(),
             timestamp: "2024-01-01T00:00:00Z".parse().unwrap(),
             successful,
@@ -4255,18 +4335,75 @@ mod suppressor_tests {
 
     #[test]
     fn alert_id_is_deterministic_and_distinguishes_inputs() {
-        let id = alert_id("testnet", "CA", "tx1", "AnyTransaction", "AnyTransaction", 0);
+        let id = alert_id(
+            "testnet",
+            "CA",
+            "tx1",
+            "AnyTransaction",
+            "AnyTransaction",
+            0,
+        );
         assert_eq!(
             id,
-            alert_id("testnet", "CA", "tx1", "AnyTransaction", "AnyTransaction", 0)
+            alert_id(
+                "testnet",
+                "CA",
+                "tx1",
+                "AnyTransaction",
+                "AnyTransaction",
+                0
+            )
         );
         assert_eq!(id.len(), 32);
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(id, alert_id("testnet", "CA", "tx2", "AnyTransaction", "AnyTransaction", 0));
-        assert_ne!(id, alert_id("testnet", "CA", "tx1", "TransactionFailed", "TransactionFailed", 0));
-        assert_ne!(id, alert_id("mainnet", "CA", "tx1", "AnyTransaction", "AnyTransaction", 0));
-        assert_ne!(id, alert_id("testnet", "CA", "tx1", "LargeTransfer", "AnyTransaction", 0));
-        assert_ne!(id, alert_id("testnet", "CA", "tx1", "AnyTransaction", "AnyTransaction", 1));
+        assert_ne!(
+            id,
+            alert_id(
+                "testnet",
+                "CA",
+                "tx2",
+                "AnyTransaction",
+                "AnyTransaction",
+                0
+            )
+        );
+        assert_ne!(
+            id,
+            alert_id(
+                "testnet",
+                "CA",
+                "tx1",
+                "TransactionFailed",
+                "TransactionFailed",
+                0
+            )
+        );
+        assert_ne!(
+            id,
+            alert_id(
+                "mainnet",
+                "CA",
+                "tx1",
+                "AnyTransaction",
+                "AnyTransaction",
+                0
+            )
+        );
+        assert_ne!(
+            id,
+            alert_id("testnet", "CA", "tx1", "LargeTransfer", "AnyTransaction", 0)
+        );
+        assert_ne!(
+            id,
+            alert_id(
+                "testnet",
+                "CA",
+                "tx1",
+                "AnyTransaction",
+                "AnyTransaction",
+                1
+            )
+        );
         assert_ne!(
             alert_id("testnet", "ab", "c", "r", "r", 0),
             alert_id("testnet", "a", "bc", "r", "r", 0)
@@ -4323,10 +4460,17 @@ mod suppressor_tests {
         let payloads = evaluate(&ctx, &[same_rule(), same_rule()], &tx, None);
         assert_eq!(payloads.len(), 2, "both duplicate rules must fire");
         assert_eq!(payloads[0].rule_triggered, payloads[1].rule_triggered);
-        assert_eq!(payloads[0].alert_id, alert_id(
-            "testnet", "CAAA", "deadbeef", "LargeTransfer",
-            &payloads[0].rule_triggered, 0,
-        ));
+        assert_eq!(
+            payloads[0].alert_id,
+            alert_id(
+                "testnet",
+                "CAAA",
+                "deadbeef",
+                "LargeTransfer",
+                &payloads[0].rule_triggered,
+                0,
+            )
+        );
         assert_ne!(
             payloads[0].alert_id, payloads[1].alert_id,
             "identical rules at different indexes must not share an alert_id"
@@ -4341,7 +4485,10 @@ mod suppressor_tests {
 
     #[test]
     fn evaluate_sets_alert_id_per_rule() {
-        let tx = EnrichedTransaction { fee_account_muxed: None, source_account_muxed: None, source_account_muxed_id: None,
+        let tx = EnrichedTransaction {
+            fee_account_muxed: None,
+            source_account_muxed: None,
+            source_account_muxed_id: None,
             hash: "deadbeef".into(),
             timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
             successful: false,
@@ -4394,7 +4541,10 @@ mod suppressor_tests {
     // ── Issue #48: MAX_XLM_SUPPLY_STROOPS sanity check ────────────────────────
 
     fn raw_tx(fee_charged: Option<&str>) -> HorizonTransaction {
-        HorizonTransaction { fee_account_muxed: None, source_account_muxed: None, source_account_muxed_id: None,
+        HorizonTransaction {
+            fee_account_muxed: None,
+            source_account_muxed: None,
+            source_account_muxed_id: None,
             hash: "h1".into(),
             created_at: "2024-06-01T00:00:00Z".into(),
             successful: true,
@@ -4465,7 +4615,10 @@ mod suppressor_tests {
         amount: Option<u64>,
     ) -> EnrichedTransaction {
         let function_names: Vec<String> = function_names.iter().map(|s| s.to_string()).collect();
-        EnrichedTransaction { fee_account_muxed: None, source_account_muxed: None, source_account_muxed_id: None,
+        EnrichedTransaction {
+            fee_account_muxed: None,
+            source_account_muxed: None,
+            source_account_muxed_id: None,
             hash: "abc123".into(),
             timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
             successful,
@@ -5168,11 +5321,9 @@ mod tracker_prop_tests {
 
     fn arb_attempts() -> impl Strategy<Value = Vec<MatchAttempt>> {
         proptest::collection::vec(
-            (0u64..=120u64, proptest::bool::ANY).prop_map(|(delta_secs, matched)| {
-                MatchAttempt {
-                    delta_secs,
-                    matched,
-                }
+            (0u64..=120u64, proptest::bool::ANY).prop_map(|(delta_secs, matched)| MatchAttempt {
+                delta_secs,
+                matched,
             }),
             0..40,
         )
@@ -5343,9 +5494,18 @@ mod tracker_prop_tests {
     fn cooldown_tracker_helpers_are_exercised() {
         let start: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
         let attempts = vec![
-            MatchAttempt { delta_secs: 0, matched: true },
-            MatchAttempt { delta_secs: 10, matched: true },
-            MatchAttempt { delta_secs: 60, matched: true },
+            MatchAttempt {
+                delta_secs: 0,
+                matched: true,
+            },
+            MatchAttempt {
+                delta_secs: 10,
+                matched: true,
+            },
+            MatchAttempt {
+                delta_secs: 60,
+                matched: true,
+            },
         ];
         let mut tracker = CooldownTracker::new();
         let (fired_at, suppressed) = drive_cooldown(&mut tracker, 60, &attempts, start);

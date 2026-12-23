@@ -884,6 +884,7 @@ changes before parsing other fields.
 - `function_names` — all Soroban function names invoked in the transaction (one per `invoke_host_function` operation). Most transactions have zero or one entry.
 - `function_args` — decoded invocations, as an array of `{ "function_name": "transfer", "args": [{ "index": 0, "value": "G…" }] }` entries (values rendered as text for the decoded `ScVal` types); omitted when the transaction has no decoded invocation parameters.
 - `observed_count` — for `Rate` alerts, the number of matches observed in the sliding window that triggered the alert; omitted for other rules.
+- `contributing_transactions` — for `Rate` alerts, the hashes of the most recent matching transactions in the window (chronological, capped at 20); omitted for other rules.
 - `matched_events` — for `EventEmitted` alerts, the events that matched, each with `contract_id`, `topics` and `data` (decoded `ScVal` JSON, e.g. `{"symbol": "transfer"}`); empty for other rules.
 - `old_wasm_hash` / `new_wasm_hash` — for `ContractUpgraded` alerts, the contract's WASM hash before and after the upgrade (hex); omitted for other rules.
 - `suppressed_count` — matches of this rule suppressed by its `cooldown_seconds` since the previous alert was sent; `0` otherwise.
