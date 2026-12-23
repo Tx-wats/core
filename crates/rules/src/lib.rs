@@ -24,6 +24,10 @@ use txwatch_config::{AlertRule, FunctionMatchMode, RuleConfig, Severity, EVENT_T
 /// [`EnrichedTransaction::from_horizon`] discards them as malformed.
 pub const MAX_XLM_SUPPLY_STROOPS: u64 = 500_000_000_000_000_000;
 
+/// Maximum number of contributing transaction hashes included in a `Rate`
+/// alert payload (issue #582). Keeps payloads and chat messages bounded when
+/// a breach spans many matches.
+pub const MAX_CONTRIBUTING_TRANSACTIONS: usize = 20;
 /// Known ScVal type names accepted as `type:` prefixes in `EventEmitted`
 /// topic patterns (issue #568). Matches the table in `docs/alert-rules.md`'s
 /// "Topic patterns" section.
@@ -740,6 +744,14 @@ pub struct AlertPayload {
     pub suppressed_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_count: Option<u64>,
+    /// Hashes of the most recent matching transactions in the window for a
+    /// `Rate` rule breach (issue #582), capped at
+    /// [`MAX_CONTRIBUTING_TRANSACTIONS`] and in chronological order. Empty for
+    /// every other rule type.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contributing_transactions: Vec<String>,
+    /// `true` only for synthetic payloads sent by `txwatch test-webhook`;
+    /// omitted from the JSON otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub test: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -787,6 +799,7 @@ impl Default for AlertPayload {
             matched_events: Vec::new(),
             suppressed_count: 0,
             observed_count: None,
+            contributing_transactions: Vec::new(),
             test: false,
             old_wasm_hash: None,
             new_wasm_hash: None,
@@ -994,6 +1007,7 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                         matched_events: matched_events(rule, tx),
                         suppressed_count: 0,
                         observed_count: None,
+                        contributing_transactions: Vec::new(),
                         test: false,
                         old_wasm_hash: upgrade_hashes(rule, tx).and_then(|(o, _)| o),
                         new_wasm_hash: upgrade_hashes(rule, tx).and_then(|(_, n)| n),
@@ -1138,6 +1152,28 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             allow,
             deny,
         } => {
+            // `source_account` holds the inner source; `fee_account` holds the
+            // fee payer (the fee-bump source for fee-bump transactions).
+            // #398: `M…` entries are compared with the muxed form, `G…`
+            // entries with the underlying account.
+            let (matched_account, matched_muxed) = match field {
+                txwatch_config::SourceAccountField::Source => (
+                    tx.source_account.as_deref(),
+                    tx.source_account_muxed.as_deref(),
+                ),
+                txwatch_config::SourceAccountField::FeeAccount if tx.fee_account.is_some() => {
+                    (tx.fee_account.as_deref(), tx.fee_account_muxed.as_deref())
+                }
+                txwatch_config::SourceAccountField::FeeAccount => (
+                    tx.source_account.as_deref(),
+                    tx.source_account_muxed.as_deref(),
+                ),
+            };
+            let same = |entry: &String, src: &str| {
+                if entry.starts_with('M') {
+                    matched_muxed == Some(entry.as_str())
+                } else {
+                    entry == src
             let matched_account = match field {
                 txwatch_config::SourceAccountField::Source => tx.source_account.as_deref(),
                 txwatch_config::SourceAccountField::FeeAccount => {
@@ -1461,6 +1497,7 @@ fn synthetic_payload(
         matched_events: vec![],
         suppressed_count: 0,
         observed_count: None,
+        contributing_transactions: Vec::new(),
         test: false,
         old_wasm_hash: None,
         new_wasm_hash: None,
@@ -1762,10 +1799,35 @@ impl CooldownTracker {
 
 // ── Rate rules (issue #267) ───────────────────────────────────────────────────
 
+/// One matching transaction recorded in a `Rate` rule's sliding window.
+#[derive(Debug, Clone)]
+struct RateHit {
+    timestamp: DateTime<Utc>,
+    tx_hash: String,
+}
+
+/// Result of a `Rate` rule breach: observed match count and the hashes of the
+/// most recent contributing transactions, capped at
+/// [`MAX_CONTRIBUTING_TRANSACTIONS`].
+#[derive(Debug, Clone)]
+struct RateBreach {
+    observed: u64,
+    transactions: Vec<String>,
+}
+
+/// Evaluates `Rate` rules, which fire when their nested rule matches at least
+/// `count` times within a sliding `window_seconds` window.
+///
+/// Matches are tracked per (contract, rule) with their timestamps and
+/// transaction hashes. A breach emits one alert carrying `observed_count` and
+/// `contributing_transactions` and clears the window, so the next alert needs
+/// another `count` matches. The current time is passed in by the caller, so
+/// tests control the clock.
+#[derive(Debug, Clone, Default)]
 /// Evaluates `Rate` rules.
 #[derive(Debug, Default)]
 pub struct RateTracker {
-    hits: HashMap<(String, String), VecDeque<DateTime<Utc>>>,
+    hits: HashMap<(String, String), VecDeque<RateHit>>,
 }
 
 impl RateTracker {
@@ -1809,6 +1871,14 @@ impl RateTracker {
             }
 
             let label = rule.label();
+            let Some(breach) = self.record(
+                ctx.contract_id,
+                &label,
+                *count,
+                *window_seconds,
+                now,
+                &tx.hash,
+            ) else {
             let window = i64::try_from(*window_seconds)
                 .ok()
                 .and_then(chrono::TimeDelta::try_seconds)
@@ -1846,7 +1916,8 @@ impl RateTracker {
                     rule_index,
                 );
                 payload.rule_triggered = label;
-                payload.observed_count = Some(observed);
+                payload.observed_count = Some(breach.observed);
+                payload.contributing_transactions = breach.transactions;
                 payload.severity = entry.severity().cloned();
                 payload.effective_webhook_url = entry.webhook_url().map(str::to_owned);
                 payload.effective_webhook_secret = entry.webhook_secret().map(str::to_owned);
@@ -1856,6 +1927,76 @@ impl RateTracker {
         out
     }
 
+    /// Record one match of `rule` on `contract_id` at `now` and report whether
+    /// it completes a breach: `count` matches within `window_seconds`. A breach
+    /// clears the window, so a burst of `n` matches fires `n / count` times.
+    pub fn check(
+        &mut self,
+        contract_id: &str,
+        rule: &str,
+        count: u32,
+        window_seconds: u64,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.record(contract_id, rule, u64::from(count), window_seconds, now, "")
+            .is_some()
+    }
+
+    /// [`check`](Self::check), returning the observed match count and the
+    /// contributing transaction hashes on a breach.
+    fn record(
+        &mut self,
+        contract_id: &str,
+        rule: &str,
+        count: u64,
+        window_seconds: u64,
+        now: DateTime<Utc>,
+        tx_hash: &str,
+    ) -> Option<RateBreach> {
+        let window = i64::try_from(window_seconds)
+            .ok()
+            .and_then(chrono::TimeDelta::try_seconds)
+            .unwrap_or(chrono::TimeDelta::MAX);
+        let hits = self
+            .hits
+            .entry((contract_id.to_owned(), rule.to_owned()))
+            .or_default();
+        hits.push_back(RateHit {
+            timestamp: now,
+            tx_hash: tx_hash.to_owned(),
+        });
+        while hits
+            .front()
+            .is_some_and(|hit| now.signed_duration_since(hit.timestamp) >= window)
+        {
+            hits.pop_front();
+        }
+        // #401: never keep more than `count` hits per rule.
+        let cap = usize::try_from(count).unwrap_or(usize::MAX).max(1);
+        while hits.len() > cap {
+            hits.pop_front();
+        }
+        let observed = hits.len() as u64;
+        if observed < count {
+            return None;
+        }
+        // #582: report the most recent matches (including the triggering
+        // transaction), capped so payloads and chat messages stay bounded.
+        let start = hits.len().saturating_sub(MAX_CONTRIBUTING_TRANSACTIONS);
+        let transactions = hits
+            .iter()
+            .skip(start)
+            .map(|hit| hit.tx_hash.clone())
+            .collect();
+        hits.clear();
+        Some(RateBreach {
+            observed,
+            transactions,
+        })
+    }
+
+    /// Drop every entry whose `(contract, rule)` key is not present in
+    /// `keys` (issue #401).
     pub fn prune(&mut self, keys: &std::collections::HashSet<(String, String)>) {
         self.hits.retain(|k, _| keys.contains(k));
     }
@@ -1915,6 +2056,9 @@ mod tests {
         let function_names: Vec<String> = function_names.iter().map(|s| s.to_string()).collect();
 
         EnrichedTransaction {
+            fee_account_muxed: None,
+            source_account_muxed: None,
+            source_account_muxed_id: None,
             hash: "abc123".into(),
             timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
             successful,
@@ -1990,6 +2134,36 @@ mod tests {
             .label(),
             "LargeTransfer(>=10000XLM)"
         );
+        assert_eq!(
+            rule_label(&AlertRule::FunctionCalled {
+                function_name: "withdraw".into(),
+                match_mode: Default::default(),
+                args: vec![],
+            }),
+            AlertRule::FunctionCalled {
+                function_name: "withdraw".into(),
+                match_mode: FunctionMatchMode::default(),
+                args: vec![],
+            }
+            .label(),
+            "FunctionCalled(withdraw)"
+        );
+        assert_eq!(
+            AlertRule::AdminFunctionCalled {
+                function_names: vec!["set_admin".into(), "upgrade".into()]
+            }
+            .label(),
+            "AdminFunctionCalled([set_admin, upgrade])"
+        );
+        assert_eq!(
+            AlertRule::HighFee {
+                computed_threshold_stroops: 0,
+                threshold_stroops: 10_000,
+                threshold_xlm: None
+            }
+            .label(),
+            "HighFee(>=10000 stroops)"
+        );
     }
 
     #[test]
@@ -1998,6 +2172,40 @@ mod tests {
         assert_eq!(
             AlertRule::TransactionFailed.rule_type(),
             "TransactionFailed"
+        );
+        assert_eq!(
+            AlertRule::LargeTransfer {
+                threshold_xlm: 1,
+                threshold_stroops: 10_000_000,
+                direction: "any".into(),
+            }
+            .rule_type(),
+            "LargeTransfer"
+        );
+        assert_eq!(
+            AlertRule::FunctionCalled {
+                function_name: "f".into(),
+                match_mode: FunctionMatchMode::default(),
+                args: vec![],
+            }
+            .rule_type(),
+            "FunctionCalled"
+        );
+        assert_eq!(
+            AlertRule::AdminFunctionCalled {
+                function_names: vec!["f".into()]
+            }
+            .rule_type(),
+            "AdminFunctionCalled"
+        );
+        assert_eq!(
+            AlertRule::HighFee {
+                computed_threshold_stroops: 0,
+                threshold_stroops: 1,
+                threshold_xlm: None
+            }
+            .rule_type(),
+            "HighFee"
         );
     }
 
@@ -2020,10 +2228,41 @@ mod tests {
                 function_names: vec!["set_admin".into(), "upgrade".into()],
             },
             AlertRule::HighFee {
+                computed_threshold_stroops: 0,
                 threshold_stroops: 50_000,
                 threshold_xlm: None,
             },
         ];
+        // A transaction that will satisfy every rule.
+        let mut tx = EnrichedTransaction {
+            fee_account_muxed: None,
+            source_account_muxed: None,
+            source_account_muxed_id: None,
+            hash: "abc123".into(),
+            timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
+            successful: false,
+            paging_token: "1".into(),
+            function_names: vec!["withdraw".into(), "set_admin".into()],
+            invocations: Vec::new(),
+            amount_stroops: Some(100_000_000_000_000),
+            fee_charged_stroops: Some(50_000),
+            source_account: None,
+            fee_account: None,
+            ledger: None,
+            memo: None,
+            memo_type: None,
+            operation_count: None,
+            watched_contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            events: vec![],
+            contract_transfers: vec![ContractTransfer {
+                from: "GSENDER".into(),
+                to: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                amount_stroops: 100_000_000_000_000,
+            }],
+            wasm_upgrade: None,
+            enrichment_incomplete: false,
+        };
+        tx.successful = false; // satisfies TransactionFailed
         let mut tx = make_tx(false, &["withdraw", "set_admin"], Some(100_000_000_000_000));
         tx.fee_charged_stroops = Some(50_000);
         tx.watched_contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
@@ -2213,11 +2452,77 @@ mod tests {
     }
 
     #[test]
+    fn url_fields_have_no_trailing_slash_and_exact_format() {
+        // Verify both link fields are normalised even when base URLs have trailing slashes.
+        fn run_with_bases(horizon_base: &str, explorer_base: Option<&str>) -> AlertPayload {
+            let tx = EnrichedTransaction {
+                fee_account_muxed: None,
+                source_account_muxed: None,
+                source_account_muxed_id: None,
+                hash: "deadbeef".into(),
+                timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
+                successful: true,
+                paging_token: "1".into(),
+                function_names: vec![],
+                invocations: Vec::new(),
+                amount_stroops: None,
+                fee_charged_stroops: None,
+                source_account: None,
+                fee_account: None,
+                ledger: None,
+                memo: None,
+                memo_type: None,
+                operation_count: None,
+                watched_contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+                    .into(),
+                events: vec![],
+                contract_transfers: vec![],
+                wasm_upgrade: None,
+                enrichment_incomplete: false,
+            };
+            let rules = vec![entry(AlertRule::AnyTransaction)];
+            let ctx = EvalContext {
+                label: "L",
+                contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+                network: "testnet",
+                network_id: "testnet".into(),
+                horizon_base,
+                explorer_base,
+            };
+            let mut payloads = evaluate(&ctx, &rules, &tx, None);
+            payloads.remove(0)
+        }
+
+        // Without trailing slash — baseline
+        let p = run_with_bases(
+            "https://horizon-testnet.stellar.org",
+            Some("https://stellar.expert/explorer/testnet"),
+        );
+        assert_eq!(
+            p.horizon_link,
+            "https://horizon-testnet.stellar.org/transactions/deadbeef"
+        );
+        assert_eq!(
+            p.explorer_link,
+            "https://stellar.expert/explorer/testnet/tx/deadbeef"
+        );
+
+        // With trailing slash — must produce identical output
+        let p2 = run_with_bases(
+            "https://horizon-testnet.stellar.org/",
+            Some("https://stellar.expert/explorer/testnet/"),
+        );
+        assert_eq!(p.horizon_link, p2.horizon_link);
+        assert_eq!(p.explorer_link, p2.explorer_link);
+    }
+
+    #[test]
     fn high_fee_fires_at_threshold() {
         let mut tx = make_tx(true, &[], None);
         tx.fee_charged_stroops = Some(10_000);
         let payloads = run(
             &[entry(AlertRule::HighFee {
+                computed_threshold_stroops: 0,
                 threshold_stroops: 10_000,
                 threshold_xlm: None,
             })],
@@ -2232,6 +2537,7 @@ mod tests {
         tx.fee_charged_stroops = Some(9_999);
         let payloads = run(
             &[entry(AlertRule::HighFee {
+                computed_threshold_stroops: 0,
                 threshold_stroops: 10_000,
                 threshold_xlm: None,
             })],
@@ -2245,6 +2551,7 @@ mod tests {
         let tx = make_tx(true, &[], None);
         let payloads = run(
             &[entry(AlertRule::HighFee {
+                computed_threshold_stroops: 0,
                 threshold_stroops: 1,
                 threshold_xlm: None,
             })],
@@ -2393,6 +2700,48 @@ mod tests {
     // ── Issue #566: big-integer comparison ───────────────────────────────────
 
     #[test]
+    fn alert_payload_serialises_to_valid_json_with_all_fields_present() {
+        let payload = AlertPayload {
+            amount_in_stroops: None,
+            amount_out_stroops: None,
+            schema_version: 1,
+            alert_id: "0123456789abcdef0123456789abcdef".into(),
+            label: "My Contract".into(),
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
+            network: "testnet".into(),
+            rule_type: "LargeTransfer".into(),
+            rule_triggered: "LargeTransfer(>=10000XLM)".into(),
+            transaction_hash: "abc123".into(),
+            function_name: Some("transfer".into()),
+            function_names: vec!["transfer".into()],
+            function_args: vec![],
+            amount_xlm: Some(15000),
+            amount_stroops: Some(150_000_000_000_000),
+            amount_xlm_decimal: Some("15000.0000000".into()),
+            fee_charged_stroops: Some(50000),
+            source_account: Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()),
+            fee_account: None,
+            severity: None,
+            timestamp: 1705316096,
+            timestamp_iso: "2024-01-15T12:00:00Z".into(),
+            horizon_link: "https://horizon-testnet.stellar.org/transactions/abc123".into(),
+            explorer_link: "https://stellar.expert/explorer/testnet/tx/abc123".into(),
+            effective_webhook_url: None,
+            effective_webhook_secret: None,
+            ledger: None,
+            memo: None,
+            memo_type: None,
+            operation_count: None,
+            resolved: false,
+            matched_events: vec![],
+            suppressed_count: 0,
+            observed_count: None,
+            contributing_transactions: Vec::new(),
+            test: false,
+            old_wasm_hash: None,
+            new_wasm_hash: None,
+            enrichment_incomplete: false,
+        };
     fn big_int_comparison_handles_values_above_i128_max() {
         let big = serde_json::json!({"u128": "340282366920938463463374607431768211455"});
         assert!(DataMatcher {
@@ -2549,6 +2898,1803 @@ mod tests {
     // ── Issue #569: architecture-independent alert_id ────────────────────────
 
     #[test]
+    fn not_rule_inverts_match() {
+        let tx_success = make_tx(true, &[], None);
+        let tx_failed = make_tx(false, &[], None);
+        let not_rule = AlertRule::Not {
+            rule: Box::new(RuleEntry {
+                enabled: true,
+                webhook_url: None,
+                webhook_secret: None,
+                severity: None,
+                rule: AlertRule::TransactionFailed,
+            }),
+        };
+        // Successful tx should match Not(TransactionFailed)
+        let payloads = run(&[entry(not_rule.clone())], &tx_success);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].rule_type, "Not");
+
+        // Failed tx should not match Not(TransactionFailed)
+        let payloads = run(&[entry(not_rule)], &tx_failed);
+        assert!(payloads.is_empty());
+    }
+
+    #[test]
+    fn composite_disabled_subrule_is_skipped_in_all() {
+        // All with one enabled passing and one disabled sub-rule; should still fire
+        // because the disabled sub-rule is skipped (treated as trivially true for All).
+        let tx = make_tx(true, &["withdraw"], None);
+        let all_rule = AlertRule::All {
+            rules: vec![
+                RuleEntry {
+                    enabled: true,
+                    webhook_url: None,
+                    webhook_secret: None,
+                    severity: None,
+                    rule: AlertRule::FunctionCalled {
+                        function_name: "withdraw".into(),
+                        match_mode: FunctionMatchMode::default(),
+                        args: vec![],
+                    },
+                },
+                RuleEntry {
+                    enabled: false, // disabled — skip this sub-rule
+                    webhook_url: None,
+                    webhook_secret: None,
+                    severity: None,
+                    rule: AlertRule::TransactionFailed, // would fail if evaluated
+                },
+            ],
+        };
+        let payloads = run(&[entry(all_rule)], &tx);
+        assert_eq!(
+            payloads.len(),
+            1,
+            "disabled sub-rules in All should be skipped"
+        );
+    }
+
+    // ── Issue #51: SourceAccount rule ─────────────────────────────────────────
+
+    #[test]
+    fn source_account_allow_fires_on_match() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::In,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec![],
+                alert_unless: vec![],
+                allow: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].rule_type, "SourceAccount");
+    }
+
+    #[test]
+    fn source_account_allow_does_not_fire_on_mismatch() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::In,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec![],
+                alert_unless: vec![],
+                allow: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert!(payloads.is_empty());
+    }
+
+    #[test]
+    fn source_account_deny_fires_on_blocked_address() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::In,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec![],
+                alert_unless: vec![],
+                allow: vec![],
+                deny: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+            })],
+            &tx,
+        );
+        assert_eq!(payloads.len(), 1);
+    }
+
+    #[test]
+    fn source_account_deny_does_not_fire_on_allowed_address() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::In,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec![],
+                alert_unless: vec![],
+                allow: vec![],
+                deny: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+            })],
+            &tx,
+        );
+        assert!(payloads.is_empty());
+    }
+
+    #[test]
+    fn source_account_does_not_fire_when_source_is_missing() {
+        let tx = make_tx(true, &[], None); // source_account = None
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::In,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec![],
+                alert_unless: vec![],
+                allow: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert!(
+            payloads.is_empty(),
+            "SourceAccount must not fire when source_account is None"
+        );
+    }
+
+    // ── Issue #250: SourceAccount mode="not_in" and alert_unless ─────────────
+
+    #[test]
+    fn source_account_mode_not_in_fires_on_unknown_caller() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::NotIn,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+                alert_unless: vec![],
+                allow: vec![],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].rule_type, "SourceAccount");
+    }
+
+    #[test]
+    fn source_account_mode_not_in_does_not_fire_on_known_caller() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::NotIn,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+                alert_unless: vec![],
+                allow: vec![],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert!(payloads.is_empty());
+    }
+
+    #[test]
+    fn source_account_mode_not_in_does_not_fire_when_source_is_missing() {
+        let tx = make_tx(true, &[], None); // source_account = None
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::NotIn,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+                alert_unless: vec![],
+                allow: vec![],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert!(
+            payloads.is_empty(),
+            "SourceAccount with mode=not_in must not fire when source_account is None"
+        );
+    }
+
+    #[test]
+    fn source_account_alert_unless_fires_on_unknown_caller() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::NotIn,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec![],
+                alert_unless: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+                allow: vec![],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert_eq!(payloads.len(), 1);
+    }
+
+    #[test]
+    fn source_account_alert_unless_does_not_fire_on_known_caller() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::NotIn,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec![],
+                alert_unless: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+                allow: vec![],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert!(payloads.is_empty());
+    }
+
+    #[test]
+    fn source_account_included_in_payload() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        let payloads = run(&[entry(AlertRule::AnyTransaction)], &tx);
+        assert_eq!(
+            payloads[0].source_account.as_deref(),
+            Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN")
+        );
+    }
+
+    #[test]
+    fn real_alerts_do_not_carry_the_test_marker() {
+        let tx = make_tx(true, &[], None);
+        let payloads = run(&[entry(AlertRule::AnyTransaction)], &tx);
+        let obj = serde_json::to_value(&payloads[0]).unwrap();
+        let obj = obj.as_object().unwrap();
+        assert!(
+            !obj.contains_key("test"),
+            "real alerts must not carry the test marker"
+        );
+    }
+
+    // ── Issue #251: SourceAccount field="fee_account" and fee-bump payload ────
+
+    #[test]
+    fn source_account_field_fee_account_fires_on_fee_payer() {
+        let mut tx = make_tx(true, &[], None);
+        // Horizon fee-bump shape: inner source differs from the fee payer.
+        tx.source_account = Some("GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into());
+        tx.fee_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::In,
+                field: txwatch_config::SourceAccountField::FeeAccount,
+                accounts: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+                alert_unless: vec![],
+                allow: vec![],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert_eq!(
+            payloads.len(),
+            1,
+            "field=fee_account must match the fee payer of a fee-bump"
+        );
+    }
+
+    #[test]
+    fn source_account_field_fee_account_falls_back_to_source() {
+        let mut tx = make_tx(true, &[], None);
+        // Non-fee-bump: no fee_account, so fall back to source_account.
+        tx.source_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::In,
+                field: txwatch_config::SourceAccountField::FeeAccount,
+                accounts: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+                alert_unless: vec![],
+                allow: vec![],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert_eq!(payloads.len(), 1);
+    }
+
+    #[test]
+    fn fee_account_included_in_payload_when_different_from_source() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into());
+        tx.fee_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        let payloads = run(&[entry(AlertRule::AnyTransaction)], &tx);
+        assert_eq!(
+            payloads[0].fee_account.as_deref(),
+            Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"),
+            "fee_account must ride along when it differs from source_account"
+        );
+        let obj = serde_json::to_value(&payloads[0]).unwrap();
+        let obj = obj.as_object().unwrap();
+        assert!(
+            obj.contains_key("fee_account"),
+            "fee_account present in JSON when it differs"
+        );
+    }
+
+    #[test]
+    fn fee_account_omitted_from_payload_when_same_as_source() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        tx.fee_account = tx.source_account.clone();
+        let payloads = run(&[entry(AlertRule::AnyTransaction)], &tx);
+        assert_eq!(
+            payloads[0].fee_account, None,
+            "fee_account must be omitted when it equals source_account"
+        );
+        let obj = serde_json::to_value(&payloads[0]).unwrap();
+        let obj = obj.as_object().unwrap();
+        assert!(
+            !obj.contains_key("fee_account"),
+            "fee_account absent in JSON when it equals source_account"
+        );
+    }
+
+    // ── Issue #398: muxed source accounts ─────────────────────────────────────
+
+    #[test]
+    fn source_account_muxed_entry_matches_muxed_source() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        tx.source_account_muxed =
+            Some("MAAAAAAAAAAAACXQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQ".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::In,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec![
+                    "MAAAAAAAAAAAACXQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQ".into(),
+                ],
+                alert_unless: vec![],
+                allow: vec![],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert_eq!(
+            payloads.len(),
+            1,
+            "M… entries must match source_account_muxed"
+        );
+    }
+
+    #[test]
+    fn source_account_muxed_entry_does_not_match_base_account() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        tx.source_account_muxed =
+            Some("MAAAAAAAAAAAACXQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQ".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::In,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec![
+                    "MBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
+                ],
+                alert_unless: vec![],
+                allow: vec![],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert!(payloads.is_empty(), "a different M… entry must not match");
+    }
+
+    #[test]
+    fn source_account_g_entry_does_not_match_muxed_source() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        tx.source_account_muxed =
+            Some("MAAAAAAAAAAAACXQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQ".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::In,
+                field: txwatch_config::SourceAccountField::Source,
+                accounts: vec!["GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into()],
+                alert_unless: vec![],
+                allow: vec![],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert!(
+            payloads.is_empty(),
+            "G… entries must not match the muxed source"
+        );
+    }
+
+    #[test]
+    fn source_account_muxed_fee_account_entry_matches() {
+        let mut tx = make_tx(true, &[], None);
+        tx.source_account = Some("GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into());
+        tx.fee_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        tx.fee_account_muxed =
+            Some("MAAAAAAAAAAAACXQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQ".into());
+        let payloads = run(
+            &[entry(AlertRule::SourceAccount {
+                mode: txwatch_config::SourceAccountMode::In,
+                field: txwatch_config::SourceAccountField::FeeAccount,
+                accounts: vec![
+                    "MAAAAAAAAAAAACXQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQ".into(),
+                ],
+                alert_unless: vec![],
+                allow: vec![],
+                deny: vec![],
+            })],
+            &tx,
+        );
+        assert_eq!(
+            payloads.len(),
+            1,
+            "M… entries must match fee_account_muxed for field=fee_account"
+        );
+    }
+
+    #[test]
+    fn source_account_field_fee_account_label_mentions_field() {
+        use txwatch_config::{SourceAccountField, SourceAccountMode};
+        let label = rule_label(&AlertRule::SourceAccount {
+            mode: SourceAccountMode::In,
+            field: SourceAccountField::FeeAccount,
+            accounts: vec!["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into()],
+            alert_unless: vec![],
+            allow: vec![],
+            deny: vec![],
+        });
+        assert!(
+            label.contains("field=fee_account"),
+            "label must distinguish fee_account rules, got: {}",
+            label
+        );
+    }
+
+    // ── Issue #371: fee_account only when it differs ─────────────────────────
+
+    #[test]
+    fn non_fee_bump_transaction_serialises_without_fee_account() {
+        let mut tx = make_tx(true, &[], None);
+        // Horizon reports fee_account == source_account for regular transactions.
+        tx.source_account = Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN".into());
+        tx.fee_account = tx.source_account.clone();
+        let payloads = run(&[entry(AlertRule::AnyTransaction)], &tx);
+        assert_eq!(payloads.len(), 1);
+        let json = serde_json::to_value(&payloads[0]).unwrap();
+        assert!(json.get("fee_account").is_none(), "got: {json}");
+        assert_eq!(
+            json.get("source_account").and_then(|v| v.as_str()),
+            Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN")
+        );
+    }
+
+    // ── Issue #372: SourceAccount `field` on regular and fee-bump txs ────────
+
+    #[test]
+    fn source_account_field_matrix_regular_and_fee_bump() {
+        use txwatch_config::{SourceAccountField, SourceAccountMode};
+        const INNER: &str = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        const PAYER: &str = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN";
+        let rule = |field, account: &str| {
+            entry(AlertRule::SourceAccount {
+                mode: SourceAccountMode::In,
+                field,
+                accounts: vec![account.into()],
+                alert_unless: vec![],
+                allow: vec![],
+                deny: vec![],
+            })
+        };
+
+        // Regular transaction: source and fee payer are the same account.
+        let mut regular = make_tx(true, &[], None);
+        regular.source_account = Some(PAYER.into());
+        regular.fee_account = Some(PAYER.into());
+        // Fee-bump transaction: the fee payer differs from the inner source.
+        let mut fee_bump = make_tx(true, &[], None);
+        fee_bump.source_account = Some(INNER.into());
+        fee_bump.fee_account = Some(PAYER.into());
+
+        let cases = [
+            (&regular, SourceAccountField::Source, PAYER, true),
+            (&regular, SourceAccountField::FeeAccount, PAYER, true),
+            (&regular, SourceAccountField::Source, INNER, false),
+            (&regular, SourceAccountField::FeeAccount, INNER, false),
+            (&fee_bump, SourceAccountField::Source, INNER, true),
+            (&fee_bump, SourceAccountField::Source, PAYER, false),
+            (&fee_bump, SourceAccountField::FeeAccount, PAYER, true),
+            (&fee_bump, SourceAccountField::FeeAccount, INNER, false),
+        ];
+        for (tx, field, account, fires) in cases {
+            let payloads = run(&[rule(field, account)], tx);
+            assert_eq!(
+                payloads.len(),
+                usize::from(fires),
+                "field={:?} account={} source={:?} fee={:?}",
+                field,
+                account,
+                tx.source_account,
+                tx.fee_account
+            );
+        }
+    }
+
+    #[test]
+    fn source_account_rule_label_matches_config_label() {
+        use txwatch_config::{SourceAccountField, SourceAccountMode};
+        for field in [SourceAccountField::Source, SourceAccountField::FeeAccount] {
+            for (accounts, allow) in [
+                (vec!["GA".to_string()], vec![]),
+                (vec![], vec!["GA".to_string()]),
+            ] {
+                let rule = AlertRule::SourceAccount {
+                    mode: SourceAccountMode::NotIn,
+                    field,
+                    accounts,
+                    alert_unless: vec![],
+                    allow,
+                    deny: vec![],
+                };
+                assert_eq!(rule_label(&rule), rule.label());
+            }
+        }
+    }
+
+    // ── Issue #373: Rate alert IDs use the six-argument alert_id ─────────────
+
+    #[test]
+    fn rate_alert_id_includes_network_and_rule_index() {
+        let ctx = EvalContext {
+            label: "Label",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+            network: "testnet",
+            network_id: "testnet".into(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rate = AlertRule::Rate {
+            rule: Box::new(entry(AlertRule::AnyTransaction)),
+            count: 1,
+            window_seconds: 60,
+        };
+        let rules = [entry(AlertRule::TransactionFailed), entry(rate.clone())];
+        let tx = make_tx(true, &[], None);
+        let now: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
+
+        let payloads = RateTracker::new().evaluate(&ctx, &rules, &tx, now);
+        assert_eq!(payloads.len(), 1);
+        let p = &payloads[0];
+        assert_eq!(p.rule_type, "Rate");
+        assert_eq!(p.observed_count, Some(1));
+        assert_eq!(
+            p.alert_id,
+            alert_id(
+                "testnet",
+                ctx.contract_id,
+                &tx.hash,
+                "Rate",
+                &rate.label(),
+                1
+            )
+        );
+        assert_ne!(
+            p.alert_id,
+            alert_id(
+                "testnet",
+                ctx.contract_id,
+                &tx.hash,
+                "Rate",
+                &rate.label(),
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn synthetic_payload_has_no_transaction_fields() {
+        let ctx = EvalContext {
+            label: "Label",
+            contract_id: "CA",
+            network: "testnet",
+            network_id: "testnet".into(),
+            horizon_base: "https://h",
+            explorer_base: None,
+        };
+        let now: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
+        let p = synthetic_payload(
+            &ctx,
+            "NoActivity",
+            "NoActivity(5min)".into(),
+            "id".into(),
+            now,
+            "h".into(),
+            "e".into(),
+            true,
+        );
+        assert!(p.function_args.is_empty());
+        assert_eq!(p.observed_count, None);
+        assert_eq!(p.transaction_hash, "");
+        assert_eq!(p.timestamp, now.timestamp());
+        assert_eq!(p.timestamp_iso, "2024-01-15T12:00:00Z");
+        assert!(p.resolved);
+    }
+
+    #[test]
+    fn optional_fields_are_omitted_when_none() {
+        let tx = make_tx(true, &[], None);
+        let payloads = run(&[entry(AlertRule::AnyTransaction)], &tx);
+        let value = serde_json::to_value(&payloads[0]).unwrap();
+        let obj = value.as_object().unwrap();
+        assert!(!obj.contains_key("ledger"), "ledger absent when None");
+        assert!(
+            !obj.contains_key("source_account"),
+            "source_account absent when None"
+        );
+        assert_eq!(obj["resolved"].as_bool(), Some(false));
+    }
+
+    // ── Issue #274: enrichment_incomplete flag ───────────────────────────────
+
+    #[test]
+    fn enrichment_incomplete_is_omitted_when_false() {
+        let tx = make_tx(true, &[], None);
+        let payloads = run(&[entry(AlertRule::AnyTransaction)], &tx);
+        let value = serde_json::to_value(&payloads[0]).unwrap();
+        assert!(
+            !value
+                .as_object()
+                .unwrap()
+                .contains_key("enrichment_incomplete"),
+            "enrichment_incomplete must be omitted when false"
+        );
+    }
+
+    #[test]
+    fn enrichment_incomplete_is_propagated_to_payload() {
+        let tx = make_tx(true, &[], None).with_enrichment_incomplete(true);
+        let payloads = run(&[entry(AlertRule::AnyTransaction)], &tx);
+        assert_eq!(payloads.len(), 1);
+        assert!(payloads[0].enrichment_incomplete);
+        let value = serde_json::to_value(&payloads[0]).unwrap();
+        assert_eq!(value["enrichment_incomplete"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn from_horizon_defaults_enrichment_incomplete_to_false() {
+        let raw = HorizonTransaction {
+            hash: "h1".into(),
+            created_at: "2024-06-01T00:00:00Z".into(),
+            successful: true,
+            paging_token: "1".into(),
+            ..Default::default()
+        };
+        let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
+        assert!(!enriched.enrichment_incomplete);
+    }
+
+    #[test]
+    fn from_horizon_deserialises_muxed_account_fields() {
+        let raw: HorizonTransaction = serde_json::from_value(serde_json::json!({
+            "hash": "h1",
+            "created_at": "2024-06-01T00:00:00Z",
+            "successful": true,
+            "paging_token": "1",
+            "source_account": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN",
+            "source_account_muxed": "MAAAAAAAAAAAACXQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQ",
+            "source_account_muxed_id": "1234",
+            "fee_account_muxed": "MBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+        }))
+        .unwrap();
+        assert_eq!(
+            raw.source_account_muxed.as_deref(),
+            Some("MAAAAAAAAAAAACXQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQZQ")
+        );
+        assert_eq!(raw.source_account_muxed_id.as_deref(), Some("1234"));
+        assert_eq!(
+            raw.fee_account_muxed.as_deref(),
+            Some("MBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")
+        );
+    }
+
+    #[test]
+    fn from_horizon_muxed_fields_default_to_none() {
+        let raw: HorizonTransaction = serde_json::from_value(serde_json::json!({
+            "hash": "h1",
+            "created_at": "2024-06-01T00:00:00Z",
+            "successful": true,
+            "paging_token": "1",
+            "source_account": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
+        }))
+        .unwrap();
+        assert!(raw.source_account_muxed.is_none());
+        assert!(raw.source_account_muxed_id.is_none());
+        assert!(raw.fee_account_muxed.is_none());
+    }
+}
+
+// ── Property-based tests (#61) ────────────────────────────────────────────────
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod prop_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use txwatch_config::AlertRule;
+
+    /// Minimal valid `EnrichedTransaction` for property tests.
+    fn arb_tx(
+        amount_stroops: Option<u64>,
+        fee_stroops: Option<u64>,
+        function_names: Vec<String>,
+        successful: bool,
+    ) -> EnrichedTransaction {
+        EnrichedTransaction {
+            invocations: Vec::new(),
+            hash: "proptesthash".into(),
+            timestamp: "2024-01-01T00:00:00Z".parse().unwrap(),
+            successful,
+            paging_token: "1".into(),
+            function_names,
+            amount_stroops,
+            fee_charged_stroops: fee_stroops,
+            source_account: None,
+            fee_account: None,
+            source_account_muxed: None,
+            source_account_muxed_id: None,
+            fee_account_muxed: None,
+            ledger: None,
+            memo: None,
+            memo_type: None,
+            operation_count: None,
+            watched_contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            events: vec![],
+            // LargeTransfer counts only transfers involving the watched
+            // contract (#264), as the poller records them.
+            contract_transfers: amount_stroops
+                .map(|amount_stroops| ContractTransfer {
+                    from: "GSENDER".into(),
+                    to: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    amount_stroops,
+                })
+                .into_iter()
+                .collect(),
+            wasm_upgrade: None,
+            enrichment_incomplete: false,
+        }
+    }
+
+    fn eval_one(rule: AlertRule, tx: &EnrichedTransaction) -> Vec<AlertPayload> {
+        let ctx = EvalContext {
+            label: "PropTest",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            network: "testnet",
+            network_id: "testnet".into(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: Some("https://stellar.expert/explorer/testnet"),
+        };
+        evaluate(&ctx, &[rule], tx, None)
+    }
+
+    proptest! {
+        /// LargeTransfer fires iff amount_stroops >= threshold_xlm × 10^7,
+        /// for all valid (non-zero, non-overflowing) threshold values.
+        #[test]
+        fn large_transfer_fires_iff_at_or_above_threshold(
+            amount_stroops in 0u64..=u64::MAX / 2,
+            threshold_xlm in 1u64..=1_000_000_000u64,
+        ) {
+            let tx = arb_tx(Some(amount_stroops), None, vec![], true);
+            let rule = AlertRule::LargeTransfer {
+                threshold_xlm,
+                threshold_stroops: threshold_xlm.saturating_mul(10_000_000),
+                direction: "any".into(),
+            };
+            let payloads = eval_one(rule, &tx);
+            let threshold_stroops = threshold_xlm.saturating_mul(10_000_000);
+            let should_fire = amount_stroops >= threshold_stroops;
+            prop_assert_eq!(payloads.len() == 1, should_fire,
+                "amount={} threshold_xlm={} threshold_stroops={} should_fire={}",
+                amount_stroops, threshold_xlm, threshold_stroops, should_fire);
+        }
+
+        /// LargeTransfer never panics for any u64 threshold and amount combination.
+        #[test]
+        fn large_transfer_never_panics(
+            amount_stroops in 0u64..=u64::MAX,
+            threshold_xlm in 0u64..=u64::MAX,
+        ) {
+            let tx = arb_tx(Some(amount_stroops), None, vec![], true);
+            // Use u64::MAX as threshold to exercise checked_mul overflow path.
+            // validate() rejects threshold_xlm=0 so we can pass any value here
+            // directly — eval_rule returns Ok(false) on overflow.
+            let rule = AlertRule::LargeTransfer {
+                threshold_xlm,
+                threshold_stroops: threshold_xlm.saturating_mul(10_000_000),
+                direction: "any".into(),
+            };
+            // Must not panic regardless of inputs.
+            let _ = eval_one(rule, &tx);
+        }
+
+        /// HighFee fires iff fee_charged_stroops >= threshold_stroops, for all u64 values.
+        #[test]
+        fn high_fee_fires_iff_at_or_above_threshold(
+            fee in 0u64..=u64::MAX,
+            threshold in 1u64..=u64::MAX,
+        ) {
+            let tx = arb_tx(None, Some(fee), vec![], true);
+            let rule = AlertRule::HighFee { computed_threshold_stroops: 0, threshold_stroops: threshold, threshold_xlm: None };
+            let payloads = eval_one(rule, &tx);
+            let should_fire = fee >= threshold;
+            prop_assert_eq!(payloads.len() == 1, should_fire,
+                "fee={} threshold={} should_fire={}", fee, threshold, should_fire);
+        }
+
+        /// evaluate never panics for arbitrary EnrichedTransaction inputs.
+        #[test]
+        fn evaluate_never_panics(
+            amount_stroops in proptest::option::of(0u64..=u64::MAX),
+            fee_stroops in proptest::option::of(0u64..=u64::MAX),
+            successful in proptest::bool::ANY,
+        ) {
+            let tx = arb_tx(amount_stroops, fee_stroops, vec![], successful);
+            let rules = vec![
+                AlertRule::AnyTransaction,
+                AlertRule::TransactionFailed,
+                AlertRule::LargeTransfer { threshold_xlm: 1, threshold_stroops: 0, direction: "any".into() },
+                AlertRule::HighFee { computed_threshold_stroops: 0, threshold_stroops: 1, threshold_xlm: None },
+            ];
+            let ctx = EvalContext {
+                label: "PropTest",
+                contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                network: "testnet",
+                network_id: "testnet".into(),
+                horizon_base: "https://horizon-testnet.stellar.org",
+                explorer_base: Some("https://stellar.expert/explorer/testnet"),
+            };
+            // Must not panic.
+            let _ = evaluate(&ctx, &rules, &tx, None);
+        }
+    }
+}
+
+// ── NoActivity tests (#62) ────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod no_activity_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use txwatch_config::AlertRule;
+
+    fn ctx() -> EvalContext<'static> {
+        EvalContext {
+            label: "Oracle",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            network: "testnet",
+            network_id: "testnet".into(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: Some("https://stellar.expert/explorer/testnet"),
+        }
+    }
+
+    fn ts(h: i32, m: i32) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc
+            .with_ymd_and_hms(2024, 1, 15, h as u32, m as u32, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn no_activity_fires_when_threshold_exceeded() {
+        let contract = ctx();
+        let eval_ctx = contract;
+        let rule = AlertRule::NoActivity { minutes: 5 };
+        let mut state = NoActivityState::default();
+
+        // Last seen 6 minutes ago — threshold is 5 min, so this should fire.
+        let last_seen = ts(12, 0);
+        let now = ts(12, 6);
+        let payload = check_no_activity(&rule, 0, Some(last_seen), now, &mut state, &eval_ctx);
+
+        assert!(payload.is_some(), "should fire when quiet for > threshold");
+        let p = payload.unwrap();
+        assert_eq!(p.rule_type, "NoActivity");
+        assert!(!p.resolved, "incident payload must have resolved=false");
+        assert!(
+            p.transaction_hash.is_empty(),
+            "synthetic payload has empty hash"
+        );
+        match &state {
+            NoActivityState::Alerting { incident_alert_id } => {
+                assert_eq!(incident_alert_id, &p.alert_id);
+            }
+            _ => panic!("expected Alerting state"),
+        }
+    }
+
+    #[test]
+    fn no_activity_does_not_fire_below_threshold() {
+        let contract = ctx();
+        let eval_ctx = contract;
+        let rule = AlertRule::NoActivity { minutes: 5 };
+        let mut state = NoActivityState::default();
+
+        // Last seen 4 minutes ago — below threshold.
+        let last_seen = ts(12, 0);
+        let now = ts(12, 4);
+        let payload = check_no_activity(&rule, 0, Some(last_seen), now, &mut state, &eval_ctx);
+
+        assert!(payload.is_none());
+        assert_eq!(state, NoActivityState::Active);
+    }
+
+    #[test]
+    fn no_activity_fires_exactly_at_threshold() {
+        let contract = ctx();
+        let eval_ctx = contract;
+        let rule = AlertRule::NoActivity { minutes: 5 };
+        let mut state = NoActivityState::default();
+
+        // Exactly 5 minutes gap — should fire.
+        let last_seen = ts(12, 0);
+        let now = ts(12, 5);
+        let payload = check_no_activity(&rule, 0, Some(last_seen), now, &mut state, &eval_ctx);
+
+        assert!(payload.is_some(), "should fire at exactly threshold");
+    }
+
+    #[test]
+    fn no_activity_does_not_repeat_while_alerting() {
+        let contract = ctx();
+        let eval_ctx = contract;
+        let rule = AlertRule::NoActivity { minutes: 5 };
+        let mut state = NoActivityState::Alerting {
+            incident_alert_id: "prev_incident".into(),
+        };
+
+        // Still quiet — already alerting, so no second payload.
+        let last_seen = ts(12, 0);
+        let now = ts(12, 20);
+        let payload = check_no_activity(&rule, 0, Some(last_seen), now, &mut state, &eval_ctx);
+
+        assert!(
+            payload.is_none(),
+            "should not re-fire while already alerting"
+        );
+        assert_eq!(
+            state,
+            NoActivityState::Alerting {
+                incident_alert_id: "prev_incident".into()
+            }
+        );
+    }
+
+    #[test]
+    fn no_activity_fires_recovery_when_activity_resumes() {
+        let contract = ctx();
+        let eval_ctx = contract;
+        let rule = AlertRule::NoActivity { minutes: 5 };
+        let incident_id = alert_id(
+            &eval_ctx.network_id,
+            eval_ctx.contract_id,
+            &ts(12, 0).timestamp().to_string(),
+            "NoActivity",
+            "NoActivity(5min)",
+            0,
+        );
+        let mut state = NoActivityState::Alerting {
+            incident_alert_id: incident_id.clone(),
+        };
+
+        // Activity just happened (1 minute ago) while we were in Alerting state.
+        let last_seen = ts(12, 10);
+        let now = ts(12, 11);
+        let payload = check_no_activity(&rule, 0, Some(last_seen), now, &mut state, &eval_ctx);
+
+        assert!(
+            payload.is_some(),
+            "should fire recovery when activity resumes"
+        );
+        let p = payload.unwrap();
+        assert!(p.resolved, "recovery payload must have resolved=true");
+        assert_eq!(p.rule_type, "NoActivity");
+        assert_eq!(
+            p.alert_id, incident_id,
+            "recovery alert_id must match incident alert_id"
+        );
+        assert_eq!(state, NoActivityState::Active);
+    }
+
+    #[test]
+    fn no_activity_consecutive_incidents_have_different_alert_ids() {
+        let contract = ctx();
+        let eval_ctx = contract;
+        let rule = AlertRule::NoActivity { minutes: 5 };
+        let mut state = NoActivityState::default();
+
+        // 1. Incident 1: quiet at 12:06
+        let last_seen_1 = ts(12, 0);
+        let now_1 = ts(12, 6);
+        let payload_1 =
+            check_no_activity(&rule, 0, Some(last_seen_1), now_1, &mut state, &eval_ctx).unwrap();
+        assert!(!payload_1.resolved);
+        let incident_id_1 = payload_1.alert_id.clone();
+        assert_eq!(
+            state,
+            NoActivityState::Alerting {
+                incident_alert_id: incident_id_1.clone(),
+            }
+        );
+
+        // 2. Recovery 1: activity resumes at 12:10, polled at 12:11
+        let last_seen_2 = ts(12, 10);
+        let now_2 = ts(12, 11);
+        let recovery_1 =
+            check_no_activity(&rule, 0, Some(last_seen_2), now_2, &mut state, &eval_ctx).unwrap();
+        assert!(recovery_1.resolved);
+        assert_eq!(
+            recovery_1.alert_id, incident_id_1,
+            "recovery alert_id matches incident alert_id"
+        );
+        assert_eq!(state, NoActivityState::Active);
+
+        // 3. Incident 2: quiet again at 12:20
+        let now_3 = ts(12, 20);
+        let payload_2 =
+            check_no_activity(&rule, 0, Some(last_seen_2), now_3, &mut state, &eval_ctx).unwrap();
+        assert!(!payload_2.resolved);
+        let incident_id_2 = payload_2.alert_id.clone();
+        assert_eq!(
+            state,
+            NoActivityState::Alerting {
+                incident_alert_id: incident_id_2.clone(),
+            }
+        );
+
+        // Consecutive incidents have distinct IDs
+        assert_ne!(
+            incident_id_1, incident_id_2,
+            "consecutive incidents must have different alert IDs"
+        );
+
+        // 4. Recovery 2: activity resumes at 12:25, polled at 12:26
+        let last_seen_3 = ts(12, 25);
+        let now_4 = ts(12, 26);
+        let recovery_2 =
+            check_no_activity(&rule, 0, Some(last_seen_3), now_4, &mut state, &eval_ctx).unwrap();
+        assert!(recovery_2.resolved);
+        assert_eq!(
+            recovery_2.alert_id, incident_id_2,
+            "recovery 2 alert_id matches incident 2 alert_id"
+        );
+        assert_eq!(state, NoActivityState::Active);
+    }
+
+    #[test]
+    fn no_activity_no_last_seen_fires_immediately() {
+        let contract = ctx();
+        let eval_ctx = contract;
+        let rule = AlertRule::NoActivity { minutes: 5 };
+        let mut state = NoActivityState::default();
+
+        // No transactions ever seen — treated as infinite quiet period.
+        let now = ts(12, 0);
+        let payload = check_no_activity(&rule, 0, None, now, &mut state, &eval_ctx);
+
+        assert!(
+            payload.is_some(),
+            "should fire when no transactions ever seen"
+        );
+        assert!(!payload.unwrap().resolved);
+    }
+}
+
+// ── WarningSuppressor tests (#60) ─────────────────────────────────────────────
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod suppressor_tests {
+    use super::*;
+    use txwatch_config::RuleEntry;
+
+    #[test]
+    fn first_warning_is_always_emitted() {
+        let s = WarningSuppressor::default();
+        assert!(s.should_warn("contract:rule"), "first occurrence must warn");
+    }
+
+    #[test]
+    fn second_through_99th_are_suppressed() {
+        let s = WarningSuppressor::default();
+        s.should_warn("k"); // first — emitted
+        for _ in 2..100 {
+            assert!(!s.should_warn("k"), "occurrences 2-99 must be suppressed");
+        }
+    }
+
+    #[test]
+    fn hundredth_occurrence_is_emitted() {
+        let s = WarningSuppressor::default();
+        for _ in 0..99 {
+            s.should_warn("k");
+        }
+        assert!(s.should_warn("k"), "100th occurrence must be emitted");
+    }
+
+    #[test]
+    fn different_keys_are_independent() {
+        let s = WarningSuppressor::default();
+        assert!(s.should_warn("a"));
+        assert!(s.should_warn("b"));
+    }
+
+    #[test]
+    fn suppressed_count_tracks_calls() {
+        let s = WarningSuppressor::default();
+        s.should_warn("x");
+        s.should_warn("x");
+        s.should_warn("x");
+        assert_eq!(s.suppressed_count("x"), 3);
+    }
+
+    #[test]
+    fn alert_id_is_deterministic_and_distinguishes_inputs() {
+        let id = alert_id(
+            "testnet",
+            "CA",
+            "tx1",
+            "AnyTransaction",
+            "AnyTransaction",
+            0,
+        );
+        assert_eq!(
+            id,
+            alert_id(
+                "testnet",
+                "CA",
+                "tx1",
+                "AnyTransaction",
+                "AnyTransaction",
+                0
+            )
+        );
+        assert_eq!(id.len(), 32);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(
+            id,
+            alert_id(
+                "testnet",
+                "CA",
+                "tx2",
+                "AnyTransaction",
+                "AnyTransaction",
+                0
+            )
+        );
+        assert_ne!(
+            id,
+            alert_id(
+                "testnet",
+                "CA",
+                "tx1",
+                "TransactionFailed",
+                "TransactionFailed",
+                0
+            )
+        );
+        assert_ne!(
+            id,
+            alert_id(
+                "mainnet",
+                "CA",
+                "tx1",
+                "AnyTransaction",
+                "AnyTransaction",
+                0
+            )
+        );
+        assert_ne!(
+            id,
+            alert_id("testnet", "CA", "tx1", "LargeTransfer", "AnyTransaction", 0)
+        );
+        assert_ne!(
+            id,
+            alert_id(
+                "testnet",
+                "CA",
+                "tx1",
+                "AnyTransaction",
+                "AnyTransaction",
+                1
+            )
+        );
+        assert_ne!(
+            alert_id("testnet", "ab", "c", "r", "r", 0),
+            alert_id("testnet", "a", "bc", "r", "r", 0)
+        );
+    }
+
+    /// Two rules with identical labels on one contract (e.g. two
+    /// `LargeTransfer(>=100XLM)` rules routed to different webhooks) must get
+    /// distinct `alert_id`s, otherwise receivers deduplicate one of them away
+    /// (#252).
+    #[test]
+    fn identical_rules_on_one_contract_do_not_collide() {
+        let tx = EnrichedTransaction {
+            invocations: Vec::new(),
+            source_account_muxed: None,
+            source_account_muxed_id: None,
+            fee_account_muxed: None,
+            hash: "deadbeef".into(),
+            timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
+            successful: true,
+            paging_token: "1".into(),
+            function_names: vec![],
+            amount_stroops: Some(500_000_000_000),
+            fee_charged_stroops: None,
+            source_account: None,
+            fee_account: None,
+            ledger: None,
+            memo: None,
+            memo_type: None,
+            operation_count: None,
+            watched_contract_id: "CAAA".into(),
+            events: vec![],
+            contract_transfers: vec![ContractTransfer {
+                from: "CAAA".into(),
+                to: "GBUYER".into(),
+                amount_stroops: 500_000_000_000,
+            }],
+            wasm_upgrade: None,
+            enrichment_incomplete: false,
+        };
+        let ctx = EvalContext {
+            label: "L",
+            contract_id: "CAAA",
+            network: "testnet",
+            network_id: "testnet".into(),
+            horizon_base: "https://h",
+            explorer_base: Some("https://e"),
+        };
+        let same_rule = || AlertRule::LargeTransfer {
+            threshold_xlm: 100,
+            direction: "any".into(),
+            threshold_stroops: 1_000_000_000,
+        };
+        let payloads = evaluate(&ctx, &[same_rule(), same_rule()], &tx, None);
+        assert_eq!(payloads.len(), 2, "both duplicate rules must fire");
+        assert_eq!(payloads[0].rule_triggered, payloads[1].rule_triggered);
+        assert_eq!(
+            payloads[0].alert_id,
+            alert_id(
+                "testnet",
+                "CAAA",
+                "deadbeef",
+                "LargeTransfer",
+                &payloads[0].rule_triggered,
+                0,
+            )
+        );
+        assert_ne!(
+            payloads[0].alert_id, payloads[1].alert_id,
+            "identical rules at different indexes must not share an alert_id"
+        );
+
+        // The same rule on a different network must not collide either.
+        let mut other = ctx.clone();
+        other.network_id = "mainnet".into();
+        let other_payloads = evaluate(&other, &[same_rule()], &tx, None);
+        assert_ne!(payloads[0].alert_id, other_payloads[0].alert_id);
+    }
+
+    #[test]
+    fn evaluate_sets_alert_id_per_rule() {
+        let tx = EnrichedTransaction {
+            fee_account_muxed: None,
+            source_account_muxed: None,
+            source_account_muxed_id: None,
+            hash: "deadbeef".into(),
+            timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
+            successful: false,
+            paging_token: "1".into(),
+            function_names: vec![],
+            invocations: Vec::new(),
+            amount_stroops: None,
+            fee_charged_stroops: None,
+            source_account: None,
+            fee_account: None,
+            ledger: None,
+            memo: None,
+            memo_type: None,
+            operation_count: None,
+            watched_contract_id: "CAAA".into(),
+            events: vec![],
+            contract_transfers: vec![],
+            wasm_upgrade: None,
+            enrichment_incomplete: false,
+        };
+        let ctx = EvalContext {
+            label: "L",
+            contract_id: "CAAA",
+            network: "testnet",
+            network_id: "testnet".into(),
+            horizon_base: "https://h",
+            explorer_base: Some("https://e"),
+        };
+        let payloads = evaluate(
+            &ctx,
+            &[AlertRule::AnyTransaction, AlertRule::TransactionFailed],
+            &tx,
+            None,
+        );
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(
+            payloads[0].alert_id,
+            alert_id(
+                "testnet",
+                "CAAA",
+                "deadbeef",
+                "AnyTransaction",
+                "AnyTransaction",
+                0,
+            )
+        );
+        assert_ne!(payloads[0].alert_id, payloads[1].alert_id);
+    }
+
+    // ── Issue #48: MAX_XLM_SUPPLY_STROOPS sanity check ────────────────────────
+
+    fn raw_tx(fee_charged: Option<&str>) -> HorizonTransaction {
+        HorizonTransaction {
+            fee_account_muxed: None,
+            source_account_muxed: None,
+            source_account_muxed_id: None,
+            hash: "h1".into(),
+            created_at: "2024-06-01T00:00:00Z".into(),
+            successful: true,
+            paging_token: "1".into(),
+            fee_charged: fee_charged.map(Into::into),
+            envelope_xdr: None,
+            result_xdr: None,
+            source_account: None,
+            fee_account: None,
+            ledger: None,
+            memo: None,
+            memo_type: None,
+            operation_count: None,
+        }
+    }
+
+    #[test]
+    fn from_horizon_discards_amount_above_total_supply() {
+        let enriched = EnrichedTransaction::from_horizon(
+            raw_tx(None),
+            vec![],
+            Some(MAX_XLM_SUPPLY_STROOPS + 1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(enriched.amount_stroops, None);
+    }
+
+    #[test]
+    fn from_horizon_keeps_amount_at_total_supply() {
+        let enriched = EnrichedTransaction::from_horizon(
+            raw_tx(None),
+            vec![],
+            Some(MAX_XLM_SUPPLY_STROOPS),
+            None,
+        )
+        .unwrap();
+        assert_eq!(enriched.amount_stroops, Some(MAX_XLM_SUPPLY_STROOPS));
+    }
+
+    #[test]
+    fn from_horizon_discards_fee_above_total_supply() {
+        let fee = (MAX_XLM_SUPPLY_STROOPS + 1).to_string();
+        let enriched =
+            EnrichedTransaction::from_horizon(raw_tx(Some(&fee)), vec![], None, None).unwrap();
+        assert_eq!(enriched.fee_charged_stroops, None);
+    }
+
+    // ── Issue #50: EventEmitted ───────────────────────────────────────────────
+
+    /// What the poller records for a transaction moving `amount` stroops into
+    /// the watched contract (#264): `LargeTransfer` only counts transfers that
+    /// involve that contract.
+    fn inbound_transfer(amount: Option<u64>) -> Vec<ContractTransfer> {
+        amount
+            .map(|amount_stroops| ContractTransfer {
+                from: "GSENDER".into(),
+                to: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
+                amount_stroops,
+            })
+            .into_iter()
+            .collect()
+    }
+
+    fn make_tx(
+        successful: bool,
+        function_names: &[&str],
+        amount: Option<u64>,
+    ) -> EnrichedTransaction {
+        let function_names: Vec<String> = function_names.iter().map(|s| s.to_string()).collect();
+        EnrichedTransaction {
+            fee_account_muxed: None,
+            source_account_muxed: None,
+            source_account_muxed_id: None,
+            hash: "abc123".into(),
+            timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
+            successful,
+            paging_token: "100".into(),
+            function_names: function_names.iter().map(|s| s.to_string()).collect(),
+            invocations: Vec::new(),
+            amount_stroops: amount,
+            fee_charged_stroops: None,
+            source_account: None,
+            fee_account: None,
+            ledger: None,
+            memo: None,
+            memo_type: None,
+            operation_count: None,
+            watched_contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
+            events: vec![],
+            contract_transfers: inbound_transfer(amount),
+            wasm_upgrade: None,
+            enrichment_incomplete: false,
+        }
+    }
+
+    fn event(topics: Vec<Value>, data: Value) -> ContractEvent {
+        ContractEvent {
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            topics,
+            data,
+        }
+    }
+
+    fn transfer_event() -> ContractEvent {
+        event(
+            vec![
+                serde_json::json!({"symbol": "transfer"}),
+                serde_json::json!({"address": "GFROM"}),
+                serde_json::json!({"address": "GTO"}),
+            ],
+            serde_json::json!({"i128": "1000"}),
+        )
+    }
+
+    fn event_rule(topic: &str, topics: &[&str]) -> AlertRule {
+        AlertRule::EventEmitted {
+            topic: topic.into(),
+            topics: topics.iter().map(|t| t.to_string()).collect(),
+            data: vec![],
+        }
+    }
+
+    fn entry(r: AlertRule) -> RuleEntry {
+        RuleEntry {
+            enabled: true,
+            webhook_url: None,
+            webhook_secret: None,
+            severity: None,
+            rule: r,
+        }
+    }
+
+    fn run<R: AsRef<AlertRule> + RuleOverrides>(
+        rules: &[R],
+        tx: &EnrichedTransaction,
+    ) -> Vec<AlertPayload> {
+        let ctx = EvalContext {
+            label: "Label",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+            network: "testnet",
+            network_id: "testnet".into(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: Some("https://stellar.expert/explorer/testnet"),
+        };
+        evaluate(&ctx, rules, tx, None)
+    }
+
+    #[test]
+    fn event_emitted_fires_on_first_topic_symbol() {
+        let tx = make_tx(true, &[], None).with_events(vec![transfer_event()]);
+        let payloads = run(&[event_rule("transfer", &[])], &tx);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].rule_type, "EventEmitted");
+        assert_eq!(payloads[0].rule_triggered, "EventEmitted(transfer)");
+        assert_eq!(payloads[0].matched_events, vec![transfer_event()]);
+    }
+
+    #[test]
+    fn event_emitted_does_not_fire_on_other_symbol() {
+        let tx = make_tx(true, &[], None).with_events(vec![transfer_event()]);
+        assert!(run(&[event_rule("mint", &[])], &tx).is_empty());
+    }
+
+    #[test]
+    fn event_emitted_does_not_fire_without_events() {
+        let tx = make_tx(true, &["transfer"], None);
+        assert!(run(&[event_rule("transfer", &[])], &tx).is_empty());
+    }
+
+    #[test]
+    fn event_emitted_first_topic_matches_any_scalar() {
+        // #263: a string topic 0 is now matchable.
+        let ev = event(vec![serde_json::json!({"string": "transfer"})], Value::Null);
+        let tx = make_tx(true, &[], None).with_events(vec![ev]);
+        assert_eq!(run(&[event_rule("transfer", &[])], &tx).len(), 1);
+    }
+
+    #[test]
+    fn event_emitted_typed_topic_patterns() {
+        let tx = make_tx(true, &[], None).with_events(vec![transfer_event()]);
+        // Typed address pattern matches the address ScVal.
+        assert_eq!(
+            run(&[event_rule("transfer", &["address:GFROM"])], &tx).len(),
+            1
+        );
+        // Wrong type does not match.
+        assert!(run(&[event_rule("transfer", &["u32:GFROM"])], &tx).is_empty());
+        // Typed symbol pattern for topic 0.
+        assert_eq!(run(&[event_rule("symbol:transfer", &[])], &tx).len(), 1);
+        assert!(run(&[event_rule("string:transfer", &[])], &tx).is_empty());
+    }
+
+    #[test]
+    fn event_emitted_data_matchers() {
+        let tx = make_tx(true, &[], None).with_events(vec![transfer_event()]);
+        let rule = |m: DataMatcher| AlertRule::EventEmitted {
+            topic: "transfer".into(),
+            topics: vec![],
+            data: vec![m],
+        };
+        // i128 data compared as an integer.
+        assert_eq!(
+            run(
+                &[rule(DataMatcher {
+                    pointer: String::new(),
+                    op: "gte".into(),
+                    value: "1000".into(),
+                })],
+                &tx
+            )
+            .len(),
+            1
+        );
+        assert!(run(
+            &[rule(DataMatcher {
+                pointer: String::new(),
+                op: "gte".into(),
+                value: "1001".into(),
+            })],
+            &tx
+        )
+        .is_empty());
+        assert_eq!(
+            run(
+                &[rule(DataMatcher {
+                    pointer: String::new(),
+                    op: "eq".into(),
+                    value: "1000".into(),
+                })],
+                &tx
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn data_matcher_pointer_and_integer_compare() {
+        let data = serde_json::json!({"amount": {"i128": "10000000000"}});
+        assert!(DataMatcher {
+            pointer: "/amount".into(),
+            op: "gte".into(),
+            value: "9999999999".into(),
+        }
+        .matches(&data));
+        assert!(!DataMatcher {
+            pointer: "/amount".into(),
+            op: "lte".into(),
+            value: "9999999999".into(),
+        }
+        .matches(&data));
+        assert!(!DataMatcher {
+            pointer: "/missing".into(),
+            op: "eq".into(),
+            value: "1".into(),
+        }
+        .matches(&data));
+    }
+
+    #[test]
+    fn large_transfer_payload_amount_follows_direction() {
+        // #400: amount_stroops must reflect the direction that fired, not the
+        // sum of every in and out transfer.
+        let mut tx = make_tx(true, &[], None);
+        tx.watched_contract_id = "CWATCHED".into();
+        tx.contract_transfers = vec![
+            ContractTransfer {
+                from: "GUSER".into(),
+                to: "CWATCHED".into(),
+                amount_stroops: 10_000_000_000,
+            },
+            ContractTransfer {
+                from: "CWATCHED".into(),
+                to: "GOTHER".into(),
+                amount_stroops: 9_000_000_000,
+            },
+        ];
+        let rule = |direction: &str| {
+            entry(AlertRule::LargeTransfer {
+                // 900 XLM, so both the 1,000 XLM inbound and the 900 XLM
+                // outbound leg can fire.
+                threshold_xlm: 900,
+                threshold_stroops: 9_000_000_000,
+                direction: direction.into(),
+            })
+        };
+
+        let inbound = run(&[rule("in")], &tx);
+        assert_eq!(inbound.len(), 1);
+        assert_eq!(inbound[0].amount_stroops, Some(10_000_000_000));
+        assert_eq!(inbound[0].amount_in_stroops, Some(10_000_000_000));
+        assert_eq!(inbound[0].amount_out_stroops, Some(9_000_000_000));
+
+        let outbound = run(&[rule("out")], &tx);
+        assert_eq!(outbound.len(), 1);
+        assert_eq!(outbound[0].amount_stroops, Some(9_000_000_000));
+        assert_eq!(outbound[0].amount_in_stroops, Some(10_000_000_000));
+        assert_eq!(outbound[0].amount_out_stroops, Some(9_000_000_000));
+
+        let any = run(&[rule("any")], &tx);
+        assert_eq!(any.len(), 1);
+        assert_eq!(any[0].amount_stroops, Some(19_000_000_000));
+        assert_eq!(any[0].amount_in_stroops, Some(10_000_000_000));
+        assert_eq!(any[0].amount_out_stroops, Some(9_000_000_000));
+    }
+
+    #[test]
+    fn large_transfer_filters_by_contract_and_direction() {
+        let mut tx = make_tx(true, &[], None);
+        tx.watched_contract_id = "CWATCHED".into();
+        tx.contract_transfers = vec![
+            ContractTransfer {
+                from: "GUNRELATED".into(),
+                to: "GOTHER".into(),
+                amount_stroops: 1_000_000_000_000,
+            },
+            ContractTransfer {
+                from: "GUSER".into(),
+                to: "CWATCHED".into(),
+                amount_stroops: 50_000_000,
+            },
+        ];
+        let rule = |direction: &str| {
+            entry(AlertRule::LargeTransfer {
+                threshold_xlm: 1,
+                threshold_stroops: 10_000_000,
+                direction: direction.into(),
+            })
+        };
+        // The unrelated 100k XLM transfer must not count.
+        assert_eq!(run(&[rule("any")], &tx).len(), 1);
+        assert_eq!(run(&[rule("in")], &tx).len(), 1);
+        assert!(run(&[rule("out")], &tx).is_empty());
+    }
+
+    #[test]
+    fn contract_upgraded_fires_and_reports_hashes() {
+        let mut tx = make_tx(true, &[], None);
+        tx.watched_contract_id = "CWATCHED".into();
+        tx.wasm_upgrade = Some(WasmUpgrade {
+            contract_id: "CWATCHED".into(),
+            old_wasm_hash: Some("aa".into()),
+            new_wasm_hash: Some("bb".into()),
+        });
+        let payloads = run(&[entry(AlertRule::ContractUpgraded)], &tx);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].rule_type, "ContractUpgraded");
+        assert_eq!(payloads[0].old_wasm_hash.as_deref(), Some("aa"));
+        assert_eq!(payloads[0].new_wasm_hash.as_deref(), Some("bb"));
+    }
+
+    #[test]
+    fn contract_upgraded_ignores_other_contracts() {
+        let mut tx = make_tx(true, &[], None);
+        tx.watched_contract_id = "CWATCHED".into();
+        tx.wasm_upgrade = Some(WasmUpgrade {
+            contract_id: "COTHER".into(),
+            old_wasm_hash: None,
+            new_wasm_hash: Some("bb".into()),
+        });
+        assert!(run(&[entry(AlertRule::ContractUpgraded)], &tx).is_empty());
+    }
+
+    #[test]
+    fn event_emitted_matches_further_topics_positionally() {
+        let tx = make_tx(true, &[], None).with_events(vec![transfer_event()]);
+        assert_eq!(run(&[event_rule("transfer", &["GFROM"])], &tx).len(), 1);
+        assert_eq!(run(&[event_rule("transfer", &["*", "GTO"])], &tx).len(), 1);
+        assert!(run(&[event_rule("transfer", &["GTO"])], &tx).is_empty());
+        assert!(run(&[event_rule("transfer", &["*", "*", "GX"])], &tx).is_empty());
+    }
+
+    #[test]
+    fn event_emitted_wildcard_matches_missing_topic() {
+        let tx = make_tx(true, &[], None).with_events(vec![transfer_event()]);
+        assert_eq!(
+            run(&[event_rule("transfer", &["*", "*", "*"])], &tx).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn event_emitted_payload_contains_only_matching_events() {
+        let mint = event(
+            vec![serde_json::json!({"symbol": "mint"})],
+            serde_json::json!({"i128": "5"}),
+        );
+        let tx = make_tx(true, &[], None).with_events(vec![mint, transfer_event()]);
+        let payloads = run(&[event_rule("transfer", &[])], &tx);
+        assert_eq!(payloads[0].matched_events, vec![transfer_event()]);
+    }
+
+    #[test]
+    fn non_event_rules_have_empty_matched_events() {
+        let tx = make_tx(true, &[], None).with_events(vec![transfer_event()]);
+        let payloads = run(&[AlertRule::AnyTransaction], &tx);
+        assert!(payloads[0].matched_events.is_empty());
+    }
+
+    #[test]
+    fn topic_value_matches_scalars_and_json() {
+        assert!(topic_value_matches(&serde_json::json!({"u32": 5}), "5"));
+        assert!(topic_value_matches(
+            &serde_json::json!({"bool": true}),
+            "true"
+        ));
+        assert!(topic_value_matches(&serde_json::json!("plain"), "plain"));
+        let vec_val = serde_json::json!({"vec": [{"u32": 1}]});
+        assert!(topic_value_matches(&vec_val, &vec_val.to_string()));
+        assert!(!topic_value_matches(&vec_val, "1"));
+        // Typed patterns (#263).
+        assert!(topic_value_matches(&serde_json::json!({"u32": 5}), "u32:5"));
+        assert!(!topic_value_matches(
+            &serde_json::json!({"u32": 5}),
+            "i32:5"
+        ));
+        assert!(topic_value_matches(
+            &serde_json::json!({"address": "GABC"}),
+            "address:GABC"
+        ));
+    }
+
+    #[test]
+    fn event_emitted_label_includes_extra_topics() {
+        assert_eq!(
+            rule_label(&event_rule("transfer", &["*", "GTO"])),
+            "EventEmitted(transfer, *, GTO)"
     fn alert_id_is_architecture_independent() {
         let id = alert_id(
             "testnet",
@@ -2669,6 +4815,28 @@ mod no_activity_tests {
 mod suppressor_tests {
     use super::*;
 
+    fn arb_attempts() -> impl Strategy<Value = Vec<MatchAttempt>> {
+        proptest::collection::vec(
+            (0u64..=120u64, proptest::bool::ANY).prop_map(|(delta_secs, matched)| MatchAttempt {
+                delta_secs,
+                matched,
+            }),
+            0..40,
+        )
+    }
+
+    /// Drive a `CooldownTracker` through `attempts`, returning the ledger
+    /// timestamps of every alert that was let through and the total number of
+    /// suppressed matches reported across those alerts.
+    fn drive_cooldown(
+        tracker: &mut CooldownTracker,
+        cooldown_secs: u64,
+        attempts: &[MatchAttempt],
+        start: DateTime<Utc>,
+    ) -> (Vec<DateTime<Utc>>, u64) {
+        let (fired_at, reported_suppressed, _) =
+            drive_cooldown_with_pending(tracker, cooldown_secs, attempts, start);
+        (fired_at, reported_suppressed)
     #[test]
     fn first_warning_is_always_emitted() {
         let s = WarningSuppressor::default();
@@ -2694,6 +4862,28 @@ mod suppressor_tests {
     }
 
     #[test]
+    fn cooldown_tracker_helpers_are_exercised() {
+        let start: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
+        let attempts = vec![
+            MatchAttempt {
+                delta_secs: 0,
+                matched: true,
+            },
+            MatchAttempt {
+                delta_secs: 10,
+                matched: true,
+            },
+            MatchAttempt {
+                delta_secs: 60,
+                matched: true,
+            },
+        ];
+        let mut tracker = CooldownTracker::new();
+        let (fired_at, suppressed) = drive_cooldown(&mut tracker, 60, &attempts, start);
+        assert_eq!(fired_at.len(), 2);
+        assert_eq!(suppressed, 1);
+        // Keep the unused import warning-free.
+        let _ = AlertRule::AnyTransaction;
     fn alert_id_is_deterministic_and_distinguishes_inputs() {
         let id = alert_id("testnet", "CA", "tx1", "AnyTransaction", "AnyTransaction", 0);
         assert_eq!(

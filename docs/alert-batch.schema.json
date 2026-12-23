@@ -1,62 +1,352 @@
 {
-  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "AlertBatch",
-  "description": "Batched webhook body containing multiple alerts",
+  "description": "The body of a batched webhook delivery, sent when a receiver enables\n`batch_alerts`: `{\"alerts\": [AlertPayload, …]}`.\n\nThe JSON Schema for this type is published as `docs/alert-batch.schema.json`\nand can be printed with `txwatch schema --batch`.",
   "type": "object",
-  "required": [
-    "alerts"
-  ],
   "properties": {
     "alerts": {
-      "description": "The alerts contained in this batch",
+      "description": "The alerts delivered together in this webhook call, in evaluation order.",
       "type": "array",
       "items": {
-        "$ref": "#/definitions/AlertPayload"
+        "$ref": "#/$defs/AlertPayload"
       }
     }
   },
-  "definitions": {
+  "required": [
+    "alerts"
+  ],
+  "$defs": {
     "AlertPayload": {
-      "title": "AlertPayload",
-      "description": "A single alert delivered to a webhook receiver",
+      "description": "The JSON body POSTed to the webhook URL when a rule fires.",
       "type": "object",
-      "required": [
-        "id",
-        "rule",
-        "severity",
-        "message",
-        "timestamp"
-      ],
       "properties": {
-        "id": {
-          "description": "Unique identifier for this alert",
-          "type": "string"
-        },
-        "rule": {
-          "description": "Name of the rule that triggered the alert",
-          "type": "string"
-        },
-        "severity": {
-          "description": "Severity level of the alert",
-          "type": "string"
-        },
-        "message": {
-          "description": "Human-readable alert message",
-          "type": "string"
-        },
-        "timestamp": {
-          "description": "Time at which the alert was generated",
+        "alert_id": {
+          "description": "Stable, deterministic alert identifier derived from\n(network cursor ID, contract_id, tx hash, rule_type, rule_triggered,\nrule index) via SHA-256 (issues #57, #252). Receivers should\ndeduplicate on this value.\nUsed as the PagerDuty `dedup_key`.",
           "type": "string",
-          "format": "date-time"
+          "default": ""
         },
-        "labels": {
-          "description": "Additional labels attached to the alert",
-          "type": "object",
-          "additionalProperties": {
+        "amount_in_stroops": {
+          "description": "`LargeTransfer` only: stroops moved into the watched contract.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "amount_out_stroops": {
+          "description": "`LargeTransfer` only: stroops moved out of the watched contract.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "amount_stroops": {
+          "description": "Transfer amount in stroops (1 XLM = 10_000_000 stroops).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "amount_xlm": {
+          "description": "Amount in whole XLM (truncated, stroops / 10_000_000), present for\nLargeTransfer. Kept for backward compatibility — use `amount_xlm_decimal`\nfor precise accounting (e.g. 9,999.99 XLM appears here as `9999`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "amount_xlm_decimal": {
+          "description": "Transfer amount as a decimal string with 7 fractional digits\n(e.g. `\"9999.9900000\"`), or `null` when no amount is present.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "contract_id": {
+          "description": "Contract ID the alert is about.",
+          "type": "string"
+        },
+        "contributing_transactions": {
+          "description": "Hashes of the most recent matching transactions in the window for a\n`Rate` rule breach (issue #582), capped at\n[`MAX_CONTRIBUTING_TRANSACTIONS`] and in chronological order. Empty for\nevery other rule type.",
+          "type": "array",
+          "items": {
             "type": "string"
           }
+        },
+        "enrichment_incomplete": {
+          "description": "`true` when the transaction's operations could not be fetched, so\n`function_names` / `amount_stroops` may be incomplete and rules such as\n`FunctionCalled`, `AdminFunctionCalled` and `LargeTransfer` may have\nmissed this transaction. Omitted from the JSON when `false`.",
+          "type": "boolean"
+        },
+        "explorer_link": {
+          "description": "Stellar Expert explorer link for the transaction.",
+          "type": "string"
+        },
+        "fee_account": {
+          "description": "The account that paid the transaction's fee (G-address). Only\nincluded when it differs from `source_account` — i.e. for\nfee-bump transactions, where this is the fee-bump source account.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fee_charged_stroops": {
+          "description": "Fee charged in stroops.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "function_args": {
+          "description": "Decoded function invocations (name + arguments) for this transaction.\nEmpty when the operation parameters were not available (issue #266).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FunctionInvocation"
+          }
+        },
+        "function_name": {
+          "description": "First invoked function name (backward-compat singular field).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "function_names": {
+          "description": "All invoked function names in this transaction.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "horizon_link": {
+          "description": "Horizon link to the transaction (or account for synthetic alerts).",
+          "type": "string"
+        },
+        "label": {
+          "description": "Human-readable label of the watched contract.",
+          "type": "string"
+        },
+        "ledger": {
+          "description": "Ledger sequence number in which this transaction was included.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "matched_events": {
+          "description": "Contract events that matched an `EventEmitted` rule (topics and data);\nempty for every other rule type.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ContractEvent"
+          }
+        },
+        "memo": {
+          "description": "Memo content (absent for `MemoNone`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "memo_type": {
+          "description": "Memo type: `\"none\"`, `\"text\"`, `\"id\"`, `\"hash\"`, `\"return\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "network": {
+          "description": "Network the contract lives on (`\"mainnet\"`, `\"testnet\"`, …).",
+          "type": "string"
+        },
+        "new_wasm_hash": {
+          "description": "New WASM hash for a `ContractUpgraded` alert (issue #265).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observed_count": {
+          "description": "Observed match count for a `Rate` rule breach (issue #267). `None` for\nevery other rule type.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "old_wasm_hash": {
+          "description": "Previous WASM hash for a `ContractUpgraded` alert (issue #265).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "operation_count": {
+          "description": "Total number of operations in the transaction.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "resolved": {
+          "description": "`true` for a recovery alert (e.g. activity resumed after `NoActivity`).\n`false` (the default) for an incident alert.",
+          "type": "boolean",
+          "default": false
+        },
+        "rule_triggered": {
+          "description": "Human-readable description of the rule that fired.",
+          "type": "string"
+        },
+        "rule_type": {
+          "description": "Stable machine-readable rule variant (e.g. `\"LargeTransfer\"`).",
+          "type": "string"
+        },
+        "schema_version": {
+          "description": "Schema version for this payload shape (issue #58).\nReceivers should use this to detect breaking changes.\nAdditive changes (new optional fields) keep the same version;\nbreaking changes (field removals or renames) bump it.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "severity": {
+          "description": "Optional severity level from the rule definition.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Severity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_account": {
+          "description": "The account that signed the inner transaction (G-address).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "suppressed_count": {
+          "description": "Number of matches of this rule that were suppressed by its\n`cooldown_seconds` since the previous alert was sent. 0 when the rule\nhas no cooldown or nothing was suppressed.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "test": {
+          "description": "`true` only for synthetic payloads sent by `txwatch test-webhook`;\nomitted from the JSON otherwise.",
+          "type": "boolean"
+        },
+        "timestamp": {
+          "description": "Unix timestamp (seconds).",
+          "type": "integer",
+          "format": "int64"
+        },
+        "timestamp_iso": {
+          "description": "ISO 8601 timestamp string.",
+          "type": "string"
+        },
+        "transaction_hash": {
+          "description": "Transaction hash (empty string `\"\"` for synthetic alerts such as `NoActivity`).",
+          "type": "string"
         }
-      }
+      },
+      "required": [
+        "schema_version",
+        "label",
+        "contract_id",
+        "network",
+        "rule_type",
+        "rule_triggered",
+        "transaction_hash",
+        "function_names",
+        "timestamp",
+        "timestamp_iso",
+        "horizon_link",
+        "explorer_link"
+      ]
+    },
+    "ContractEvent": {
+      "description": "A Soroban contract event emitted by a transaction, as returned by Soroban\nRPC `getEvents` with `xdrFormat: \"json\"`. Topics and data are `ScVal`s in\ntheir JSON form, e.g. `{\"symbol\": \"transfer\"}` or `{\"address\": \"G…\"}`.",
+      "type": "object",
+      "properties": {
+        "contract_id": {
+          "description": "Contract that emitted the event.",
+          "type": "string"
+        },
+        "data": {
+          "description": "Event body as a JSON-encoded `ScVal`."
+        },
+        "topics": {
+          "description": "Event topics as JSON-encoded `ScVal`s; topic 0 is conventionally the\nevent name symbol.",
+          "type": "array",
+          "items": true
+        }
+      },
+      "required": [
+        "contract_id",
+        "topics",
+        "data"
+      ]
+    },
+    "DecodedArg": {
+      "description": "A single decoded invocation argument.",
+      "type": "object",
+      "properties": {
+        "index": {
+          "description": "Zero-based position in the invocation's argument list.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "value": {
+          "description": "Decoded textual value.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "value"
+      ]
+    },
+    "FunctionInvocation": {
+      "description": "A Soroban contract function invocation with its decoded arguments.",
+      "type": "object",
+      "properties": {
+        "args": {
+          "description": "Decoded arguments in order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DecodedArg"
+          }
+        },
+        "function_name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "function_name",
+        "args"
+      ]
+    },
+    "Severity": {
+      "description": "Allowed severity levels for alert rules, ordered from least to most severe.",
+      "type": "string",
+      "enum": [
+        "info",
+        "warning",
+        "critical"
+      ]
     }
   }
 }

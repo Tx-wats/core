@@ -32,7 +32,7 @@ const GOLDEN_PATH: &str = "crates/rules/tests/fixtures/alert_payload_golden.json
 /// `operation_count`) are intentionally left as `None` so they are omitted from
 /// the serialised output — the golden file documents the minimal required shape.
 fn golden_payload() -> AlertPayload {
-    AlertPayload { function_args: Vec::new(), observed_count: None,
+    AlertPayload {
         schema_version: 1,
         alert_id: "a3f1bc20e94d77c1a3f1bc20e94d77c1".into(),
         label: "My Escrow Contract".into(),
@@ -67,6 +67,8 @@ fn golden_payload() -> AlertPayload {
         resolved: false,
         matched_events: vec![],
         suppressed_count: 0,
+        observed_count: None,
+        contributing_transactions: vec![],
         test: false,
         enrichment_incomplete: false,
     }

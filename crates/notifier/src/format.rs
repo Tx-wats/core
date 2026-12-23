@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use txwatch_config::{Severity, WebhookFormat};
-use txwatch_rules::AlertPayload;
+use txwatch_rules::{AlertPayload, MAX_CONTRIBUTING_TRANSACTIONS};
 
 /// Content type used when a template destination does not set one.
 pub const DEFAULT_CONTENT_TYPE: &str = "application/json";
@@ -96,15 +96,7 @@ pub fn render_body(
     routing_key: Option<&str>,
     template: Option<&str>,
 ) -> Result<String> {
-    Ok(render_body_with_content_type(
-        format,
-        payload,
-        routing_key,
-        template,
-        None,
-        None,
-    )?
-    .body)
+    Ok(render_body_with_content_type(format, payload, routing_key, template, None, None)?.body)
 }
 
 /// Renders the request body for `format` and returns the content type the
@@ -120,8 +112,7 @@ pub fn render_body_with_content_type(
     cache: Option<&TemplateCache>,
 ) -> Result<RenderedBody> {
     if format == WebhookFormat::Template {
-        let template =
-            template.ok_or_else(|| anyhow!("template destinations need a template"))?;
+        let template = template.ok_or_else(|| anyhow!("template destinations need a template"))?;
         let content_type = content_type.unwrap_or(DEFAULT_CONTENT_TYPE);
         // A caller that owns a config generation should pass its cache. The
         // compatibility API has a short-lived cache, so edited templates can
@@ -315,6 +306,8 @@ fn template_context(payload: &AlertPayload) -> Value {
         for field in OPTIONAL_TEMPLATE_FIELDS {
             map.entry((*field).to_owned()).or_insert(Value::Null);
         }
+        map.entry("contributing_transactions".to_owned())
+            .or_insert(json!([]));
     }
     value
 }
@@ -335,6 +328,7 @@ const OPTIONAL_TEMPLATE_FIELDS: &[&str] = &[
     "memo",
     "memo_type",
     "operation_count",
+    "observed_count",
     "old_wasm_hash",
     "new_wasm_hash",
     "effective_webhook_url",
@@ -357,6 +351,15 @@ const OPTIONAL_TEMPLATE_FIELDS: &[&str] = &[
 pub fn validate_template(template: &str) -> Result<()> {
     let cache = TemplateCache::new();
     for payload in synthetic_payloads() {
+        render_template(template, &payload, DEFAULT_CONTENT_TYPE, fallback_cache()).map_err(
+            |err| {
+                anyhow!(
+                    "template failed to render for rule type {}: {}",
+                    payload.rule_type,
+                    err
+                )
+            },
+        )?;
         render_template(template, &payload, DEFAULT_CONTENT_TYPE, &cache).map_err(|err| {
             anyhow!(
                 "template failed to render for rule type {}: {}",
@@ -395,6 +398,7 @@ fn synthetic_payloads() -> Vec<AlertPayload> {
             function_names: vec![],
             function_args: vec![],
             observed_count: None,
+            contributing_transactions: vec![],
             amount_xlm: None,
             amount_stroops: None,
             amount_in_stroops: None,
@@ -512,6 +516,49 @@ pub fn details(p: &AlertPayload) -> Vec<(&'static str, String)> {
         details.push(("Events", names.join(", ")));
     }
     details
+}
+
+/// Short hash prefix used as link text for contributing transactions.
+const SHORT_HASH_LEN: usize = 12;
+
+/// Link to one contributing transaction in a `Rate` alert.
+struct ContributingLink {
+    url: Option<String>,
+    text: String,
+}
+
+/// Builds links for the contributing transactions of a `Rate` alert in
+/// chronological order, capped at [`MAX_CONTRIBUTING_TRANSACTIONS`].
+fn contributing_links(p: &AlertPayload) -> Vec<ContributingLink> {
+    p.contributing_transactions
+        .iter()
+        .take(MAX_CONTRIBUTING_TRANSACTIONS)
+        .map(|hash| {
+            let text: String = hash.chars().take(SHORT_HASH_LEN).collect();
+            let url = if is_safe_hash(hash) {
+                contributing_tx_url(p, hash)
+            } else {
+                None
+            };
+            ContributingLink { url, text }
+        })
+        .collect()
+}
+
+fn is_safe_hash(hash: &str) -> bool {
+    !hash.is_empty() && hash.len() <= 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn contributing_tx_url(p: &AlertPayload, tx_hash: &str) -> Option<String> {
+    if p.transaction_hash.is_empty() {
+        return None;
+    }
+    for base in [&p.explorer_link, &p.horizon_link] {
+        if let Some(prefix) = base.strip_suffix(&p.transaction_hash) {
+            return Some(format!("{prefix}{tx_hash}"));
+        }
+    }
+    None
 }
 
 /// Truncates to at most `max` characters, marking the cut with `…`.
@@ -664,8 +711,23 @@ pub fn slack(p: &AlertPayload) -> Value {
             "text": truncate(&format!("*{}*\n{}", name, slack_escape(&value)), SLACK_FIELD_MAX),
         }));
     }
-    // Keep room for the timestamp when the details overflow the field cap.
-    fields.truncate(SLACK_FIELDS_MAX - 1);
+    let links = contributing_links(p);
+    let reserved = 1 + usize::from(!links.is_empty());
+    fields.truncate(SLACK_FIELDS_MAX - reserved);
+    if !links.is_empty() {
+        let rendered = links
+            .iter()
+            .map(|link| match &link.url {
+                Some(url) => format!("<{}|{}>", slack_url(url), slack_escape(&link.text)),
+                None => slack_escape(&link.text),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        fields.push(json!({
+            "type": "mrkdwn",
+            "text": truncate(&format!("*Contributing txs*\n{}", rendered), SLACK_FIELD_MAX),
+        }));
+    }
     fields.push(json!({ "type": "mrkdwn", "text": format!("*Time*\n{}", p.timestamp_iso) }));
 
     let resolved = if p.resolved { "Resolved: " } else { "" };
@@ -852,6 +914,24 @@ pub fn discord(p: &AlertPayload) -> Value {
     for (name, value) in details(p) {
         push_field(name, discord_escape(&value), true, &mut used);
     }
+    let links = contributing_links(p);
+    if !links.is_empty() {
+        let rendered = links
+            .iter()
+            .map(|link| match &link.url {
+                Some(url) => format!("[{}]({})", discord_escape(&link.text), url),
+                None => discord_escape(&link.text),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        push_field("Contributing txs", rendered, false, &mut used);
+    }
+    push_field(
+        "Horizon",
+        format!("[transaction]({})", p.horizon_link),
+        true,
+        &mut used,
+    );
     if has_transaction(p) {
         push_field(
             "Horizon",
@@ -998,6 +1078,24 @@ pub fn teams(p: &AlertPayload) -> Value {
             "value": truncate(&teams_escape(&value), TEAMS_FACT_VALUE_MAX),
         }));
     }
+    let links = contributing_links(p);
+    if !links.is_empty() {
+        let rendered = links
+            .iter()
+            .map(|link| match &link.url {
+                Some(url) => format!("[{}]({})", link.text, url),
+                None => link.text.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        facts.push(json!({
+            "title": "Contributing txs",
+            "value": truncate(&rendered, TEAMS_FACT_VALUE_MAX),
+        }));
+    }
+    facts.push(
+        json!({ "title": "Time", "value": truncate(&p.timestamp_iso, TEAMS_FACT_VALUE_MAX) }),
+    );
     facts.push(json!({
         "title": "Time",
         "value": truncate(&teams_escape(&p.timestamp_iso), TEAMS_FACT_VALUE_MAX),
@@ -1142,6 +1240,12 @@ pub fn pagerduty(p: &AlertPayload, routing_key: &str) -> Value {
     insert("matched_events", json!(p.matched_events));
     insert("suppressed_count", json!(p.suppressed_count));
     insert("observed_count", json!(p.observed_count));
+    if !p.contributing_transactions.is_empty() {
+        insert(
+            "contributing_transactions",
+            json!(p.contributing_transactions),
+        );
+    }
     insert("resolved", json!(p.resolved));
     insert("enrichment_incomplete", json!(p.enrichment_incomplete));
 
@@ -1222,13 +1326,6 @@ mod tests {
             timestamp_iso: "2024-01-15T12:00:00Z".into(),
             explorer_link: "https://stellar.expert/explorer/testnet/tx/abc123".into(),
             horizon_link: "https://horizon-testnet.stellar.org/transactions/abc123".into(),
-            amount_stroops: None,
-            amount_xlm_decimal: None,
-            effective_webhook_url: None,
-            effective_webhook_secret: None,
-            severity: None,
-            ledger: None,
-            source_account: None,
             effective_webhook_url: None,
             effective_webhook_secret: None,
             ledger: None,
@@ -1238,6 +1335,7 @@ mod tests {
             resolved: false,
             matched_events: vec![],
             suppressed_count: 0,
+            contributing_transactions: vec![],
             test: false,
             old_wasm_hash: None,
             new_wasm_hash: None,
@@ -1526,7 +1624,10 @@ mod tests {
         )
         .unwrap();
         let v: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["content"], "LargeTransfer(>=10000XLM) on Escrow <main> & co");
+        assert_eq!(
+            v["content"],
+            "LargeTransfer(>=10000XLM) on Escrow <main> & co"
+        );
         assert_eq!(v["tx"], "abc123");
     }
 
@@ -1711,18 +1812,12 @@ mod tests {
         let card = &digest["attachments"][0]["content"];
         let facts = card["body"][2]["facts"].as_array().unwrap();
         assert_eq!(facts.len(), TEAMS_DIGEST_FACTS_MAX);
-        assert!(facts.iter().all(|f| f["title"]
-            .as_str()
-            .unwrap()
-            .chars()
-            .count()
-            <= TEAMS_FACT_TITLE_MAX));
-        assert!(facts.iter().all(|f| f["value"]
-            .as_str()
-            .unwrap()
-            .chars()
-            .count()
-            <= TEAMS_FACT_VALUE_MAX));
+        assert!(facts
+            .iter()
+            .all(|f| f["title"].as_str().unwrap().chars().count() <= TEAMS_FACT_TITLE_MAX));
+        assert!(facts
+            .iter()
+            .all(|f| f["value"].as_str().unwrap().chars().count() <= TEAMS_FACT_VALUE_MAX));
         assert!(card["body"][1]["text"]
             .as_str()
             .unwrap()
