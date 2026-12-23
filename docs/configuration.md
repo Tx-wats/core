@@ -26,8 +26,9 @@ The schema is also available from the CLI with `txwatch schema`. CI verifies tha
 |-------------------------------|-----------------|----------|---------|-------------|
 | `poll_interval_seconds`       | u64             | no       | `10`    | How often to poll Horizon (seconds). Must be ≥ 5 and ≤ 3600. Each contract can override it (see below). |
 | `contracts`                   | array of tables | yes      | —       | The `[[contracts]]` entries (see below). At least one is required; labels must be unique (case-insensitive), and each `(network, contract_id)` pair may appear only once. |
-| `cursor_file`                 | string (path)   | no       | unset   | JSON file used to persist the per-contract cursor map. Loaded on startup and rewritten after each poll cycle. When unset, cursors start at Horizon's `now` and are not persisted. A missing or unparsable file falls back to `now`. Cursors are keyed `<network>:<contract_id>`; a file written by an older version (keyed by bare contract ID) is migrated automatically, except for a contract ID watched on several networks, which starts from `now`. See [Cursor file locking and state](#cursor-file-locking-and-state). |
-| `state_file`                  | string (path)   | no       | unset   | JSON file used to persist runtime state that is not a cursor: per-rule cooldowns, `NoActivity` incident state and `Rate` windows. Loaded on startup and rewritten after each poll cycle. When unset, this state is kept in memory and resets on restart. Supports [environment interpolation](#environment-variable-interpolation). See [State file](#state-file). |
+| `cursor_file`                 | string (path)   | no       | unset   | JSON file used to persist the per-contract cursor map. Loaded on startup and rewritten after each poll cycle. When unset, cursors start at Horizon's `now` and are not persisted. A missing or unparsable file falls back to `now`. Cursors are keyed `<network>:<contract_id>`; a file written by an older version (keyed by bare contract ID) is migrated automatically, except for a contract ID watched on several networks, which starts from `now`. Relative paths resolve against the directory of the config file that declares them, not the working directory. See [Cursor file locking and state](#cursor-file-locking-and-state). |
+| `state_file`                  | string (path)   | no       | unset   | JSON file used to persist runtime state that is not a cursor: per-rule cooldowns, `NoActivity` incident state and `Rate` windows. Loaded on startup and rewritten after each poll cycle. When unset, this state is kept in memory and resets on restart. Relative paths resolve against the directory of the config file that declares them, not the working directory. Supports [environment interpolation](#environment-variable-interpolation). See [State file](#state-file). |
+| `defaults`                    | table           | no       | unset   | Contract-level defaults applied to every `[[contracts]]` entry (see [Contract defaults](#contract-defaults)). |
 | `concurrency`                 | usize           | no       | `8`     | Maximum number of contracts polled concurrently by `txwatch watch --once`. Must be 1–256 (`DEFAULT_CONCURRENCY = 8`, `MAX_CONCURRENCY = 256` in `txwatch-config`). `txwatch watch` polls every contract in its own task and ignores this setting. |
 | `http_pool_max_idle_per_host` | usize           | no       | `10`    | Maximum idle connections kept per host in the HTTP pool. Must be 1–100. Lower values use less memory; higher values help with many contracts. |
 | `http_tcp_keepalive_secs`     | u64             | no       | `30`    | TCP keepalive interval (seconds) for pooled HTTP connections. Must be ≤ 7200; `0` disables keepalive. |
@@ -36,6 +37,8 @@ The schema is also available from the CLI with `txwatch schema`. CI verifies tha
 | `max_contracts`               | usize           | no       | `100`   | Maximum number of `[[contracts]]` entries. Must be 1–10000. Raise it only when your Horizon instance (typically your own) can take the extra polling load. |
 | `summary_interval_seconds`    | u64             | no       | `60`    | How often the poller logs a periodic summary line (seconds). Set to `0` to disable the periodic summary entirely. |
 | `readiness_include_webhooks`  | bool            | no       | `false` | Opt-in. When `true`, `/readyz` also reports unhealthy while any webhook destination is persistently failing, not just when Horizon polls fail. See [Readiness and webhook health](#readiness-and-webhook-health). |
+| `readiness_policy`            | string          | no       | `"any"` | How `txwatch watch` decides it is ready for its readiness probe: `"any"` (ready as soon as the process is up), `"first_poll"` (ready after every contract has completed one poll cycle) or `"all_healthy"` (ready only when no contract is in a failing streak). |
+| `include`                     | array of strings | no      | unset   | Paths of additional TOML files to merge into this configuration, relative to the including file. Each file is parsed as a partial config; `contracts` are appended and scalar fields in the including file win. Includes are resolved recursively with a depth limit of 8 and cycles are rejected. |
 
 Unknown top-level keys are rejected.
 
@@ -44,24 +47,150 @@ Unknown top-level keys are rejected.
 By default `/readyz` only reflects Horizon polling: if every webhook destination has been down for an
 extended period, `/readyz` stays green while alerts are silently dropped. Set
 `readiness_include_webhooks = true` to make readiness also depend on webhook delivery health. When
-enabled, `/readyz` reports unhealthy while any destination is in a persistent failure state (the same
-condition tracked internally as `webhook_unhealthy`).
+enabled, `/readyz` reports unhealthy while any destination is unhealthy: its last delivery failed
+after all retries. The next successful delivery to it clears the state. The setting is re-read on
+reload.
 
 The per-destination state is always exposed as a Prometheus gauge, regardless of this setting:
 
 ```
-txwatch_webhook_destination_unhealthy{contract="<label>",destination="<url>"} 0|1
+txwatch_webhook_destination_unhealthy{contract="<label>",destination="<index>"} 0|1
+```
+
+`1` means the destination's last delivery failed after all retries; `0` means it succeeded. `contract`
+is the contract label and `destination` is the destination's index in the contract's list (the
+`webhook_url` shorthand first, then each `[[contracts.webhooks]]` entry), never its URL. When a reload
+shortens the list, the series of the removed indexes are deleted. Use this metric to alert on
+failing receivers even when `readiness_include_webhooks` is left at its default.
+txwatch_webhook_destination_unhealthy{contract="<label>",destination="<url-or-name>"} 0|1
 ```
 
 `1` means the destination is currently considered unhealthy (repeated delivery failures); `0` means it
 is healthy. `contract` is the contract label and `destination` is the destination URL (with any
-credentials redacted). Use this metric to alert on failing receivers even when
+credentials redacted) for inline destinations, or the destination name for destinations referenced from
+`[destinations.<name>]`. Use this metric to alert on failing receivers even when
 `readiness_include_webhooks` is left at its default.
 | `cooldown_summary`            | bool            | no       | `false` | When `true`, the periodic summary line includes, per contract, the rules currently in cooldown and the seconds remaining. Has no effect when `summary_interval_seconds = 0`. |
+| `readiness_include_webhooks`  | bool            | no       | `false` | When `true`, `/readyz` also reports not ready while any webhook destination's last delivery failed after all retries. See [Readiness and webhook health](#readiness-and-webhook-health). |
 | `readiness_policy`            | string          | no       | `"any"` | How `txwatch watch` decides it is ready for its readiness probe: `"any"` (ready as soon as the process is up), `"first_poll"` (ready after every contract has completed one poll cycle) or `"all_healthy"` (ready only when no contract is in a failing streak). |
 | `include`                     | array of strings | no      | unset   | Paths of additional TOML files to merge into this configuration, relative to the including file. Each file is parsed as a partial config; `contracts` are appended and scalar fields in the including file win. Includes are resolved recursively with a depth limit of 8 and cycles are rejected. |
+| `heartbeat_url`               | string          | no       | unset   | URL of a dead-man's-switch service (Healthchecks.io, Better Stack, …) that TxWatch pings while it is healthy. Supports [environment interpolation](#environment-variable-interpolation). See [Heartbeat](#heartbeat). |
+| `heartbeat_interval_seconds`  | u64             | no       | `60`    | How often to send a heartbeat ping (seconds). Must be ≥ 5 and ≤ 3600. Only used when `heartbeat_url` is set. |
 
 Unknown top-level keys are rejected.
+
+### Heartbeat
+
+If the host, the network or TxWatch itself fails, the result is silence, which looks the same as "no alerts".
+A dead-man's-switch service flips that around: it expects a ping on a schedule and alerts you when the pings
+stop. Set `heartbeat_url` to the ping URL your service gives you and TxWatch sends a `GET` request to it every
+`heartbeat_interval_seconds` (default `60`).
+
+- A ping is sent **only while the enabled contracts are polling successfully**. If every enabled contract is
+  failing (or none is enabled), pings stop, so the dead-man's-switch fires — the same signal you would get if
+  TxWatch had crashed.
+- A failed ping (non-2xx response, timeout or connection error) is logged as a warning and counted, but never
+  affects polling: contracts keep being polled and alerts keep being delivered.
+- The ping URL is never logged in full; credentials embedded in it are redacted.
+
+Healthchecks.io example (the ping URL is shown in the check's "Integrations" tab):
+
+```toml
+heartbeat_url              = "https://hc-ping.com/00000000-0000-0000-0000-000000000000"
+heartbeat_interval_seconds = 60   # set the check's period to 60s and grace to ~2x this
+```
+
+Better Stack (Logtail) example (create a Heartbeat monitor and copy its URL):
+
+```toml
+heartbeat_url              = "https://uptime.betterstack.com/api/v1/heartbeat/abc123def456"
+heartbeat_interval_seconds = 60
+```
+
+Keep the service's expected period and grace time comfortably larger than `heartbeat_interval_seconds` so a
+single slow or failed ping does not page you.
+| `destinations`                | table of tables | no       | unset   | Named webhook destinations (`[destinations.<name>]`), defined once and referenced by contracts and rules. See [Named destinations](#named-destinations). |
+
+Unknown top-level keys are rejected.
+
+### Path resolution
+
+Relative `cursor_file` and `state_file` paths resolve against the directory of the config file that declares
+them, exactly like `template_file`, certificates and `include` patterns — not against the process's working
+directory. Starting TxWatch from a different directory therefore keeps using the same state file instead of
+creating a second, empty one. Absolute paths are used as is.
+
+If a file exists at the old location (the same relative path resolved against the working directory) and the
+resolved path does not exist, TxWatch logs a warning naming both paths so the stale file can be moved.
+
+### Contract defaults
+
+The optional `[defaults]` table sets contract-level fields once for every `[[contracts]]` entry. Any field
+accepted by a `[[contracts]]` entry may appear in `[defaults]`; a contract's own value always wins.
+
+```toml
+[defaults]
+network     = "testnet"
+webhook_url = "https://hooks.example.com/txwatch"
+webhook_format = "slack"
+### Named destinations
+
+A destination that is shared by several contracts — a Slack channel with custom headers and filters, say — can
+be defined once at the top level and referenced by name instead of being copied into every contract:
+
+```toml
+[destinations.slack_ops]
+url          = "https://hooks.slack.com/services/T000/B000/XXXX"
+format       = "slack"
+headers      = { "Authorization" = "Bearer ${SLACK_TOKEN}" }
+min_severity = "warning"
+
+[destinations.pagerduty]
+url         = "https://events.pagerduty.com/v2/enqueue"
+format      = "pagerduty"
+routing_key = "${PAGERDUTY_ROUTING_KEY}"
+
+[[contracts]]
+label       = "Treasury"
+contract_id = "CAAA..."
+  [[contracts.rules]]
+  type = "TransactionFailed"
+```
+
+List-valued fields (`rules`, `webhooks`) are **replaced**, not appended: a contract that sets `rules` uses
+only its own rules, and one that omits `rules` inherits the defaults' rules. The same applies to `webhooks`.
+Scalar fields are inherited when the contract does not set them. Defaults are applied after `include` files
+are merged, so they apply to contracts from included files as well; a `[defaults]` block in an included file
+is merged like any other scalar field (the including file wins).
+
+`txwatch validate` prints each contract's effective values after defaults are applied.
+network     = "mainnet"
+destinations = ["slack_ops", "pagerduty"]
+
+  [[contracts.rules]]
+  type         = "AdminFunctionCalled"
+  function_names = ["upgrade", "set_admin"]
+  destinations = ["pagerduty"]   # this rule only pages PagerDuty
+```
+
+Each `[destinations.<name>]` table accepts the same fields as a `[[contracts.webhooks]]` entry (`url`,
+`secret`, `format`, `headers`, `routing_key`, `template`/`template_file`, `content_type`, `client_cert`,
+`client_key`, `ca_cert`, `min_severity`, `rule_types`). Names must be non-empty, must not contain whitespace
+or control characters, and are matched case-sensitively. Unknown keys inside a destination table are rejected.
+
+A contract references destinations with `destinations = ["<name>", ...]`; a rule references them with the same
+field. A rule's `destinations` list replaces the contract's list for that rule, so a rule can narrow delivery to
+a subset of the contract's destinations. The `webhook_url` shorthand and inline `[[contracts.webhooks]]` entries
+continue to work and are delivered alongside any referenced destinations.
+
+Rule-level `webhook_url` and `webhook_secret` still override the URL and secret of every destination the rule
+delivers to, including named ones; the destination's other settings (format, headers, filters, TLS) are kept.
+
+Validation reports every reference to a name that is not defined under `[destinations]`, and every defined
+destination that no contract or rule references (an unused destination is a warning, not an error). The
+destination name is used as the `destination` label in metrics such as
+`txwatch_webhook_destination_unhealthy{contract="<label>",destination="<name>"}`; inline destinations keep
+using their URL as the label.
 
 ### State file
 
@@ -152,28 +281,54 @@ Each entry defines one watched Soroban contract. At least one entry is required.
 | `contract_id`    | string          | yes      | Stellar contract StrKey (`C…`, 56 characters). The address is fully decoded: characters outside `A–Z2–7` (lowercase, `0`, `1`, `8`, `9`), a non-contract version byte (e.g. a `G…` account) and a bad checksum are each reported as a distinct error. |
 | `network`        | string or table | yes      | `mainnet`, `testnet`, `futurenet`, or a custom network table (see below). |
 | `rules`          | array of tables | yes      | The `[[contracts.rules]]` entries (see below). At least one is required. |
-| `label`          | string          | yes      | Human-readable name shown in logs and alert payloads. Surrounding whitespace is trimmed. Must not be blank, contain control characters (newlines, ANSI escapes, …) or exceed 128 characters; must be unique across contracts, ignoring case. |
-| `contract_id`    | string          | yes      | Stellar contract StrKey (`C…`, 56 characters). The address is fully decoded: characters outside `A–Z2–7` (lowercase, `0`, `1`, `8`, `9`), a non-contract version byte (e.g. a `G…` account) and a bad checksum are each reported as a distinct error. |
-| `network`        | string or table | yes      | `mainnet`, `testnet`, `futurenet`, or a custom network table (see below). |
-| `rules`          | array of tables | yes      | The `[[contracts.rules]]` entries (see below). At least one is required. |
 | `enabled`        | bool            | no       | Default `true`. Set `false` to pause monitoring this contract without removing it. Shown as `(disabled)` in `txwatch validate`. |
 | `webhook_url`    | string          | see below | `http://` or `https://` URL with a host that receives alerts. Shorthand for one destination, described by the `webhook_*` fields below. Required unless `webhooks` has at least one entry. Supports [environment interpolation](#environment-variable-interpolation). |
 | `poll_interval_seconds` | u64      | no       | Polls this contract at its own interval instead of the top-level `poll_interval_seconds`. Same bounds (5–3600). Contracts are scheduled independently; `txwatch validate` prints each contract's effective interval. |
-| `webhook_secret` | string          | no       | When set, every webhook POST carries `X-TxWatch-Signature: sha256=<hex HMAC-SHA256 of the body>` **and** the raw secret in `X-TxWatch-Secret`. Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`); an unset variable is a startup error. |
+| `webhook_secret` | string          | no       | When set, every webhook POST carries `X-TxWatch-Signature: sha256=<hex HMAC-SHA256 of the body>` **and** the raw secret in `X-TxWatch-Secret`. Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`); an unset variable is a startup error. Mutually exclusive with `webhook_secret_file`. |
+| `webhook_secret_file` | string (path) | no       | Path to a file holding the webhook secret, read at config load and again on `SIGHUP` reload. One trailing newline is trimmed; an empty file is rejected. Relative paths resolve against the config file's directory. File contents are never printed in errors. Mutually exclusive with `webhook_secret`. |
 | `webhook_format` | string          | no       | Body shape for `webhook_url`: `txwatch` (default), `slack`, `discord`, `pagerduty`, `teams` or `template`. See [Webhook formats](#webhook-formats). |
+| `webhook_secret` | string          | no       | When set, every webhook POST carries `X-TxWatch-Signature: sha256=<hex HMAC-SHA256 of the body>` **and** the raw secret in `X-TxWatch-Secret`. Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`); an unset variable is a startup error. |
+| `webhook_format` | string          | no       | Body shape for `webhook_url`: `txwatch` (default), `slack`, `discord`, `pagerduty`, `teams` or `template`. See [Webhook formats](#webhook-formats). `webhook_format = "template"` requires `webhook_template` or `webhook_template_file`. |
 | `webhook_headers` | table          | no       | Extra HTTP headers for `webhook_url`, e.g. `{ "Authorization" = "Bearer ${TOKEN}" }`. See [Custom headers](#custom-headers). |
 | `webhook_routing_key` | string     | no       | PagerDuty integration key; required when `webhook_format = "pagerduty"`, rejected otherwise. Supports interpolation. |
+| `webhook_template` | string       | no       | Inline body template used when `webhook_format = "template"`. Mutually exclusive with `webhook_template_file`. See [Body templates](#body-templates). |
+| `webhook_template_file` | string  | no       | Path to a body template file read at config load, used when `webhook_format = "template"`. Mutually exclusive with `webhook_template`. |
+| `webhook_routing_key` | string     | no       | PagerDuty integration key; required when `webhook_format = "pagerduty"`, rejected otherwise. Supports interpolation. Mutually exclusive with `webhook_routing_key_file`. |
+| `webhook_routing_key_file` | string (path) | no   | Path to a file holding the PagerDuty routing key, read at config load and again on `SIGHUP` reload. One trailing newline is trimmed; an empty file is rejected. Relative paths resolve against the config file's directory. File contents are never printed in errors. Mutually exclusive with `webhook_routing_key`. |
 | `webhooks`       | array of tables | no       | Additional destinations (`[[contracts.webhooks]]`), each with `url`, optional `secret`, `format`, `headers` and `routing_key` (same meaning as the `webhook_*` fields), plus `min_severity`, `rule_types`, `template`/`template_file`, `content_type` (only with `format = "template"`) and `client_cert`/`client_key`/`ca_cert`. See [Multiple destinations](#multiple-destinations). |
+| `destinations`   | array of strings | no      | Names of top-level `[destinations.<name>]` tables to deliver this contract's alerts to. See [Named destinations](#named-destinations). |
 | `webhook_url`    | string          | yes      | `http://` or `https://` URL with a host that receives the alert JSON. Supports [environment interpolation](#environment-variable-interpolation). |
 | `poll_interval_seconds` | u64      | no       | Polls this contract at its own interval instead of the top-level `poll_interval_seconds`. Same bounds (5–3600). Contracts are scheduled independently; `txwatch validate` prints each contract's effective interval. |
 | `webhook_template` | string       | no       | Inline body template used when `webhook_format = "template"`. Mutually exclusive with `webhook_template_file`. See [Body templates](#body-templates). |
-| `webhook_template_file` | string  | no       | Path to a body template file read at config load, used when `webhook_format = "template"`. Mutually exclusive with `webhook_template`. |
-| `webhooks`       | array of tables | no       | Additional destinations (`[[contracts.webhooks]]`), each with `url`, optional `secret`, `format`, `headers` and `routing_key` (same meaning as the `webhook_*` fields), plus `min_severity`, `rule_types`, `template`/`template_file` and `client_cert`/`client_key`/`ca_cert`. See [Multiple destinations](#multiple-destinations). |
+| `webhook_template_file` | string  | no       | Path to a body template file read at config load, used when `webhook_format = "template"`. Mutually exclusive with `webhook_template`. Supports interpolation. |
+| `webhooks`       | array of tables | no       | Additional destinations (`[[contracts.webhooks]]`), each with `url`, optional `secret`, `format`, `headers` and `routing_key` (same meaning as the `webhook_*` fields), plus `min_severity`, `rule_types`, `template`/`template_file`, `content_type` (only with `format = "template"`) and `client_cert`/`client_key`/`ca_cert`. See [Multiple destinations](#multiple-destinations). |
 | `soroban_rpc_url` | string         | no       | Soroban RPC endpoint used to fetch contract events for `EventEmitted` rules. Defaults to `https://soroban-testnet.stellar.org` (testnet), `https://rpc-futurenet.stellar.org` (futurenet) or the custom network's `rpc_url`. Mainnet has no default, so a mainnet contract with an `EventEmitted` rule must set it. |
 | `batch_alerts`   | bool            | no       | Default `false`. When `true`, all alerts from one poll cycle are sent as a single `{"alerts": [...]}` POST (at most 50 per request, larger bursts are split). Useful for digest receivers and rate-limited targets such as Slack. See [Batched payload](#batched-payload). |
 
 Unknown keys inside a `[[contracts]]` entry (or a `[[contracts.webhooks]]` entry) are rejected. The
 `webhook_*` fields other than `webhook_url` may only be set together with `webhook_url`.
+
+The `webhook_url` shorthand covers the common options only: `webhook_secret`, `webhook_format`,
+`webhook_headers`, `webhook_routing_key`, `webhook_template` and `webhook_template_file`. The
+per-destination filters (`min_severity`, `rule_types`), `content_type` and the mTLS fields
+(`client_cert`, `client_key`, `ca_cert`) exist only on `[[contracts.webhooks]]`. To use any of them,
+move the destination into a `[[contracts.webhooks]]` entry and drop `webhook_url` (and the other
+`webhook_*` fields) from the contract:
+
+```toml
+[[contracts]]
+label       = "Treasury"
+contract_id = "CAAA..."
+network     = "mainnet"
+
+  [[contracts.webhooks]]
+  url          = "https://internal.example.com/txwatch"
+  min_severity = "critical"
+  rule_types   = ["LargeTransfer", "AdminFunctionCalled"]
+```
+
+Setting a shorthand-only field on a `[[contracts.webhooks]]` entry (or a destination-only field on the
+contract) is rejected with an error that points at the other form.
 
 ### Multiple destinations
 
@@ -219,17 +374,19 @@ PagerDuty only for critical alerts while Slack gets everything:
 | Field          | Type             | Required | Description |
 |----------------|------------------|----------|-------------|
 | `url`          | string           | yes      | `http://` or `https://` URL with a host that receives alerts. Supports [environment interpolation](#environment-variable-interpolation). |
-| `secret`       | string           | no       | When set, every POST to this destination carries `X-TxWatch-Signature: sha256=<hex HMAC-SHA256 of the body>` and the raw secret in `X-TxWatch-Secret`. Supports interpolation. |
+| `secret`       | string           | no       | When set, every POST to this destination carries `X-TxWatch-Signature: sha256=<hex HMAC-SHA256 of the body>` and the raw secret in `X-TxWatch-Secret`. Supports interpolation. Mutually exclusive with `secret_file`. |
+| `secret_file`  | string (path)    | no       | Path to a file holding the destination's secret, read at config load and again on `SIGHUP` reload. One trailing newline is trimmed; an empty file is rejected. Relative paths resolve against the config file's directory. File contents are never printed in errors. Mutually exclusive with `secret`. |
 | `format`       | string           | no       | `txwatch` (default), `slack`, `discord`, `pagerduty`, `teams` or `template`. See [Webhook formats](#webhook-formats). |
 | `headers`      | table            | no       | Extra HTTP headers for this destination. See [Custom headers](#custom-headers). |
-| `routing_key`  | string           | no       | PagerDuty integration key; required when `format = "pagerduty"`, rejected otherwise. Supports interpolation. |
+| `routing_key`  | string           | no       | PagerDuty integration key; required when `format = "pagerduty"`, rejected otherwise. Supports interpolation. Mutually exclusive with `routing_key_file`. |
+| `routing_key_file` | string (path) | no       | Path to a file holding the PagerDuty routing key, read at config load and again on `SIGHUP` reload. One trailing newline is trimmed; an empty file is rejected. Relative paths resolve against the config file's directory. File contents are never printed in errors. Mutually exclusive with `routing_key`. |
 | `template`     | string           | no       | Inline body template used when `format = "template"`. Mutually exclusive with `template_file`. |
 | `template_file`| string (path)    | no       | Path to a body template file read at config load, used when `format = "template"`. Mutually exclusive with `template`. Supports interpolation. |
 | `client_cert`  | string (path)    | no       | PEM client certificate for mutual TLS. Must be set together with `client_key`; the URL must be `https`. Supports interpolation. |
 | `client_key`   | string (path)    | no       | PEM private key for mutual TLS. Must be set together with `client_cert`. Supports interpolation. |
 | `ca_cert`      | string (path)    | no       | PEM CA bundle used to verify the destination's certificate (private CA). Requires `client_cert`/`client_key`; the URL must be `https`. Supports interpolation. |
 | `min_severity` | string           | no       | `info`, `warning` or `critical`. Only alerts at or above this severity are delivered; alerts whose rule has no `severity` are skipped. |
-| `rule_types`   | array of strings | no       | Only alerts from these rule types (e.g. `["LargeTransfer", "AdminFunctionCalled"]`) are delivered. Empty or omitted delivers every rule type. |
+| `rule_types`   | array of strings | no       | Only alerts from these rule types (e.g. `["LargeTransfer", "AdminFunctionCalled"]`) are delivered. Empty or omitted delivers every rule type. Each entry must be a known rule type (`AnyTransaction`, `TransactionFailed`, `LargeTransfer`, `FunctionCalled`, `AdminFunctionCalled`, `HighFee`, `SourceAccount`, `All`, `Any`, `Not`, `Rate`, `Memo`, `EventEmitted`, `ContractUpgraded`, `NoActivity`); an unknown name is a validation error that suggests the closest valid one (e.g. `LargeTransfr` → `LargeTransfer`). |
 
 ```toml
   [[contracts.webhooks]]
@@ -240,6 +397,16 @@ PagerDuty only for critical alerts while Slack gets everything:
 ```
 
 `txwatch validate` shows each destination's filters.
+
+#### Undeliverable rules
+
+Alerts whose rule sets no `severity` are skipped by any destination with `min_severity`. During
+validation, each enabled rule is checked against each destination: when a rule can never be delivered
+by any destination — for example a contract whose only destination has `min_severity = "critical"`
+while its rules set no `severity` — a warning names the rule and the filter that excludes it. Warnings
+do not fail validation, but they are included in `txwatch validate --format json` so CI can surface
+them. Set a `severity` on the rule, lower the destination's `min_severity`, or add a destination that
+accepts the rule's severity.
 
 #### Mutual TLS
 
@@ -276,6 +443,31 @@ restrict it to the owner (e.g. `chmod 600`).
 | `slack`     | [Slack incoming webhook](https://api.slack.com/messaging/webhooks) | `text` fallback plus Block Kit `blocks`: rule, label and network; contract, transaction link, amount, fee, functions, source account, ledger, memo, severity, suppressed count, matched events and time; explorer, Horizon and alert ID. Texts and fields are truncated to Slack's Block Kit limits (3,000 / 2,000 characters, at most 10 fields) and link URLs are escaped. Recovery alerts use a `:white_check_mark: Resolved` headline. |
 | `discord`   | [Discord webhook](https://discord.com/developers/docs/resources/webhook) | `content` plus one embed (title = rule, linked to the explorer; fields for contract, transaction, amount, fee, functions, Horizon). Mentions are disabled, so a label can never ping `@everyone`. Red for `TransactionFailed` / `AdminFunctionCalled`, blue otherwise; green with a "✅ Resolved" title for recovery alerts. |
 | `pagerduty` | [PagerDuty Events API v2](https://developer.pagerduty.com/docs/events-api-v2/trigger-events/) (`https://events.pagerduty.com/v2/enqueue`) | A `trigger` event with the destination's `routing_key` and `dedup_key` = the alert's `alert_id`, so redelivering the same alert updates one incident instead of opening a new one. Severity: `error` for `TransactionFailed`, `critical` for `AdminFunctionCalled`, `warning` otherwise. `payload.summary` is truncated to PagerDuty's 1024-character limit (with a trailing `…`), and `source` and `custom_details` are capped in size. `payload.custom_details` carries the alert context: `alert_id`, `rule_type`, `severity`, `source_account`, `fee_account`, `memo`, `ledger`, `matched_events`, `suppressed_count`, `observed_count`, `resolved`, `enrichment_incomplete`, plus rule, label, network, transaction hash, links, amount, fee and function names; fields whose value is `null` are omitted. |
+| `email` | SMTP gateway | Emits plain-text and HTML body parts plus stable `Message-ID`/`References` values based on `alert_id`; set `smtp_host`, `email_to`, and optional credentials. `email_digest = true` lets a gateway aggregate batch deliveries. |
+| `alertmanager` | Prometheus Alertmanager (`/api/v2/alerts`) | Emits the v2 alert list with `label`, `network`, `rule_type` and `severity` labels. Recovery alerts set `endsAt` to their timestamp. |
+| `cloudevents` | CloudEvents 1.0 consumers | Wraps the complete TxWatch payload in a CloudEvents JSON envelope (`id = alert_id`, `source = contract_id`, `type = rule_type`). Batched alerts use the CloudEvents batch format (an array of envelopes). |
+
+For example, route TxWatch alerts by severity in Alertmanager:
+
+```yaml
+route:
+  receiver: txwatch-default
+  routes:
+    - matchers: [severity="critical"]
+      receiver: txwatch-critical
+receivers:
+  - name: txwatch-default
+    webhook_configs: [{url: http://example.invalid/notifications}]
+  - name: txwatch-critical
+    webhook_configs: [{url: http://example.invalid/pager}]
+```
+
+Queue sinks use the same `Sink` contract as webhook delivery. The optional
+`txwatch-notifier/nats` feature provides `NatsJetStreamSink` for a NATS HTTP
+gateway; it publishes JSON with `Nats-Msg-Id: <alert_id>`. Delivery is
+at-least-once, while JetStream's duplicate window makes retries for the same
+alert idempotent. Consumers should still deduplicate by `alert_id` outside
+that window.
 | `teams`     | [Microsoft Teams](https://learn.microsoft.com/microsoftteams/platform/webhooks-and-connectors/how-to/add-incoming-webhook) Incoming Webhook or Workflows "When a Teams webhook request is received" | A `message` with one [Adaptive Card](https://adaptivecards.io) (v1.4): a headline coloured by severity (green when resolved), a fact set with contract, transaction, the same details as Slack and time, plus *Explorer* and *Horizon* buttons. Batched delivery sends one card listing every alert. |
 | `template`  | Any HTTP endpoint | The destination's `template` (or the contents of `template_file`), rendered with [minijinja](https://docs.rs/minijinja). The request `Content-Type` is the destination's `content_type` (default `application/json`). See [Body templates](#body-templates). |
 
@@ -355,7 +547,9 @@ The exact bodies are pinned by snapshot tests in `crates/notifier/src/format.rs`
 
 `format = "template"` covers receivers without a built-in format (Opsgenie, Telegram, Mattermost,
 internal APIs). Set exactly one of `template` (inline) or `template_file` (a path read at config
-load). Templates are checked for syntax errors when the config is loaded, and are also rendered
+load). With the `webhook_url` shorthand, use `webhook_format = "template"` together with
+`webhook_template` or `webhook_template_file`; `content_type` is only available on
+`[[contracts.webhooks]]`. Templates are checked for syntax errors when the config is loaded, and are also rendered
 against a synthetic payload for every rule type, so a template that references a field which is
 absent for some alerts (e.g. `source_account` on a `NoActivity` alert) is reported at load time
 rather than failing at delivery.
@@ -368,9 +562,6 @@ fields that are omitted from a given payload are present as `null` when renderin
 can test them with `{% if source_account %}` or supply a fallback with `{{ severity | default("info") }}`.
 Referencing an unknown variable fails the delivery. The engine is sandboxed: templates cannot read
 files or make network requests.
-`amount_xlm`, `explorer_link`, `horizon_link`, `timestamp_iso`, `alert_id`, ...). Referencing an
-unknown variable fails the delivery. The engine is sandboxed: templates cannot read files or make
-network requests.
 
 The request's `Content-Type` is set by the optional `content_type` field, which is valid only with
 `format = "template"` (setting it on any other format is rejected). It defaults to
@@ -455,9 +646,12 @@ network = { horizon_url = "http://localhost:8000", passphrase = "Standalone Netw
 | `explorer_url` | no       | Explorer base URL; alert `explorer_link` becomes `<explorer_url>/tx/<hash>`. Without it, `explorer_link` is the transaction's Horizon URL. |
 | `passphrase`   | no       | Network passphrase, for reference. |
 | `rpc_url`      | no       | Soroban RPC URL used for `EventEmitted` rules (e.g. `http://localhost:8000/rpc` for quickstart). |
+| `name`         | no       | Optional network name reported in alert payloads, logs and metric labels instead of `"custom"`. Must be unique across the config and must not shadow a built-in network (`mainnet`, `testnet`, `futurenet`). |
 
-Alert payloads and logs report such contracts with `network = "custom"`. See `docker-compose.local.yml` and
-`config/local.toml` for a ready-made quickstart + TxWatch setup.
+Alert payloads and logs report such contracts with `network = "custom"` unless `name` is set, in which case
+`name` is used. The name is used in payloads, logs and metric labels only; cursor keys always use
+`<network>:<contract_id>` with the built-in or `custom` identifier so renaming a network does not orphan
+cursors. See `docker-compose.local.yml` and `config/local.toml` for a ready-made quickstart + TxWatch setup.
 
 ## `[[contracts.rules]]`
 
@@ -470,6 +664,10 @@ Every rule entry supports these optional fields:
 | `enabled`        | bool   | `true`  | Set `false` to silence a rule without removing it. Shown as `(disabled)` in `txwatch validate`. |
 | `webhook_url`    | string | unset   | Override the contract-level `webhook_url` for this rule only. |
 | `webhook_secret` | string | unset   | Override the contract-level `webhook_secret` for this rule only. |
+| `webhook_secret_file` | string (path) | unset | Override the contract-level `webhook_secret_file` for this rule only. |
+| `webhook_url`    | string | unset   | Override the URL of every destination this rule delivers to (including named destinations) for this rule only. |
+| `webhook_secret` | string | unset   | Override the secret of every destination this rule delivers to (including named destinations) for this rule only. |
+| `destinations`   | array of strings | unset | Names of top-level `[destinations.<name>]` tables to deliver this rule's alerts to, replacing the contract's `destinations` list for this rule. |
 | `severity`       | string | unset   | One of `info`, `warning`, `critical`. Included as `severity` in the alert payload when set. |
 | `cooldown_seconds` | u64  | unset   | Suppress further matches of this rule for this contract for this many seconds (0–604800) after an alert is sent. See below. |
 
@@ -629,9 +827,11 @@ Fires based on the transaction source account (the G-address that signed and sub
 | `accounts`     | [G-address]  | no       | Accounts the transaction source is matched against. |
 | `alert_unless` | [G-address]  | no       | Allowlist shorthand: sets `accounts` and `mode = "not_in"` in one field. |
 | `allow`        | [G-address]  | no       | *(Deprecated)* Legacy list; equivalent to `mode = "in"` with `accounts`. |
-| `deny`         | [G-address]  | no       | *(Deprecated)* Legacy list; equivalent to `mode = "not_in"` with `accounts`. |
+| `deny`         | [G-address]  | no       | *(Deprecated)* Legacy list; equivalent to `mode = "in"` with `accounts`. |
 
 At least one address must be provided in `accounts` (or the deprecated `allow`/`deny`). Each entry must be a valid 56-character Stellar G-address. When a transaction has no source account the rule never fires, so `mode = "not_in"` is safe for alerting on unknown callers.
+
+The legacy fields cannot be combined with the current ones: setting `accounts` together with any of `allow`, `deny` or `alert_unless` is rejected, and the error names the conflicting fields. Previously such a combination silently ignored the legacy list.
 
 ```toml
 # Alert when called by anyone except the known admin (allowlist use case)
@@ -646,7 +846,7 @@ type         = "SourceAccount"
 alert_unless = ["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWNA"]
 ```
 
-> **Migration Note:** The legacy `allow` and `deny` fields are deprecated. Both historically fired on list *membership*, which surprised users who expected `deny` to mean "alert unless listed". Use `mode = "in"` for a membership match and `mode = "not_in"` (or `alert_unless`) for an allowlist. The legacy fields continue to work.
+> **Migration Note:** The legacy `allow` and `deny` fields are deprecated. Both historically fired on list *membership*, which surprised users who expected `deny` to mean "alert unless listed". Replace `allow` with `mode = "in"` and `deny` with `mode = "in"` as well (both fire when the caller is in the list); use `mode = "not_in"` (or `alert_unless`) for an allowlist. The legacy fields continue to work, and a deprecation warning logs the exact replacement.
 
 The `source_account` field is included in the alert payload whenever a source account is present.
 
@@ -688,6 +888,8 @@ Fires when the nested rule does **not** match (logical NOT).
 type = "Not"
 [contracts.rules.rule]
 type = "TransactionFailed"
+```
+
 ### `Rate`
 Fires when the wrapped `rule` matches at least `count` times within a sliding `window_seconds` window
 for the contract. Unlike `cooldown_seconds`, which only suppresses alerts, `Rate` counts matches and
@@ -766,7 +968,9 @@ retention window (about 7 days on public endpoints) cannot be fetched, so this r
 | `bytes:deadbeef` | The bytes `de ad be ef` (hex) |
 
 `topics` optionally constrains the following topics positionally, using the same patterns; `"*"` matches any
-value. A bare word is a symbol, so a string topic must be written `string:…`.
+value. A bare word is a symbol, so a string topic must be written `string:…`. Soroban events carry at most
+four topics in total, and `topic` already occupies topic 0, so `topics` accepts at most three entries; more
+is rejected at validation time.
 
 `data` optionally constrains the event's decoded data. Each entry is a table with a JSON pointer into the data
 and a comparison:
@@ -774,14 +978,16 @@ and a comparison:
 | Field | Required | Description |
 |-------|----------|-------------|
 | `pointer` | yes | [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901) JSON pointer into the decoded data, e.g. `""` for the whole value, `/0` for the first element, `/amount` for a field. |
-| `eq`  | one of | Value must equal the given value. |
-| `gte` | one of | Value must be ≥ the given value. |
-| `lte` | one of | Value must be ≤ the given value. |
+| `op` | yes | Comparison operator: `eq` (equal), `gte` (greater than or equal) or `lte` (less than or equal). |
+| `value` | yes | The value to compare against. |
 
-Exactly one of `eq`, `gte` or `lte` must be set per entry. Values are TOML strings, integers or booleans;
-`i128`/`u128` numbers are compared as integers, so `gte = "1000000000"` works for a token amount. Pointers and
-comparison types are validated at load time: a malformed pointer, an unknown field, or a comparison that cannot
-apply to the value's type is a startup error.
+Exactly one comparison is performed per entry. Values are TOML strings, integers or booleans;
+`i128`/`u128` numbers are compared as integers, so `value = "1000000000"` with `op = "gte"` works for a token
+amount. Pointers and comparison types are validated at load time: a malformed pointer, an unknown field, or a
+comparison that cannot apply to the value's type is a startup error.
+
+For convenience, the older shorthand fields `eq`, `gte` and `lte` are still accepted as aliases for
+`op = "eq"`, `op = "gte"` and `op = "lte"` respectively; they are mutually exclusive with `op`/`value`.
 
 ```toml
 [[contracts.rules]]
@@ -792,11 +998,13 @@ topics = ["*", "GDESTINATION..."]   # optional: topic 1 = any, topic 2 = this ad
   # SEP-41 transfer: data is {"from": …, "to": …, "amount": …}
   [[contracts.rules.data]]
   pointer = "/amount"
-  gte     = "1000000000"            # at least 100 tokens (7 decimals)
+  op      = "gte"
+  value   = "1000000000"            # at least 100 tokens (7 decimals)
 
   [[contracts.rules.data]]
   pointer = "/to"
-  eq      = "GDESTINATION..."
+  op      = "eq"
+  value   = "GDESTINATION..."
 
 [[contracts.rules]]
 type  = "EventEmitted"
@@ -805,13 +1013,20 @@ topic = "admin_changed"
   # data is the new admin address itself
   [[contracts.rules.data]]
   pointer = ""
-  eq      = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
+  op      = "eq"
+  value   = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
 
 [[contracts.rules]]
 type   = "EventEmitted"
 topic  = "string:Transfer"
 topics = ["address:GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"]
 ```
+
+### `NoActivity`
+Fires when the watched contract has had no transactions for at least `minutes` minutes. Because the contract
+is only checked once per poll interval, a threshold shorter than two effective poll intervals can report
+silence that merely reflects the polling schedule; TxWatch logs a warning in that case. The effective
+interval is the contract's own `poll_interval_seconds` when set, otherwise the top-level value.
 
 ### `ContractUpgraded`
 Fires when the watched contract's executable changes, i.e. its WASM hash is replaced. This catches upgrades
@@ -829,7 +1044,6 @@ severity = "critical"
 ```json
 {
   "schema_version":      1,
-  "alert_id":            "a3f1bc20e94d77c1a3f1bc20e94d77c1",
   "alert_id":            "3f2b9c1d8e7a6b5c4d3e2f1a0b9c8d7e",
   "label":               "My Escrow Contract",
   "contract_id":         "CAAA...",
@@ -921,6 +1135,9 @@ in an `alerts` array:
 |------------|---------|--------------------------------------------------|
 | `RUST_LOG` | `info`  | Log level: `error`, `warn`, `info`, `debug`, `trace` |
 
+Logs are written to stderr; stdout holds only command output. If `RUST_LOG` cannot be parsed
+(for example `txwatch=verbos`), TxWatch logs a warning naming the bad value and uses `info`.
+
 ## `watch --once` concurrency
 
 `txwatch watch --once` polls contracts concurrently, bounded by the top-level `concurrency` setting (default
@@ -931,31 +1148,39 @@ in its own task.
 
 ### Environment variable interpolation
 
-Webhook secrets (`webhook_secret`, `webhooks[].secret`), header values (`webhook_headers`,
-`webhooks[].headers`) and PagerDuty routing keys (`webhook_routing_key`, `webhooks[].routing_key`)
-may reference environment variables anywhere in the value:
-
-| Syntax            | Result |
-|-------------------|--------|
-| `${VAR}`          | Value of `VAR`. An unset variable is a startup error that names the field (never its value). |
-| `${VAR:-default}` | Value of `VAR`, or `default` when `VAR` is unset or empty. |
-| `$${`             | A literal `${`. |
-
-For example `webhook_headers = { "Authorization" = "Bearer ${TOKEN}" }`. Variable names use letters,
-digits and `_` and must not start with a digit.
 These fields may reference environment variables anywhere in the value, so secrets
 such as webhook tokens stay out of the config file:
 
 - `webhook_url`, `webhook_secret`
 - `webhooks[].url`, `webhooks[].secret`
+- `webhook_headers`, `webhooks[].headers` (header values)
+- `webhook_routing_key`, `webhooks[].routing_key`
+- `webhook_template_file`, `webhooks[].template_file`
+- `webhooks[].client_cert`, `webhooks[].client_key`, `webhooks[].ca_cert`
 - rule-level `webhook_url`, `webhook_secret` (inside `All`, `Any`, `Not` nested entries)
 - `soroban_rpc_url`
 - custom network `horizon_url`, `explorer_url`, `passphrase`, `rpc_url`
+- `cursor_file`, `state_file`
+- `webhook_url`, `webhook_secret`, `webhook_secret_file`
+- `webhooks[].url`, `webhooks[].secret`, `webhooks[].secret_file`
+- `webhook_routing_key`, `webhook_routing_key_file`
+- `webhooks[].routing_key`, `webhooks[].routing_key_file`
+- rule-level `webhook_url`, `webhook_secret`, `webhook_secret_file` (inside `All`, `Any`, `Not` nested entries)
+- `soroban_rpc_url`
+- custom network `horizon_url`, `explorer_url`, `passphrase`, `rpc_url`
 - `cursor_file`
+- `heartbeat_url`
+- `cursor_file`, `state_file`
+
+Secrets may also be read from files with `webhook_secret_file`, `webhook_routing_key_file`,
+`webhooks[].secret_file` and `webhooks[].routing_key_file` (and the rule-level `webhook_secret_file`).
+Each file is read at config load and again on `SIGHUP` reload; one trailing newline is trimmed and an empty
+file is rejected. Relative paths resolve against the config file's directory. File contents are never
+included in error messages.
 
 | Syntax              | Result |
 |---------------------|--------|
-| `${VAR}`            | Value of `VAR`. An unset variable is a startup error naming the field. |
+| `${VAR}`            | Value of `VAR`. An unset variable is a startup error naming the field (never its value). |
 | `${VAR:-default}`   | Value of `VAR`, or `default` when `VAR` is unset or empty. |
 | `$${`               | A literal `${` (escape). |
 
@@ -980,6 +1205,9 @@ current `cursor` when a poll returns an empty page.
 
 ## Keeping these tables in sync
 
+The field tables above are maintained by hand. A test in `txwatch-config` checks that every documented
+top-level key is accepted by `AppConfig`, so a key that the parser rejects cannot be documented here.
+When you add or remove a top-level field, update the table above and the test together.
 The field tables above are generated from the descriptions in
 [`txwatch-config.schema.json`](txwatch-config.schema.json), so they cannot drift from the Rust model:
 
@@ -989,22 +1217,30 @@ cargo test -p txwatch-config --test docs_tables     # fails if the committed tab
 ```
 
 `gen-config-docs` walks the schema's `properties` (including `$defs` for `WatchedContract`,
-`WebhookDestination` and `RuleConfig`), reads each property's `description`, `type` and `default`, and
-rewrites the regions between the `<!-- BEGIN GENERATED: <table> -->` and `<!-- END GENERATED: <table> -->`
-markers in this document. The `docs_tables` test regenerates the tables in memory and compares them with
-the committed file, so a schema change without a regenerated document fails CI. Edit the schema (and the
-Rust doc comments it is derived from), then run `gen-config-docs`; do not edit the generated tables by hand.
+`WebhookDestination`, `RuleConfig`, `ContractDefaults` and `CustomNetwork`), reads each property's
+`description`, `type` and `default`, and rewrites the regions between the
+`<!-- BEGIN GENERATED: <table> -->` and `<!-- END GENERATED: <table> -->` markers in this document. The
+`docs_tables` test regenerates the tables in memory and compares them with the committed file, so a schema
+change without a regenerated document fails CI. Edit the schema (and the Rust doc comments it is derived
+from), then run `gen-config-docs`; do not edit the generated tables by hand.
 
 ## Full example
 
 ```toml
-poll_interval_seconds = 10
+poll_interval_seconds      = 10
+heartbeat_url              = "https://hc-ping.com/00000000-0000-0000-0000-000000000000"
+heartbeat_interval_seconds = 60
+
+[destinations.slack_ops]
+url    = "https://hooks.slack.com/services/T000/B000/XXXX"
+format = "slack"
 
 [[contracts]]
-label       = "My Escrow Contract"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
-network     = "testnet"
-webhook_url = "https://hooks.example.com/my-webhook"
+label        = "My Escrow Contract"
+contract_id  = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network      = "testnet"
+webhook_url  = "https://hooks.example.com/my-webhook"
+destinations = ["slack_ops"]
 
   [[contracts.rules]]
   type          = "LargeTransfer"

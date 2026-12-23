@@ -1,5 +1,12 @@
+mod commands;
+mod config_watch;
+mod helpers;
+mod init;
+mod validate;
+mod watch;
+
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::IsTerminal,
     path::{Path, PathBuf},
     time::Duration,
@@ -15,6 +22,22 @@ use txwatch_config::{AppConfig, WebhookDestination, WebhookFormat, WebhookHeader
 use txwatch_notifier::{
     build_client, destination_client, send_to_destination_simple, test_payload_with_network,
 };
+
+use config_watch::{
+    config_poll_interval, config_watch_use_polling, file_stamp, reload_config,
+    spawn_config_watcher, spawn_reload_on_sighup, start_notify_watcher, watched_config_files,
+    DEFAULT_CONFIG_POLL_INTERVAL,
+};
+use helpers::{
+    check_horizon_contract, check_passed, check_webhook, config_summary_json,
+    contract_instance_ledger_key, cursors_state_lock, describe_destination,
+    describe_webhook_check, destination_summary_json, find_contract_by_label,
+    ledger_to_toid_paging_token, load_config, parse_headers, parse_horizon_url,
+    parse_webhook_format, poll_base_url, prune_cursors, required_config, spawn_signal_handlers,
+    strkey_to_raw, validate_tx_hash, warn_empty_include_globs, webhook_format_names, HorizonCheck,
+    WebhookCheck,
+};
+use init::{parse_rule_preset, prompt, render_init_config, value_or_prompt, write_config_file};
 
 // ── CLI definition ────────────────────────────────────────────────────────────
 
@@ -86,9 +109,8 @@ enum WebhookCheckMode {
 /// are the names Stellar Expert uses for mainnet.
 #[derive(Clone, Copy, ValueEnum)]
 enum NetworkArg {
-    Mainnet,
     #[value(alias = "public", alias = "pubnet")]
-    MainnetAlias,
+    Mainnet,
     Testnet,
     Futurenet,
 }
@@ -96,7 +118,7 @@ enum NetworkArg {
 impl NetworkArg {
     fn to_network(self) -> txwatch_config::Network {
         match self {
-            NetworkArg::Mainnet | NetworkArg::MainnetAlias => txwatch_config::Network::Mainnet,
+            NetworkArg::Mainnet => txwatch_config::Network::Mainnet,
             NetworkArg::Testnet => txwatch_config::Network::Testnet,
             NetworkArg::Futurenet => txwatch_config::Network::Futurenet,
         }
@@ -162,6 +184,11 @@ enum Command {
         /// are also passed.
         #[arg(long, value_enum, default_value = "text")]
         format: OutputFormat,
+
+        /// Treat mTLS key permission warnings (e.g. a group-readable key) as
+        /// validation errors instead of warnings
+        #[arg(long)]
+        strict_key_permissions: bool,
     },
 
     /// Send a test webhook payload to a URL and exit
@@ -278,6 +305,16 @@ enum Command {
         #[arg(long, default_value = "txwatch.toml")]
         output: PathBuf,
 
+        /// File that saves each contract's position so a restart resumes where
+        /// it stopped. Default: `<output name>-cursors.json` next to the config
+        #[arg(long, value_name = "PATH", conflicts_with = "no_cursor_file")]
+        cursor_file: Option<PathBuf>,
+
+        /// Leave `cursor_file` out: every start begins at the newest
+        /// transaction and skips whatever happened while TxWatch was down
+        #[arg(long)]
+        no_cursor_file: bool,
+
         /// Overwrite the output file if it already exists
         #[arg(long)]
         force: bool,
@@ -309,6 +346,30 @@ enum Command {
         force: bool,
     },
 
+    /// Count what a contract's rules would have produced over a ledger range
+    ///
+    /// Runs every rule against the contract's transactions in ledgers
+    /// --from..=--to, measuring cooldowns, Rate windows and NoActivity quiet
+    /// periods in ledger time, and prints matches, alerts and suppressed
+    /// matches per rule. Never sends a webhook.
+    Backtest {
+        /// Label of the configured contract whose rules to evaluate
+        #[arg(long)]
+        contract: String,
+
+        /// First ledger of the range (inclusive)
+        #[arg(long, value_name = "LEDGER")]
+        from: u32,
+
+        /// Last ledger of the range (inclusive)
+        #[arg(long, value_name = "LEDGER")]
+        to: u32,
+
+        /// Output format: a table, or one JSON object on stdout
+        #[arg(long, value_enum, default_value = "text")]
+        format: OutputFormat,
+    },
+
     /// Inspect, set, or reset saved poll cursors
     Cursors {
         #[command(subcommand)]
@@ -328,6 +389,29 @@ enum Command {
         /// Only report what would be removed, without writing the cursor file
         #[arg(long)]
         dry_run: bool,
+
+        /// Proceed even if another TxWatch instance holds the state lock.
+        /// Edits made while `watch` is running may be overwritten by it.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Show each contract's cursor, ledger, last poll, open incidents and
+    /// active cooldowns from the state file
+    ///
+    /// Reads the state file without taking the lock, so it works while
+    /// `txwatch watch` is running. Exits 1 when any enabled contract is stale:
+    /// never polled, or not polled successfully within --stale-after.
+    Status {
+        /// Output format: a table, or one JSON object on stdout
+        #[arg(long, value_enum, default_value = "text")]
+        format: OutputFormat,
+
+        /// Seconds since the last successful poll after which a contract is
+        /// stale. Default: 2 × its poll interval + 60 (the state file records
+        /// poll times at most once a minute)
+        #[arg(long, value_name = "SECONDS")]
+        stale_after: Option<u64>,
     },
 }
 
@@ -367,9 +451,10 @@ async fn main() -> Result<()> {
             format: OutputFormat::Json,
             check_webhooks,
             check_horizon,
+            strict_key_permissions,
         } => {
-            let cfg = match AppConfig::from_file(&required_config(&cli.config)?) {
-                Ok(cfg) => cfg,
+            let (cfg, warnings) = match load_config_with_warnings(&cli, strict_key_permissions) {
+                Ok(result) => result,
                 Err(e) => {
                     let error = serde_json::json!({ "valid": false, "error": format!("{:#}", e) });
                     println!("{}", serde_json::to_string_pretty(&error)?);
@@ -377,6 +462,11 @@ async fn main() -> Result<()> {
                 }
             };
             let mut summary = config_summary_json(&cfg);
+            if !warnings.is_empty() {
+                summary["warnings"] = serde_json::Value::from(warnings.clone());
+            }
+            // #598: surface rules that no destination will ever deliver.
+            summary["undeliverable_rules"] = serde_json::Value::from(undeliverable_rule_findings_json(&cfg));
             // #474: run every requested check, then print once and set the exit
             // code, so a failing webhook check never suppresses horizon results.
             let mut any_failed = false;
@@ -482,12 +572,23 @@ async fn main() -> Result<()> {
         Command::Validate {
             check_webhooks,
             check_horizon,
+            strict_key_permissions,
             ..
         } => {
-            let cfg = load_config(&cli)?;
+            let (cfg, warnings) = load_config_with_warnings(&cli, strict_key_permissions)?;
             println!("Config is valid.");
+            for warning in &warnings {
+                println!("  warning: {}", warning);
+            }
             println!("  poll_interval_seconds : {}", cfg.poll_interval_seconds);
             println!("  contracts             : {}", cfg.contracts.len());
+            // #603: state and cursor files resolve relative to the config file.
+            if let Some(state) = cfg.state_file.as_deref() {
+                println!("  state_file            : {}", state);
+            }
+            if let Some(cursor) = cfg.cursor_file.as_deref() {
+                println!("  cursor_file           : {}", cursor);
+            }
             // #410: report how many files each include pattern matched.
             if !cfg.include_matches.is_empty() {
                 println!("  includes              :");
@@ -504,8 +605,19 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+            if !cfg.destinations.is_empty() {
+                println!("  named destinations    : {}", cfg.destinations.len());
+                for (name, destination) in &cfg.destinations {
+                    println!(
+                        "    - {}: {}",
+                        name,
+                        describe_destination(destination)
+                    );
+                }
+            }
             println!();
             for c in &cfg.contracts {
+                // #604: custom networks report their configured name.
                 println!(
                     "  [{network}] {label}{disabled}",
                     network = c.network.display_name(),
@@ -517,6 +629,12 @@ async fn main() -> Result<()> {
                 println!("    webhooks     : {}", destinations.len());
                 for destination in &destinations {
                     println!("      - {}", describe_destination(destination));
+                }
+                if !c.destination_names.is_empty() {
+                    println!(
+                        "    destination refs : {}",
+                        c.destination_names.join(", ")
+                    );
                 }
                 println!(
                     "    interval     : {}s{}",
@@ -537,6 +655,19 @@ async fn main() -> Result<()> {
                         println!("    explorer     : {}/contract/{}", explorer, c.contract_id)
                     }
                     None => println!("    explorer     : none"),
+                }
+            }
+
+            // #598: warn about rules that no destination will ever deliver.
+            let undeliverable = undeliverable_rule_findings(&cfg);
+            if !undeliverable.is_empty() {
+                println!();
+                println!("Warnings:");
+                for finding in &undeliverable {
+                    println!(
+                        "  [{}] rule '{}' will never be delivered: {}",
+                        finding.contract, finding.rule, finding.reason
+                    );
                 }
             }
 
@@ -724,6 +855,8 @@ async fn main() -> Result<()> {
             ref label,
             ref rules,
             ref output,
+            ref cursor_file,
+            no_cursor_file,
             force,
             non_interactive,
         } => {
@@ -804,6 +937,13 @@ async fn main() -> Result<()> {
                 }
             };
 
+            // #636: persist the position by default so a restart does not skip
+            // what happened while the process was down.
+            let cursor_file = (!no_cursor_file).then(|| {
+                cursor_file
+                    .clone()
+                    .unwrap_or_else(|| default_init_cursor_file(output))
+            });
             let raw = render_init_config(
                 &contract_id,
                 &network,
@@ -811,6 +951,7 @@ async fn main() -> Result<()> {
                 &webhook_url,
                 &label,
                 rules,
+                cursor_file.as_deref(),
             )?;
 
             // Validate with the config crate before touching the filesystem.
@@ -892,36 +1033,24 @@ async fn main() -> Result<()> {
 
         Command::Cursors { ref action, force } => {
             let cfg = load_config(&cli)?;
-            let cursor_file = cfg.cursor_file.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("cursor_file is not set in the config; no cursors to manage")
+            let state_path = cfg.state_path().ok_or_else(|| {
+                anyhow::anyhow!("state_file (or cursor_file) is not set in the config; no cursors to manage")
             })?;
             // #442: check by trying to take the same lock `watch` holds, not by
             // whether the lock file exists. The OS releases the lock when its
             // owner dies, so a file left behind by a crash never blocks this.
             // Holding the lock for the edit also stops `watch` starting midway.
             let _state_lock = cursors_state_lock(cfg.state_path(), force)?;
-            let cursor_path = std::path::Path::new(cursor_file);
-            let mut cursors: std::collections::BTreeMap<String, String> = if cursor_path.exists() {
-                let raw = fs::read_to_string(cursor_path)
-                    .with_context(|| format!("failed to read cursor file '{}'", cursor_file))?;
-                if raw.trim().is_empty() {
-                    std::collections::BTreeMap::new()
-                } else {
-                    serde_json::from_str(&raw)
-                        .with_context(|| format!("failed to parse cursor file '{}'", cursor_file))?
-                }
-            } else {
-                std::collections::BTreeMap::new()
-            };
+            let mut state = txwatch_poller::load_state(&cfg);
             match action {
                 CursorsAction::Show => {
-                    if cursors.is_empty() {
-                        println!("No saved cursors in '{}'.", cursor_file);
+                    if state.cursors.is_empty() {
+                        println!("No saved cursors in '{}'.", state_path);
                     } else {
-                        println!("Saved cursors in '{}':", cursor_file);
+                        println!("Saved cursors in '{}':", state_path);
                         for contract in &cfg.contracts {
                             let key = txwatch_config::cursor_key(&contract.network, &contract.contract_id);
-                            let token = cursors.get(&key).map(String::as_str).unwrap_or("now (default)");
+                            let token = state.cursors.get(&key).map(String::as_str).unwrap_or("now (default)");
                             println!("  [{network}] {label}", network = contract.network.display_name(), label = contract.label);
                             println!("    key   : {}", key);
                             println!("    cursor: {}", token);
@@ -930,11 +1059,11 @@ async fn main() -> Result<()> {
                         let configured_keys: std::collections::HashSet<String> = cfg.contracts.iter()
                             .map(|c| txwatch_config::cursor_key(&c.network, &c.contract_id))
                             .collect();
-                        let stale: Vec<_> = cursors.keys().filter(|k| !configured_keys.contains(*k)).collect();
+                        let stale: Vec<_> = state.cursors.keys().filter(|k| !configured_keys.contains(*k)).collect();
                         if !stale.is_empty() {
                             println!("  Stale entries (not in current config):");
                             for key in stale {
-                                println!("    {} = {}", key, cursors[key]);
+                                println!("    {} = {}", key, state.cursors[key]);
                             }
                         }
                     }
@@ -949,7 +1078,7 @@ async fn main() -> Result<()> {
                     } else if let Some(ledger_seq) = ledger {
                         // Convert ledger sequence to a Horizon TOID paging token: ledger << 32.
                         let client = build_client().context("failed to build HTTP client")?;
-                        let horizon_base = contract.network.horizon_base_url();
+                        let horizon_base = poll_base_url(contract);
                         let root_url = format!("{}/", horizon_base.trim_end_matches('/'));
                         let root: serde_json::Value = client
                             .get(&root_url)
@@ -979,13 +1108,8 @@ async fn main() -> Result<()> {
                     } else {
                         return Err(anyhow::anyhow!("--cursor or --ledger is required"));
                     };
-                    cursors.insert(key.clone(), new_cursor.clone());
-                    let serialized = serde_json::to_string_pretty(&cursors)?;
-                    let tmp = cursor_path.with_extension("tmp");
-                    fs::write(&tmp, serialized)
-                        .with_context(|| format!("failed to write '{}'", tmp.display()))?;
-                    fs::rename(&tmp, cursor_path)
-                        .with_context(|| format!("failed to replace '{}'", cursor_file))?;
+                    state.cursors.insert(key.clone(), new_cursor.clone());
+                    txwatch_poller::save_state(&cfg, &state)?;
                     println!("Updated cursor for '{}' (key: {}) to: {}", contract_label, key, new_cursor);
                 }
                 CursorsAction::Reset { contract: contract_label } => {
@@ -994,35 +1118,37 @@ async fn main() -> Result<()> {
                             .find(|c| c.label == *label)
                             .ok_or_else(|| anyhow::anyhow!("configured contract '{}' not found", label))?;
                         let key = txwatch_config::cursor_key(&contract.network, &contract.contract_id);
-                        cursors.remove(&key);
+                        state.cursors.remove(&key);
                         println!("Reset cursor for '{}' to 'now'.", label);
                     } else {
                         let configured_keys: std::collections::HashSet<String> = cfg.contracts.iter()
                             .map(|c| txwatch_config::cursor_key(&c.network, &c.contract_id))
                             .collect();
                         for key in &configured_keys {
-                            cursors.remove(key);
+                            state.cursors.remove(key);
                         }
                         println!("Reset all {} contract cursor(s) to 'now'.", configured_keys.len());
                     }
-                    let serialized = serde_json::to_string_pretty(&cursors)?;
-                    let tmp = cursor_path.with_extension("tmp");
-                    fs::write(&tmp, serialized)
-                        .with_context(|| format!("failed to write '{}'", tmp.display()))?;
-                    fs::rename(&tmp, cursor_path)
-                        .with_context(|| format!("failed to replace '{}'", cursor_file))?;
+                    txwatch_poller::save_state(&cfg, &state)?;
                 }
             }
         }
 
-        Command::PruneCursors { dry_run } => {
+        Command::PruneCursors { dry_run, force } => {
             let cfg = load_config(&cli)?;
-            let Some(cursor_file) = &cfg.cursor_file else {
-                anyhow::bail!("no cursor_file configured in txwatch config");
+            let Some(state_path) = cfg.state_path() else {
+                anyhow::bail!("no state_file or cursor_file configured in txwatch config");
             };
-            let removed = prune_cursors(cursor_file, &cfg, dry_run)?;
+            // A dry run is read-only and can inspect state while watch runs.
+            // Mutating prune operations take the same state lock as cursors.
+            let _state_lock = if dry_run {
+                None
+            } else {
+                cursors_state_lock(Some(state_path), force)?
+            };
+            let removed = prune_cursors(state_path, &cfg, dry_run)?;
             if removed.is_empty() {
-                println!("No stale cursor entries found in '{}'.", cursor_file);
+                println!("No stale cursor entries found in '{}'.", state_path);
             } else {
                 let verb = if dry_run { "Would remove" } else { "Removed" };
                 println!(
@@ -1030,11 +1156,66 @@ async fn main() -> Result<()> {
                     verb,
                     removed.len(),
                     if removed.len() == 1 { "y" } else { "ies" },
-                    cursor_file
+                    state_path
                 );
                 for key in &removed {
                     println!("  - {}", key);
                 }
+            }
+        }
+
+        Command::Backtest {
+            ref contract,
+            from,
+            to,
+            format,
+        } => {
+            let cfg = load_config(&cli)?;
+            let contract = find_contract_by_label(&cfg, contract)?;
+            let client = build_client().context("failed to build HTTP client")?;
+            // #637: evaluation only; this path never reaches the notifier.
+            let report = txwatch_poller::backtest(&client, &contract, from, to).await?;
+            match format {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                OutputFormat::Text => print_backtest(&report),
+        Command::Status {
+            format,
+            stale_after,
+        } => {
+            let cfg = load_config(&cli)?;
+            let Some(state_path) = cfg.state_path().map(str::to_owned) else {
+                bail!("txwatch status reads the state file: set state_file (or cursor_file) in the config");
+            };
+            let state_exists = Path::new(&state_path).exists();
+            // Read-only, no lock: the writer replaces the file atomically.
+            let doc = txwatch_poller::load_state(&cfg);
+            let now = chrono::Utc::now();
+            let statuses = contract_statuses(&cfg, &doc, now, stale_after);
+            let stale = statuses.iter().filter(|s| s.stale).count();
+            match format {
+                OutputFormat::Json => {
+                    let report = serde_json::json!({
+                        "state_file": state_path,
+                        "state_file_exists": state_exists,
+                        "checked_at": now.to_rfc3339(),
+                        "stale": stale,
+                        "contracts": statuses,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                OutputFormat::Text => {
+                    if !state_exists {
+                        println!("State file '{state_path}' does not exist yet; has `txwatch watch` run?");
+                    }
+                    print_status_table(&statuses);
+                }
+            }
+            if stale > 0 {
+                eprintln!(
+                    "{stale} contract{} stale",
+                    if stale == 1 { " is" } else { "s are" }
+                );
+                std::process::exit(1);
             }
         }
 
@@ -1067,12 +1248,20 @@ async fn main() -> Result<()> {
             metrics_addr,
         } => {
             let config_path = required_config(&cli.config)?;
-            let cfg = load_config(&cli)?;
+            let (cfg, warnings) = load_config_with_warnings(&cli, false)?;
+            for warning in &warnings {
+                warn!(warning = %warning, "config warning");
+            }
             // An explicit --concurrency wins; otherwise use the config value.
             let concurrency = match concurrency {
                 Some(n) => n.max(1),
                 None => cfg.effective_concurrency(),
             };
+
+            // Graceful shutdown: installed before the `--once` branch so a cron
+            // or CronJob run that is stopped still saves its state (#635).
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            spawn_signal_handlers(shutdown_tx);
 
             if once {
                 info!(
@@ -1083,7 +1272,7 @@ async fn main() -> Result<()> {
                     "running a single TxWatch poll cycle"
                 );
                 let report =
-                    txwatch_poller::run_once_with_concurrency(cfg, dry_run, concurrency).await?;
+                    txwatch_poller::run_once_until(cfg, dry_run, concurrency, shutdown_rx).await?;
                 info!(
                     transactions = report.transactions,
                     alerts = report.alerts,
@@ -1091,8 +1280,16 @@ async fn main() -> Result<()> {
                     webhook_failures = report.webhook_failures,
                     skipped = report.skipped,
                     suppressed = report.suppressed,
+                    interrupted = report.interrupted,
                     "poll cycle finished"
                 );
+                if report.was_interrupted() {
+                    warn!(
+                        contracts = report.interrupted,
+                        "poll cycle interrupted — state saved; the next run resumes from it"
+                    );
+                    std::process::exit(INTERRUPTED_EXIT_CODE);
+                }
                 if !report.is_success() {
                     return Err(anyhow::anyhow!(
                         "poll cycle had {} failed contract poll(s) and {} failed webhook delivery(ies)",
@@ -1111,10 +1308,6 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            // Graceful shutdown: allow the current poll cycle to finish before exiting.
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            spawn_signal_handlers(shutdown_tx);
-
             #[cfg(feature = "metrics")]
             if let Some(addr) = metrics_addr {
                 // Register before serving so the first scrape already has it.
@@ -1122,12 +1315,10 @@ async fn main() -> Result<()> {
                     env!("CARGO_PKG_VERSION"),
                     env!("TXWATCH_GIT_SHA"),
                 );
-                txwatch_poller::serve_metrics(
-                    addr,
-                    shutdown_rx.clone(),
-                    cfg.readiness_include_webhooks,
-                )
-                .await?;
+                txwatch_poller::metrics::register_config_reload_metrics();
+                // `readiness_include_webhooks` is applied by the poller at
+                // start-up and on every reload, like `readiness_policy`.
+                txwatch_poller::serve_metrics(addr, shutdown_rx.clone()).await?;
             }
             // On Unix this installs a SIGHUP handler; on Windows it is a no-op.
             let (reload_tx, reload_rx) = tokio::sync::mpsc::channel(1);
@@ -1241,6 +1432,17 @@ fn value_or_prompt(value: &Option<String>, label: &str) -> Result<String> {
 ///   large-transfer=<xlm>   → type = "LargeTransfer" with threshold_xlm = <xlm>
 ///   high-fee=<stroops>     → type = "HighFee" with threshold_stroops = <stroops>
 ///   function=<name>        → type = "FunctionCalled" with function_name = <name>
+/// `txwatch init`'s default `cursor_file`: `<config stem>-cursors.json` in the
+/// config's directory, e.g. `txwatch.toml` → `txwatch-cursors.json`.
+fn default_init_cursor_file(output: &Path) -> PathBuf {
+    let stem = output
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "txwatch".to_owned());
+    output.with_file_name(format!("{stem}-cursors.json"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_init_config(
     contract_id: &str,
     network: &str,
@@ -1248,6 +1450,7 @@ fn render_init_config(
     webhook_url: &str,
     label: &str,
     rule_presets: &[String],
+    cursor_file: Option<&Path>,
 ) -> Result<String> {
     // TOML basic strings share JSON's escaping, so serde_json quotes values safely.
     let quote = |s: &str| serde_json::to_string(s);
@@ -1271,10 +1474,28 @@ fn render_init_config(
         None => quote(network)?,
     };
 
+    // #636: explain what the position file is for, whether or not it is set.
+    let cursor_toml = match cursor_file {
+        Some(path) => format!(
+            "# Saves each contract's position, so a restart resumes where it stopped\n\
+             # instead of skipping whatever happened while TxWatch was down. Relative\n\
+             # paths are resolved against the working directory. Remove this line to\n\
+             # always start from the newest transaction.\n\
+             cursor_file = {}\n",
+            quote(&path.to_string_lossy())?
+        ),
+        None => "# cursor_file = \"txwatch-cursors.json\"\n\
+                 # Without cursor_file every start begins at the newest transaction and\n\
+                 # skips whatever happened while TxWatch was down. Uncomment it to resume\n\
+                 # from the saved position instead.\n"
+            .to_owned(),
+    };
+
     Ok(format!(
         r#"# Generated by `txwatch init`. See docs/configuration.md for every option.
 poll_interval_seconds = 10
 
+{cursor_toml}
 [[contracts]]
 label       = {label}
 contract_id = {contract_id}
@@ -1288,6 +1509,7 @@ webhook_url = {webhook_url}
         network = network_value,
         webhook_url = quote(webhook_url)?,
         rule_toml = rule_toml,
+        cursor_toml = cursor_toml,
     ))
 }
 
@@ -1352,6 +1574,96 @@ fn required_config(path: &Path) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+fn print_backtest(report: &txwatch_poller::BacktestReport) {
+    println!(
+        "Backtest of '{}' ({}) over ledgers {}..={}",
+        report.contract, report.network, report.from_ledger, report.to_ledger
+    );
+    if let (Some(from), Some(to)) = (report.from_time, report.to_time) {
+        println!("  {} → {}", from.to_rfc3339(), to.to_rfc3339());
+    }
+    println!(
+        "  {} transaction(s) evaluated{}",
+        report.transactions,
+        if report.skipped > 0 {
+            format!(", {} skipped", report.skipped)
+        } else {
+            String::new()
+        }
+    );
+    let width = report
+        .rules
+        .iter()
+        .map(|r| r.rule.chars().count())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    println!();
+    println!(
+        "  {:<width$}  {:>8}  {:>8}  {:>10}",
+        "rule", "matches", "alerts", "suppressed"
+    );
+    for rule in &report.rules {
+        println!(
+            "  {:<width$}  {:>8}  {:>8}  {:>10}",
+            rule.rule, rule.matches, rule.alerts, rule.suppressed
+        );
+    }
+    println!();
+    println!(
+        "{} alert(s) would have been sent. No webhooks were sent.",
+        report.alerts
+    );
+}
+
+/// Exit code of a `watch --once` run stopped by a signal after saving its
+/// state (#635): `EX_TEMPFAIL` from sysexits(3), "try again later". Distinct
+/// from 0 (success), 1 (failure) and 130 (forced exit, state not saved).
+const INTERRUPTED_EXIT_CODE: i32 = 75;
+
+/// What to do with a shutdown signal, given whether one was already seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownStep {
+    /// First signal: ask the poller to stop and flush state.
+    Begin,
+    /// Second Ctrl-C (SIGINT) while shutting down: exit immediately.
+    Force,
+    /// Any other repeat signal (e.g. a second SIGTERM): nothing to do.
+    Ignore,
+}
+
+/// Exit code for a forced exit: 128 + SIGINT, as shells report it.
+const FORCED_EXIT_CODE: i32 = 130;
+
+fn next_shutdown_step(shutting_down: bool, is_interrupt: bool) -> ShutdownStep {
+    match (shutting_down, is_interrupt) {
+        (false, _) => ShutdownStep::Begin,
+        (true, true) => ShutdownStep::Force,
+        (true, false) => ShutdownStep::Ignore,
+    }
+}
+
+/// Shared by the Unix and Windows handlers so both print the same messages
+/// and a second Ctrl-C forces an exit on every platform (#634).
+fn handle_shutdown_signal(
+    shutting_down: &mut bool,
+    is_interrupt: bool,
+    shutdown_tx: &watch::Sender<bool>,
+) {
+    match next_shutdown_step(*shutting_down, is_interrupt) {
+        ShutdownStep::Begin => {
+            *shutting_down = true;
+            info!("shutting down, press Ctrl-C again to force");
+            let _ = shutdown_tx.send(true);
+        }
+        ShutdownStep::Force => {
+            error!("second Ctrl-C received — exiting immediately, state may not be flushed");
+            std::process::exit(FORCED_EXIT_CODE);
+        }
+        ShutdownStep::Ignore => {}
+    }
+}
+
 /// Forward SIGINT, SIGTERM and SIGQUIT into `shutdown_tx` so containers and
 /// systemd (`docker stop`, Kubernetes) shut down cleanly. A second SIGINT
 /// forces an immediate exit.
@@ -1389,31 +1701,42 @@ fn spawn_signal_handlers(shutdown_tx: watch::Sender<bool>) {
                 _ = sigterm.recv() => false,
                 _ = sigquit.recv() => false,
             };
-            if shutting_down {
-                if is_sigint {
-                    error!(
-                        "second SIGINT received — exiting immediately, state may not be flushed"
-                    );
-                    std::process::exit(130);
-                }
-                continue;
-            }
-            shutting_down = true;
-            info!("shutting down, press Ctrl-C again to force");
-            let _ = shutdown_tx.send(true);
+            handle_shutdown_signal(&mut shutting_down, is_sigint, &shutdown_tx);
         }
     });
 }
 
-#[cfg(not(unix))]
+/// Windows: Ctrl-C starts a graceful shutdown and a second Ctrl-C forces an
+/// exit with code 130, matching the Unix handler. The listener is created once
+/// and kept, so presses after the first are not lost (#634).
+#[cfg(windows)]
 fn spawn_signal_handlers(shutdown_tx: watch::Sender<bool>) {
-    tokio::spawn(async move {
-        if let Err(e) = tokio::signal::ctrl_c().await {
+    let mut ctrl_c = match tokio::signal::windows::ctrl_c() {
+        Ok(s) => s,
+        Err(e) => {
             warn!(error = ?e, "failed to install Ctrl+C handler");
             return;
         }
-        info!("shutting down, press Ctrl-C again to force");
-        let _ = shutdown_tx.send(true);
+    };
+    tokio::spawn(async move {
+        let mut shutting_down = false;
+        while ctrl_c.recv().await.is_some() {
+            handle_shutdown_signal(&mut shutting_down, true, &shutdown_tx);
+        }
+    });
+}
+
+#[cfg(not(any(unix, windows)))]
+fn spawn_signal_handlers(shutdown_tx: watch::Sender<bool>) {
+    tokio::spawn(async move {
+        let mut shutting_down = false;
+        loop {
+            if let Err(e) = tokio::signal::ctrl_c().await {
+                warn!(error = ?e, "failed to install Ctrl+C handler");
+                return;
+            }
+            handle_shutdown_signal(&mut shutting_down, true, &shutdown_tx);
+        }
     });
 }
 
@@ -1507,15 +1830,16 @@ fn spawn_config_watcher(
         let mut stamps: std::collections::HashMap<PathBuf, Option<(std::time::SystemTime, u64)>> =
             std::collections::HashMap::new();
         let mut last_hash = txwatch_config::compute_config_hash(&path).ok();
-        for file in watched_config_files(&path) {
-            stamps.insert(file.clone(), file_stamp(&file));
+        let initial_files = watched_config_files(&path);
+        for file in &initial_files {
+            stamps.insert(file.clone(), file_stamp(file));
         }
 
         // Notification channel: `notify` events are forwarded here. In polling
         // mode a timer feeds the same channel so the reload logic is shared.
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<()>(16);
 
-        let _watcher = if use_polling {
+        let mut watcher = if use_polling {
             info!(
                 path = %path.display(),
                 interval_ms = poll_interval.as_millis() as u64,
@@ -1532,7 +1856,7 @@ fn spawn_config_watcher(
             });
             None
         } else {
-            match start_notify_watcher(&path, event_tx.clone()) {
+            match start_notify_watcher(&path, &initial_files, event_tx.clone()) {
                 Ok(watcher) => {
                     info!(path = %path.display(), "watching config with filesystem notifications");
                     Some(watcher)
@@ -1591,34 +1915,112 @@ fn spawn_config_watcher(
                     break;
                 }
             }
-            // Includes may have changed; refresh the stamp cache.
-            for file in watched_config_files(&path) {
-                stamps.insert(file.clone(), file_stamp(&file));
+            // Includes, templates and certificates may have changed: refresh
+            // the stamp cache and watch any new directories they live in.
+            let files = watched_config_files(&path);
+            for file in &files {
+                stamps.insert(file.clone(), file_stamp(file));
+            }
+            if let Some(watcher) = watcher.as_mut() {
+                watcher.sync(&files);
             }
         }
     });
 }
 
-/// The root config plus every file it includes, resolved from the parsed
-/// config. Falls back to just the root file if parsing fails.
+/// Every file the config depends on: the root config, every included file,
+/// and each webhook's `template_file` and mTLS certificate/key files (#631).
+/// Paths are those resolved at load time. Falls back to just the root file if
+/// parsing fails.
 fn watched_config_files(path: &Path) -> Vec<PathBuf> {
+    match AppConfig::from_file(path) {
+        Ok(cfg) => config_dependency_files(path, &cfg),
+        Err(_) => vec![path.to_path_buf()],
+    }
+}
+
+fn config_dependency_files(path: &Path, cfg: &AppConfig) -> Vec<PathBuf> {
     let mut files = vec![path.to_path_buf()];
-    if let Ok(cfg) = AppConfig::from_file(path) {
-        for included in cfg.loaded_files {
-            if !files.contains(&included) {
-                files.push(included);
-            }
+    let mut push = |file: PathBuf| {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    };
+    for included in &cfg.loaded_files {
+        push(included.clone());
+    }
+    for destination in cfg.contracts.iter().flat_map(|c| &c.webhooks) {
+        for file in [
+            &destination.template_file,
+            &destination.client_cert,
+            &destination.client_key,
+            &destination.ca_cert,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            push(PathBuf::from(file));
         }
     }
     files
 }
 
-/// Install a `notify` watcher on the config's parent directory (so atomic
-/// renames and symlink swaps are seen) and forward events to `event_tx`.
+/// The directory to watch for a file: its parent, or `.` for a bare name.
+fn watch_dir_of(file: &Path) -> PathBuf {
+    file.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+/// A `notify` watcher over the parent directory of every file the config
+/// depends on. Directories rather than files are watched so editors that
+/// write-then-rename (and Kubernetes ConfigMap symlink swaps) still produce
+/// events.
+struct ConfigDirWatcher {
+    watcher: notify::RecommendedWatcher,
+    dirs: std::collections::BTreeSet<PathBuf>,
+}
+
+impl ConfigDirWatcher {
+    /// Watch the directories `files` live in and stop watching ones no longer
+    /// needed. A directory that cannot be watched is logged and retried on the
+    /// next reload; its files are still checked on every event.
+    fn sync(&mut self, files: &[PathBuf]) {
+        use notify::{RecursiveMode, Watcher};
+
+        let wanted: std::collections::BTreeSet<PathBuf> =
+            files.iter().map(|f| watch_dir_of(f)).collect();
+        for dir in self.dirs.difference(&wanted).cloned().collect::<Vec<_>>() {
+            let _ = self.watcher.unwatch(&dir);
+            self.dirs.remove(&dir);
+        }
+        for dir in wanted {
+            if self.dirs.contains(&dir) {
+                continue;
+            }
+            match self.watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    self.dirs.insert(dir);
+                }
+                Err(e) => warn!(
+                    dir = %dir.display(),
+                    error = %e,
+                    "cannot watch config dependency directory"
+                ),
+            }
+        }
+    }
+}
+
+/// Install a `notify` watcher on the directory of the config and of every file
+/// it depends on, forwarding events to `event_tx`. Failing to watch the root
+/// config's directory is an error so the caller can fall back to polling.
 fn start_notify_watcher(
     path: &Path,
+    files: &[PathBuf],
     event_tx: tokio::sync::mpsc::Sender<()>,
-) -> Result<notify::RecommendedWatcher> {
+) -> Result<ConfigDirWatcher> {
     use notify::{RecursiveMode, Watcher};
 
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
@@ -1629,21 +2031,31 @@ fn start_notify_watcher(
     })
     .context("failed to create filesystem watcher")?;
 
-    // Watch the directory rather than the file so editors that write-then-rename
-    // (and Kubernetes ConfigMap symlink swaps) still produce events.
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let watch_root = dir.unwrap_or_else(|| Path::new("."));
+    let root = watch_dir_of(path);
     watcher
-        .watch(watch_root, RecursiveMode::NonRecursive)
-        .with_context(|| format!("failed to watch '{}'", watch_root.display()))?;
+        .watch(&root, RecursiveMode::NonRecursive)
+        .with_context(|| format!("failed to watch '{}'", root.display()))?;
+    let mut watcher = ConfigDirWatcher {
+        watcher,
+        dirs: std::collections::BTreeSet::from([root]),
+    };
+    watcher.sync(files);
     Ok(watcher)
 }
 
 /// Re-read and validate the config file.
 fn reload_config(path: &Path, horizon_url: Option<&str>) -> Option<AppConfig> {
-    match AppConfig::from_file(path) {
+    let loaded = AppConfig::from_file(path);
+    // #641: expose the outcome so a rejected config is visible to monitoring,
+    // not just as one log line while the old config keeps running.
+    #[cfg(feature = "metrics")]
+    txwatch_poller::metrics::record_config_reload(loaded.is_ok());
+    match loaded {
         Ok(mut cfg) => {
             warn_empty_include_globs(&cfg);
+            for warning in cfg.warnings() {
+                warn!(warning = %warning, "config warning");
+            }
             if let Some(url) = horizon_url {
                 let url = url.trim_end_matches('/');
                 for c in &mut cfg.contracts {
@@ -1675,11 +2087,12 @@ fn prune_cursors(path: &str, cfg: &AppConfig, dry_run: bool) -> Result<Vec<Strin
     let mut doc: StateDocument = if raw.trim().is_empty() {
         StateDocument::default()
     } else {
-        // Try new format first, then legacy flat cursor map
-        if let Ok(d) = serde_json::from_str::<StateDocument>(&raw) {
-            d
-        } else if let Ok(cursors) = serde_json::from_str::<std::collections::HashMap<String, String>>(&raw) {
+        // Try the legacy flat map first. StateDocument defaults make a flat
+        // cursor map deserialize successfully with empty cursor data.
+        if let Ok(cursors) = serde_json::from_str::<std::collections::HashMap<String, String>>(&raw) {
             StateDocument::from_cursors(cursors)
+        } else if let Ok(d) = serde_json::from_str::<StateDocument>(&raw) {
+            d
         } else {
             bail!("failed to parse state file '{}'", path.display());
         }
@@ -1721,6 +2134,13 @@ fn warn_empty_include_globs(cfg: &AppConfig) {
 
 /// Load the config and apply `--horizon-url`, if given, to every contract.
 fn load_config(cli: &Cli) -> Result<AppConfig> {
+    Ok(load_config_with_warnings(cli, false)?.0)
+}
+
+/// Load the config, apply `--horizon-url` if given, and return the config
+/// together with its non-fatal warnings. When `strict_key_permissions` is set,
+/// mTLS key permission warnings are promoted to validation errors.
+fn load_config_with_warnings(cli: &Cli, strict_key_permissions: bool) -> Result<(AppConfig, Vec<String>)> {
     let mut cfg = AppConfig::from_file(&required_config(&cli.config)?)?;
     warn_empty_include_globs(&cfg);
     if let Some(url) = &cli.horizon_url {
@@ -1729,7 +2149,24 @@ fn load_config(cli: &Cli) -> Result<AppConfig> {
             c.horizon_base_url_override = Some(url.to_string());
         }
     }
-    Ok(cfg)
+    let warnings = cfg.warnings();
+    if strict_key_permissions {
+        let key_warnings: Vec<&String> = warnings
+            .iter()
+            .filter(|w| w.to_ascii_lowercase().contains("permission"))
+            .collect();
+        if !key_warnings.is_empty() {
+            bail!(
+                "strict key permission check failed: {}",
+                key_warnings
+                    .iter()
+                    .map(|w| w.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+    }
+    Ok((cfg, warnings))
 }
 
 /// The Horizon base URL actually used to poll `contract`: the per-contract
@@ -1774,6 +2211,141 @@ fn find_contract_by_label(
 /// ledger sequence occupies the high 32 bits.
 fn ledger_to_toid_paging_token(ledger: u64) -> String {
     (ledger << 32).to_string()
+}
+
+/// One contract's line in `txwatch status` (#638).
+#[derive(Debug, serde::Serialize)]
+struct ContractStatus {
+    label: String,
+    network: String,
+    enabled: bool,
+    /// Saved paging token, `None` when the contract has not advanced yet.
+    cursor: Option<String>,
+    /// Ledger of the cursor (the upper 32 bits of the TOID paging token).
+    ledger: Option<u64>,
+    /// Last successful poll (RFC 3339) and its age in seconds.
+    last_poll: Option<String>,
+    age_seconds: Option<u64>,
+    stale_after_seconds: u64,
+    stale: bool,
+    /// Labels of `NoActivity` rules with an open incident.
+    open_incidents: Vec<String>,
+    active_cooldowns: Vec<txwatch_rules::ActiveCooldown>,
+}
+
+/// Build the status of every configured contract from the state document.
+/// Disabled contracts are listed but never stale.
+fn contract_statuses(
+    cfg: &AppConfig,
+    doc: &txwatch_poller::StateDocument,
+    now: chrono::DateTime<chrono::Utc>,
+    stale_after: Option<u64>,
+) -> Vec<ContractStatus> {
+    cfg.contracts
+        .iter()
+        .map(|contract| {
+            let key = contract.cursor_key();
+            let cursor = doc.cursors.get(&key).filter(|c| *c != "now").cloned();
+            let ledger = cursor
+                .as_deref()
+                .and_then(|c| c.parse::<u64>().ok())
+                .map(|toid| toid >> 32);
+            let polled_at = doc
+                .polled_at
+                .get(&key)
+                .and_then(|at| chrono::DateTime::from_timestamp(*at, 0));
+            let age_seconds = polled_at
+                .map(|at| u64::try_from(now.signed_duration_since(at).num_seconds()).unwrap_or(0));
+            let interval = contract.effective_poll_interval(cfg.poll_interval_seconds);
+            let stale_after_seconds = stale_after.unwrap_or_else(|| {
+                interval
+                    .saturating_mul(2)
+                    .saturating_add(txwatch_poller::persistence::POLL_HEARTBEAT_SECS.unsigned_abs())
+            });
+            let stale = contract.enabled && age_seconds.is_none_or(|age| age > stale_after_seconds);
+            let incidents = doc.no_activity.get(&key);
+            let open_incidents = contract
+                .rules
+                .iter()
+                .filter(|rule| {
+                    incidents
+                        .and_then(|states| states.get(&txwatch_rules::rule_identity(rule)))
+                        .is_some_and(|state| {
+                            matches!(state, txwatch_rules::NoActivityState::Alerting { .. })
+                        })
+                })
+                .map(|rule| txwatch_rules::rule_label(&rule.rule))
+                .collect();
+            let active_cooldowns = doc
+                .cooldowns
+                .get(&key)
+                .map(|tracker| tracker.active_windows(&contract.rules, now))
+                .unwrap_or_default();
+            ContractStatus {
+                label: contract.label.clone(),
+                network: contract.network.as_str().to_owned(),
+                enabled: contract.enabled,
+                cursor,
+                ledger,
+                last_poll: polled_at.map(|at| at.to_rfc3339()),
+                age_seconds,
+                stale_after_seconds,
+                stale,
+                open_incidents,
+                active_cooldowns,
+            }
+        })
+        .collect()
+}
+
+fn print_status_table(statuses: &[ContractStatus]) {
+    for s in statuses {
+        let state = if !s.enabled {
+            "disabled"
+        } else if s.stale {
+            "STALE"
+        } else {
+            "ok"
+        };
+        println!("{} ({}) — {}", s.label, s.network, state);
+        println!(
+            "  cursor          : {}",
+            s.cursor.as_deref().unwrap_or("none (starts from now)")
+        );
+        println!(
+            "  ledger          : {}",
+            s.ledger.map_or("-".to_owned(), |l| l.to_string())
+        );
+        match (&s.last_poll, s.age_seconds) {
+            (Some(at), Some(age)) => println!(
+                "  last poll       : {at} ({age}s ago, stale after {}s)",
+                s.stale_after_seconds
+            ),
+            _ => println!("  last poll       : never"),
+        }
+        if s.open_incidents.is_empty() {
+            println!("  open incidents  : none");
+        } else {
+            println!("  open incidents  : {}", s.open_incidents.join(", "));
+        }
+        if s.active_cooldowns.is_empty() {
+            println!("  active cooldowns: none");
+        } else {
+            for (i, c) in s.active_cooldowns.iter().enumerate() {
+                println!(
+                    "  {}: {} ({}s left, {} suppressed)",
+                    if i == 0 {
+                        "active cooldowns"
+                    } else {
+                        "                "
+                    },
+                    c.rule,
+                    c.remaining_seconds,
+                    c.suppressed
+                );
+            }
+        }
+    }
 }
 
 /// Validate a `--horizon-url` / `--explorer-url` value: it must be an absolute
@@ -1846,8 +2418,18 @@ fn config_summary_json(cfg: &AppConfig) -> serde_json::Value {
                 "rules": rules,
                 "horizon_url": horizon_url,
                 "explorer_url": c.network.explorer_base_url().map(|e| format!("{}/contract/{}", e, c.contract_id)),
+                "destination_names": c.destination_names,
                 "webhooks": c.destinations().iter().map(destination_summary_json).collect::<Vec<_>>(),
             })
+        })
+        .collect();
+    let named_destinations: Vec<_> = cfg
+        .destinations
+        .iter()
+        .map(|(name, destination)| {
+            let mut summary = destination_summary_json(destination);
+            summary["name"] = serde_json::Value::from(name.clone());
+            summary
         })
         .collect();
     // #410: each include pattern with the number of files it matched.
@@ -1880,24 +2462,124 @@ fn config_summary_json(cfg: &AppConfig) -> serde_json::Value {
         "max_pages_per_cycle": cfg.max_pages_per_cycle,
         "concurrency": cfg.concurrency,
         "readiness_policy": cfg.readiness_policy,
+        "destinations": named_destinations,
         "contracts": contracts,
     })
+}
+
+/// A rule that no destination will ever deliver (#598).
+struct UndeliverableRule {
+    contract: String,
+    rule: String,
+    reason: String,
+}
+
+/// Check each enabled rule of each enabled contract against each destination
+/// and report rules that no destination will ever deliver (#598). A rule with
+/// no severity is skipped by any destination that sets `min_severity`, and a
+/// rule whose type is not in a destination's `rule_types` is filtered out too.
+fn undeliverable_rule_findings(cfg: &AppConfig) -> Vec<UndeliverableRule> {
+    let mut findings = Vec::new();
+    for contract in &cfg.contracts {
+        if !contract.enabled {
+            continue;
+        }
+        let destinations = contract.destinations();
+        if destinations.is_empty() {
+            continue;
+        }
+        for entry in &contract.rules {
+            if !entry.enabled {
+                continue;
+            }
+            let rule_label = entry.rule.label();
+            let rule_type = rule_type_name(&entry.rule);
+            let mut reasons = Vec::new();
+            let mut deliverable = false;
+            for destination in &destinations {
+                let mut excluded_by = Vec::new();
+                if let Some(min) = &destination.min_severity {
+                    match &entry.severity {
+                        None => excluded_by.push(format!(
+                            "destination '{}' requires min_severity = \"{}\" but the rule sets no severity",
+                            destination.url, min
+                        )),
+                        Some(severity) if severity < min => excluded_by.push(format!(
+                            "destination '{}' requires min_severity = \"{}\" but the rule severity is \"{}\"",
+                            destination.url, min, severity
+                        )),
+                        Some(_) => {}
+                    }
+                }
+                if !destination.rule_types.is_empty()
+                    && !destination
+                        .rule_types
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(rule_type))
+                {
+                    excluded_by.push(format!(
+                        "destination '{}' only accepts rule_types [{}]",
+                        destination.url,
+                        destination.rule_types.join(", ")
+                    ));
+                }
+                if excluded_by.is_empty() {
+                    deliverable = true;
+                    break;
+                }
+                reasons.extend(excluded_by);
+            }
+            if !deliverable {
+                findings.push(UndeliverableRule {
+                    contract: contract.label.clone(),
+                    rule: rule_label.to_string(),
+                    reason: reasons.join("; "),
+                });
+            }
+        }
+    }
+    findings
+}
+
+/// The serialized rule type name (e.g. "AnyTransaction") used to match a
+/// destination's `rule_types` filter.
+fn rule_type_name(rule: &txwatch_rules::Rule) -> String {
+    serde_json::to_value(rule)
+        .ok()
+        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// `validate --format json` entries for undeliverable rules (#598).
+fn undeliverable_rule_findings_json(cfg: &AppConfig) -> Vec<serde_json::Value> {
+    undeliverable_rule_findings(cfg)
+        .into_iter()
+        .map(|finding| {
+            serde_json::json!({
+                "contract": finding.contract,
+                "rule": finding.rule,
+                "reason": finding.reason,
+            })
+        })
+        .collect()
 }
 
 /// One-line description of a destination for `validate`. Secrets and routing
 /// keys are shown only as set/none and header values are redacted.
 fn describe_destination(destination: &WebhookDestination) -> String {
-    let mut parts = vec![
-        format!("format: {}", destination.format),
-        format!(
-            "secret: {}",
-            if destination.secret.is_some() {
-                "set"
-            } else {
-                "none"
-            }
-        ),
-    ];
+    let mut parts = Vec::new();
+    if let Some(name) = destination.name.as_deref() {
+        parts.push(format!("name: {}", name));
+    }
+    parts.push(format!("format: {}", destination.format));
+    parts.push(format!(
+        "secret: {}",
+        if destination.secret.is_some() {
+            "set"
+        } else {
+            "none"
+        }
+    ));
     if !destination.headers.is_empty() {
         parts.push(format!(
             "headers: {}",
@@ -1926,7 +2608,7 @@ fn destination_summary_json(destination: &WebhookDestination) -> serde_json::Val
         .iter()
         .map(|(name, _)| (name.to_owned(), serde_json::Value::from(REDACTED)))
         .collect();
-    serde_json::json!({
+    let mut summary = serde_json::json!({
         "url": destination.url,
         "format": destination.format,
         "secret_set": destination.secret.is_some(),
@@ -1935,7 +2617,11 @@ fn destination_summary_json(destination: &WebhookDestination) -> serde_json::Val
         "mtls_set": destination.client_cert.is_some(),
         "min_severity": destination.min_severity,
         "rule_types": destination.rule_types,
-    })
+    });
+    if let Some(name) = destination.name.as_deref() {
+        summary["name"] = serde_json::Value::from(name);
+    }
+    summary
 }
 
 /// Every `WebhookFormat` variant name, in declaration order, for help and
@@ -1948,6 +2634,9 @@ fn webhook_format_names() -> Vec<&'static str> {
         WebhookFormat::Pagerduty,
         WebhookFormat::Teams,
         WebhookFormat::Template,
+        WebhookFormat::Email,
+        WebhookFormat::Alertmanager,
+        WebhookFormat::Cloudevents,
     ]
     .into_iter()
     .map(|format| format.as_str())
@@ -2165,11 +2854,7 @@ async fn check_horizon_contract(
     // #472: Horizon's `/accounts/{id}` routes reject `C…` contract addresses
     // with HTTP 400, so probe existence through Soroban RPC `getLedgerEntries`
     // using the contract instance ledger key instead.
-    let rpc_url = contract
-        .network
-        .soroban_rpc_url()
-        .map(str::to_owned)
-        .or_else(|| contract.soroban_rpc_url.clone());
+    let rpc_url = contract.effective_soroban_rpc_url().map(str::to_owned);
     let Some(rpc_url) = rpc_url else {
         return HorizonCheck {
             contract: contract.label.clone(),
@@ -2218,15 +2903,18 @@ async fn check_horizon_contract(
                     (
                         true,
                         "found",
-                        format!("{} exists on {}", contract.label, contract.network),
+                        format!(
+                            "{} exists on {} via {}",
+                            contract.label, contract.network, rpc_url
+                        ),
                     )
                 } else {
                     (
                         false,
                         "not found",
                         format!(
-                            "{} not found on {}",
-                            contract.contract_id, contract.network
+                            "{} not found on {} via {}",
+                            contract.contract_id, contract.network, rpc_url
                         ),
                     )
                 }
@@ -2278,14 +2966,15 @@ async fn check_horizon_contract(
 /// entry, as expected by Soroban RPC `getLedgerEntries`.
 fn contract_instance_ledger_key(contract_id: &str) -> String {
     use base64::Engine;
-    // LedgerKey::ContractData discriminant is 6; the contract instance is the
-    // ContractData entry with key `ScVal::LedgerKeyContractInstance` (type 20).
+    // XDR enums are int32 values, not single bytes. LedgerKey::ContractData is
+    // discriminant 6, SCAddress::Contract is 1, and
+    // ScVal::LedgerKeyContractInstance is 18.
     let mut bytes = Vec::new();
-    bytes.push(6u8); // LedgerKey::ContractData
-    bytes.push(0u8); // SCAddress::Contract
+    bytes.extend_from_slice(&6i32.to_be_bytes()); // LedgerKey::ContractData
+    bytes.extend_from_slice(&1i32.to_be_bytes()); // SCAddress::Contract
     bytes.extend_from_slice(&strkey_to_raw(contract_id));
-    bytes.push(20u8); // ScVal::LedgerKeyContractInstance
-    bytes.push(1u8); // ContractDataDurability::Persistent
+    bytes.extend_from_slice(&18i32.to_be_bytes()); // ScVal::LedgerKeyContractInstance
+    bytes.extend_from_slice(&1i32.to_be_bytes()); // ContractDataDurability::Persistent
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
@@ -2298,12 +2987,17 @@ fn strkey_to_raw(contract_id: &str) -> [u8; 32] {
 }
 // ── Tracing initialisation ────────────────────────────────────────────────────
 
+/// Level used when `RUST_LOG` is unset, empty or invalid.
+const DEFAULT_LOG_FILTER: &str = "info";
+
+/// Logs go to stderr so they never mix with command output that scripts
+/// parse on stdout (`validate --format json`, `schema`, `replay`, …).
 fn init_tracing(format: LogFormat) {
-    use tracing_subscriber::{fmt, EnvFilter};
+    use tracing_subscriber::fmt;
+    let (filter, filter_warning) = env_filter(std::env::var(LOG_FILTER_ENV));
     let builder = fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
         .with_target(false);
     match format {
         LogFormat::Text => builder.init(),
@@ -2314,6 +3008,35 @@ fn init_tracing(format: LogFormat) {
             .with_current_span(true)
             .with_span_list(true)
             .init(),
+    }
+    // Emitted after the subscriber is installed so it honours --log-format.
+    if let Some(problem) = filter_warning {
+        warn!("{LOG_FILTER_ENV} is invalid ({problem}); falling back to \"{DEFAULT_LOG_FILTER}\"");
+    }
+}
+
+/// Environment variable holding the log filter directives.
+const LOG_FILTER_ENV: &str = tracing_subscriber::EnvFilter::DEFAULT_ENV;
+
+/// Build the log filter from the raw `RUST_LOG` lookup. An unset or blank
+/// variable quietly means "info"; a value that cannot be parsed also falls
+/// back to "info" but returns the parse error so it can be reported instead of
+/// silently hiding the logs someone asked for (#633).
+fn env_filter(
+    raw: Result<String, std::env::VarError>,
+) -> (tracing_subscriber::EnvFilter, Option<String>) {
+    use tracing_subscriber::EnvFilter;
+    let fallback = || EnvFilter::new(DEFAULT_LOG_FILTER);
+    match raw {
+        Err(std::env::VarError::NotPresent) => (fallback(), None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            (fallback(), Some("value is not valid Unicode".to_owned()))
+        }
+        Ok(value) if value.trim().is_empty() => (fallback(), None),
+        Ok(value) => match EnvFilter::try_new(value.trim()) {
+            Ok(filter) => (filter, None),
+            Err(e) => (fallback(), Some(format!("{:?}: {e}", value.trim()))),
+        },
     }
 }
 
@@ -2377,5 +3100,361 @@ mod cursors_lock_tests {
         std::fs::write(txwatch_poller::state_lock_path(&state), "424242\n").unwrap();
         let lock = cursors_state_lock(Some(&state), false).unwrap();
         assert!(lock.is_some_and(|l| l.is_held()));
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::contract_statuses;
+    use std::path::Path;
+    use txwatch_config::AppConfig;
+    use txwatch_poller::StateDocument;
+
+    const CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Live"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/live"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+  cooldown_seconds = 300
+
+  [[contracts.rules]]
+  type = "NoActivity"
+  minutes = 60
+
+[[contracts]]
+label       = "Paused"
+contract_id = "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/paused"
+enabled     = false
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    fn cfg() -> AppConfig {
+        AppConfig::parse(CONFIG, Path::new("status.toml")).unwrap()
+    }
+
+    fn now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap()
+    }
+
+    #[test]
+    fn never_polled_contract_is_stale_and_disabled_one_is_not() {
+        let statuses = contract_statuses(&cfg(), &StateDocument::default(), now(), None);
+        assert!(statuses[0].stale);
+        assert!(statuses[0].last_poll.is_none());
+        assert!(statuses[0].cursor.is_none());
+        assert!(!statuses[1].enabled);
+        assert!(!statuses[1].stale, "a disabled contract is never stale");
+    }
+
+    #[test]
+    fn recent_poll_is_fresh_and_cursor_gives_the_ledger() {
+        let cfg = cfg();
+        let key = cfg.contracts[0].cursor_key();
+        let mut doc = StateDocument::default();
+        let toid = (51_234_567u64 << 32) | 4096;
+        doc.cursors.insert(key.clone(), toid.to_string());
+        doc.polled_at.insert(key, now().timestamp() - 30);
+
+        let live = &contract_statuses(&cfg, &doc, now(), None)[0];
+        assert_eq!(live.ledger, Some(51_234_567));
+        assert_eq!(live.age_seconds, Some(30));
+        // Default threshold: 2 × 10 s interval + 60 s heartbeat.
+        assert_eq!(live.stale_after_seconds, 80);
+        assert!(!live.stale);
+    }
+
+    #[test]
+    fn old_poll_is_stale_unless_the_threshold_is_raised() {
+        let cfg = cfg();
+        let mut doc = StateDocument::default();
+        doc.polled_at
+            .insert(cfg.contracts[0].cursor_key(), now().timestamp() - 200);
+        assert!(contract_statuses(&cfg, &doc, now(), None)[0].stale);
+        assert!(!contract_statuses(&cfg, &doc, now(), Some(300))[0].stale);
+    }
+
+    #[test]
+    fn open_incidents_and_active_cooldowns_are_reported() {
+        let cfg = cfg();
+        let contract = &cfg.contracts[0];
+        let key = contract.cursor_key();
+        let mut doc = StateDocument::default();
+        doc.polled_at.insert(key.clone(), now().timestamp());
+
+        let no_activity = &contract.rules[1];
+        doc.no_activity.insert(
+            key.clone(),
+            std::collections::HashMap::from([(
+                txwatch_rules::rule_identity(no_activity),
+                txwatch_rules::NoActivityState::Alerting {
+                    incident_alert_id: "abc".into(),
+                },
+            )]),
+        );
+        let mut cooldowns = txwatch_rules::CooldownTracker::new();
+        let fired = now() - chrono::TimeDelta::seconds(100);
+        cooldowns.check(&contract.contract_id, "AnyTransaction", 300, fired);
+        cooldowns.check(&contract.contract_id, "AnyTransaction", 300, now());
+        doc.cooldowns.insert(key, cooldowns);
+
+        let live = &contract_statuses(&cfg, &doc, now(), None)[0];
+        assert_eq!(live.open_incidents, vec!["NoActivity(60min)".to_owned()]);
+        assert_eq!(live.active_cooldowns.len(), 1);
+        assert_eq!(live.active_cooldowns[0].rule, "AnyTransaction");
+        assert_eq!(live.active_cooldowns[0].remaining_seconds, 200);
+        assert_eq!(live.active_cooldowns[0].suppressed, 1);
+mod log_filter_tests {
+    use super::env_filter;
+    use std::env::VarError;
+
+    /// #633: an unset or blank `RUST_LOG` is not an error.
+    #[test]
+    fn unset_or_blank_rust_log_is_silent() {
+        assert!(env_filter(Err(VarError::NotPresent)).1.is_none());
+        assert!(env_filter(Ok("  ".into())).1.is_none());
+    }
+
+    #[test]
+    fn valid_rust_log_is_used_without_warning() {
+        let (filter, warning) = env_filter(Ok("txwatch=debug,warn".into()));
+        assert!(warning.is_none());
+        let directives = filter.to_string();
+        assert!(directives.contains("txwatch=debug"), "{directives}");
+        assert!(directives.contains("warn"), "{directives}");
+    }
+
+    /// #633: a typo is reported with the parse error instead of being hidden.
+    #[test]
+    fn invalid_rust_log_falls_back_to_info_with_a_warning() {
+        let (filter, warning) = env_filter(Ok("txwatch=verbos".into()));
+        assert_eq!(filter.to_string(), "info");
+        let warning = warning.expect("invalid filter must be reported");
+        assert!(warning.contains("txwatch=verbos"), "{warning}");
+    }
+}
+
+#[cfg(test)]
+mod shutdown_signal_tests {
+    use super::{next_shutdown_step, ShutdownStep};
+
+    /// #634: the first signal of any kind starts a graceful shutdown.
+    #[test]
+    fn first_signal_begins_shutdown() {
+        assert_eq!(next_shutdown_step(false, true), ShutdownStep::Begin);
+        assert_eq!(next_shutdown_step(false, false), ShutdownStep::Begin);
+    }
+
+    /// #634: a second Ctrl-C forces the exit on every platform.
+    #[test]
+    fn second_ctrl_c_forces_exit() {
+        assert_eq!(next_shutdown_step(true, true), ShutdownStep::Force);
+    }
+
+    #[test]
+    fn repeated_terminate_is_ignored() {
+        assert_eq!(next_shutdown_step(true, false), ShutdownStep::Ignore);
+    }
+}
+
+#[cfg(test)]
+mod config_watch_tests {
+    use super::{config_dependency_files, watch_dir_of};
+    use std::path::{Path, PathBuf};
+    use txwatch_config::AppConfig;
+
+    const MTLS_FIXTURES: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../notifier/tests/fixtures/mtls"
+    );
+
+    fn fresh_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("txwatch_cli_watch_{}_{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn copy_fixture(name: &str, to: &Path) -> PathBuf {
+        let dest = to.join(name);
+        std::fs::copy(Path::new(MTLS_FIXTURES).join(name), &dest).unwrap();
+        // Config validation rejects a private key readable by others.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        dest
+    }
+
+    const CONTRACT: &str = r#"
+[[contracts]]
+label = "{label}"
+contract_id = "{id}"
+network = "testnet"
+webhook_url = "https://example.com/hook"
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    /// #631: includes in another directory, templates and certificates are
+    /// all dependencies, and each of their directories is watched.
+    #[test]
+    fn dependencies_include_templates_certificates_and_foreign_includes() {
+        let base = fresh_dir("deps");
+        let conf = base.join("conf");
+        let shared = base.join("shared");
+        let templates = base.join("templates");
+        let certs = base.join("certs");
+        for dir in [&conf, &shared, &templates, &certs] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let template = templates.join("body.j2");
+        std::fs::write(&template, "{{ label }}").unwrap();
+        let cert = copy_fixture("client.pem", &certs);
+        let key = copy_fixture("client.key", &certs);
+        let ca = copy_fixture("ca.pem", &certs);
+
+        let include = shared.join("beta.toml");
+        std::fs::write(
+            &include,
+            CONTRACT.replace("{label}", "Beta").replace(
+                "{id}",
+                "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526",
+            ),
+        )
+        .unwrap();
+
+        let root = conf.join("txwatch.toml");
+        std::fs::write(
+            &root,
+            format!(
+                r#"include = ["../shared/*.toml"]
+
+[[contracts]]
+label = "Alpha"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network = "testnet"
+  [[contracts.webhooks]]
+  url = "https://example.com/hook"
+  format = "template"
+  template_file = {template:?}
+  client_cert = {cert:?}
+  client_key = {key:?}
+  ca_cert = {ca:?}
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#,
+                template = template.to_string_lossy(),
+                cert = cert.to_string_lossy(),
+                key = key.to_string_lossy(),
+                ca = ca.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let cfg = AppConfig::from_file(&root).unwrap();
+        let files = config_dependency_files(&root, &cfg);
+        let canon = |p: &Path| p.canonicalize().unwrap();
+        let canon_files: Vec<PathBuf> = files.iter().map(|f| canon(f)).collect();
+        for expected in [&root, &include, &template, &cert, &key, &ca] {
+            assert!(
+                canon_files.contains(&canon(expected)),
+                "{} missing from {files:?}",
+                expected.display()
+            );
+        }
+
+        let dirs: Vec<PathBuf> = files.iter().map(|f| canon(&watch_dir_of(f))).collect();
+        for dir in [&conf, &shared, &templates, &certs] {
+            assert!(dirs.contains(&canon(dir)), "{} not watched", dir.display());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bare_file_name_watches_the_current_directory() {
+        assert_eq!(watch_dir_of(Path::new("txwatch.toml")), PathBuf::from("."));
+        assert_eq!(
+            watch_dir_of(Path::new("/etc/txwatch/txwatch.toml")),
+            PathBuf::from("/etc/txwatch")
+        );
+mod key_permission_warning_tests {
+    use super::*;
+
+    /// #593: a group-readable (0640) mTLS key must only warn, not fail validation.
+    #[cfg(unix)]
+    #[test]
+    fn group_readable_key_is_a_warning_not_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "txwatch_cli_keyperm_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let key_path = dir.join("client.key");
+        fs::write(&key_path, "dummy-key").unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let cert_path = dir.join("client.crt");
+        fs::write(&cert_path, "dummy-cert").unwrap();
+
+        let config_path = dir.join("txwatch.toml");
+        let toml = format!(
+            r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label = "Test"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+network = "testnet"
+webhook_url = "https://example.com/hook"
+
+[contracts.webhooks.mtls]
+client_cert = "{}"
+client_key = "{}"
+"#,
+            cert_path.display(),
+            key_path.display()
+        );
+        fs::write(&config_path, toml).unwrap();
+
+        let cli = Cli::parse_from([
+            "txwatch",
+            "--config",
+            config_path.to_str().unwrap(),
+            "validate",
+        ]);
+
+        // Default: warnings only, config still loads.
+        let (cfg, warnings) = load_config_with_warnings(&cli, false).unwrap();
+        assert_eq!(cfg.contracts.len(), 1);
+        assert!(
+            warnings.iter().any(|w| w.to_ascii_lowercase().contains("permission")),
+            "expected a key permission warning, got: {:?}",
+            warnings
+        );
+
+        // Strict mode: the same warning becomes an error.
+        let err = load_config_with_warnings(&cli, true).unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("permission"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -9,7 +9,7 @@ The Helm chart in [`deploy/helm/txwatch`](../deploy/helm/txwatch) deploys TxWatc
 | Cursors | A PersistentVolumeClaim is mounted at `/data`; set `cursor_file = "/data/cursors.json"` so restarts resume where they left off. |
 | Readiness | With `metrics.enabled`, `/healthz` is the liveness probe and `/readyz` (200 once a poll has recently succeeded) is the readiness probe. |
 | Single replica | Cursors are per process, so a second replica would send every alert twice. The Deployment is fixed at `replicas: 1` with the `Recreate` strategy, so the old pod is gone before the new one starts. |
-| Shutdown | TxWatch currently shuts down gracefully on SIGINT only. A `preStop` hook sends SIGINT to PID 1 before the kubelet's SIGTERM, so in-flight deliveries finish and cursors are saved within `terminationGracePeriodSeconds`. |
+| Shutdown | TxWatch handles SIGTERM gracefully: on SIGTERM it stops polling, finishes in-flight webhook deliveries (including retries) and saves cursors before exiting. `terminationGracePeriodSeconds` defaults to a value derived from the worst-case delivery time (all retries with backoff), so the kubelet does not kill the pod mid-delivery. Override it with `--set terminationGracePeriodSeconds=<seconds>` if you have raised retry counts or timeouts. |
 
 ## Install
 
@@ -25,7 +25,64 @@ helm install txwatch deploy/helm/txwatch \
 ```
 
 Use `secret.create=false` with `secret.existingSecret=<name>` to manage the Secret yourself
-(e.g. with External Secrets or Sealed Secrets).
+(e.g. with External Secrets or Sealed Secrets). Likewise, `existingConfigMap=<name>` mounts a
+ConfigMap you manage yourself at `/config/txwatch.toml` instead of rendering `values.config`.
+
+## Mounting certificates and template files
+
+The Deployment only mounts the config and data volumes by default. Features that read files
+(`client_cert`, `client_key`, `ca_cert`, `template_file`, `include`) need extra mounts, which the
+chart exposes through `extraVolumes` and `extraVolumeMounts` (standard Kubernetes volume and
+volumeMount specs).
+
+### mTLS client certificates
+
+```yaml
+# values.yaml
+extraVolumes:
+  - name: mtls
+    secret:
+      secretName: txwatch-mtls
+      defaultMode: 0400
+extraVolumeMounts:
+  - name: mtls
+    mountPath: /etc/txwatch/mtls
+    readOnly: true
+config: |
+  [webhook]
+  url = "https://hooks.internal.example/notify"
+  client_cert = "/etc/txwatch/mtls/client.crt"
+  client_key = "/etc/txwatch/mtls/client.key"
+  ca_cert = "/etc/txwatch/mtls/ca.crt"
+```
+
+The Secret `txwatch-mtls` must contain the `client.crt`, `client.key` and `ca.crt` keys.
+
+### Template files and includes
+
+```yaml
+# values.yaml
+extraVolumes:
+  - name: templates
+    configMap:
+      name: txwatch-templates
+extraVolumeMounts:
+  - name: templates
+    mountPath: /etc/txwatch/templates
+    readOnly: true
+config: |
+  [webhook]
+  url = "https://hooks.internal.example/notify"
+  template_file = "/etc/txwatch/templates/alert.tmpl"
+  include = ["/etc/txwatch/templates/common.tmpl"]
+```
+
+## Verifying release artifacts
+
+Each release publishes SHA-256 checksums, a signed checksum file, a CycloneDX SBOM and build
+provenance attestations for the binaries and container images. See
+[`docs/release-verification.md`](release-verification.md) for the full verification commands
+(`sha256sum -c`, `cosign verify-blob`, `cosign verify-attestation` and `gh attestation verify`).
 
 The default values ship `webhook_secret = "${WEBHOOK_SECRET:-}"` with no Secret, so a bare
 `helm install txwatch deploy/helm/txwatch` starts without crash-looping: an unset
@@ -48,4 +105,6 @@ The ServiceMonitor scrapes `/metrics` with `job="txwatch"`, which the bundled al
 ## Values
 
 See [`values.yaml`](../deploy/helm/txwatch/values.yaml) for every option: `image`, `config`,
-`secret`, `env`, `persistence`, `metrics`, `resources`, security contexts and scheduling.
+`existingConfigMap`, `secret`, `existingSecret`, `env`, `extraVolumes`, `extraVolumeMounts`,
+`persistence`, `metrics`, `resources`, `terminationGracePeriodSeconds`, security contexts and
+scheduling.

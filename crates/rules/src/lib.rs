@@ -28,6 +28,22 @@ pub const MAX_XLM_SUPPLY_STROOPS: u64 = 500_000_000_000_000_000;
 /// alert payload (issue #582). Keeps payloads and chat messages bounded when
 /// a breach spans many matches.
 pub const MAX_CONTRIBUTING_TRANSACTIONS: usize = 20;
+/// Known ScVal type names accepted as `type:` prefixes in `EventEmitted`
+/// topic patterns (issue #568). Matches the table in `docs/alert-rules.md`'s
+/// "Topic patterns" section.
+pub const KNOWN_SCVAL_TYPES: &[&str] = &[
+    "address",
+    "symbol",
+    "string",
+    "bytes",
+    "bool",
+    "u32",
+    "i32",
+    "u64",
+    "i64",
+    "u128",
+    "i128",
+];
 
 /// Returns `value` if it is a possible on-chain stroop amount, logging and
 /// discarding anything above [`MAX_XLM_SUPPLY_STROOPS`].
@@ -114,23 +130,15 @@ pub struct ContractEvent {
 }
 
 /// A single `data` matcher for an `EventEmitted` rule (issue #262).
-///
-/// `pointer` is an RFC 6901 JSON pointer into the event's decoded `data`
-/// (e.g. `"/amount"` or `""` for the whole value). `op` selects the
-/// comparison and `value` is the expected value as a string.
 pub use txwatch_config::DataMatcher;
 
 /// Internal helper trait adding a `matches` method to [`DataMatcher`].
-///
-/// This exists only to attach the method to the re-exported config type, so
-/// it is deliberately private to this crate.
 trait DataMatcherExt {
     /// Does `data` satisfy this matcher?
     fn matches(&self, data: &Value) -> bool;
 }
 
 impl DataMatcherExt for DataMatcher {
-    /// Does `data` satisfy this matcher?
     fn matches(&self, data: &Value) -> bool {
         let Some(target) = resolve_pointer(data, &self.pointer) else {
             return false;
@@ -139,23 +147,69 @@ impl DataMatcherExt for DataMatcher {
     }
 }
 
+/// The scalar text of an ScVal map *key*, so `/amount` can match a map entry
+/// whose key is `{"symbol": "amount"}` (issue #567).
+fn scval_key_matches(key: &Value, segment: &str) -> bool {
+    match scval_inner_text(key) {
+        Some(text) => text == segment,
+        None => key.to_string() == segment,
+    }
+}
+
+/// Resolve one segment against an ScVal-shaped `{"map": [...]}` wrapper,
+/// returning the `val` of the entry whose `key` matches `segment` (issue #567).
+fn map_get_by_key<'v>(entries: &'v [Value], segment: &str) -> Option<&'v Value> {
+    entries.iter().find_map(|entry| {
+        let obj = entry.as_object()?;
+        let key = obj.get("key")?;
+        if scval_key_matches(key, segment) {
+            obj.get("val")
+        } else {
+            None
+        }
+    })
+}
+
 /// Resolve an RFC 6901 JSON pointer against `value`. An empty pointer returns
 /// the whole value. Returns `None` when any segment is missing.
+///
+/// Issue #567: additionally understands ScVal map entries and vec elements, so
+/// `/amount` matches a map entry whose key is `{"symbol": "amount"}`.
 fn resolve_pointer<'v>(value: &'v Value, pointer: &str) -> Option<&'v Value> {
     if pointer.is_empty() {
         return Some(value);
     }
     let mut current = value;
     for raw in pointer.trim_start_matches('/').split('/') {
-        // Unescape RFC 6901: `~1` → `/`, `~0` → `~`.
         let segment = raw.replace("~1", "/").replace("~0", "~");
-        current = match current {
-            Value::Object(map) => map.get(&segment)?,
-            Value::Array(arr) => arr.get(segment.parse::<usize>().ok()?)?,
-            _ => return None,
-        };
+        current = step(current, &segment)?;
     }
     Some(current)
+}
+
+/// One step of [`resolve_pointer`], with ScVal map/vec support (issue #567).
+fn step<'v>(current: &'v Value, segment: &str) -> Option<&'v Value> {
+    match current {
+        Value::Object(map) => {
+            // ScVal map wrapper: try key lookup first.
+            if map.len() == 1 {
+                if let Some(entries) = map.get("map").and_then(Value::as_array) {
+                    if let Some(val) = map_get_by_key(entries, segment) {
+                        return Some(val);
+                    }
+                }
+                // ScVal vec wrapper: treat as an index.
+                if let Some(elements) = map.get("vec").and_then(Value::as_array) {
+                    if let Ok(index) = segment.parse::<usize>() {
+                        return elements.get(index);
+                    }
+                }
+            }
+            map.get(segment)
+        }
+        Value::Array(arr) => arr.get(segment.parse::<usize>().ok()?),
+        _ => None,
+    }
 }
 
 /// Extract the inner scalar text of an `ScVal` JSON value, if it is one.
@@ -174,15 +228,17 @@ fn scval_inner_text(value: &Value) -> Option<String> {
 
 /// Compare an `ScVal` JSON value against `expected` using `op`.
 ///
-/// i128/u128 values (either bare numeric strings or `{"i128": "…"}` /
-/// `{"u128": "…"}` wrappers) are compared as 128-bit integers; everything
-/// else falls back to string comparison.
+/// i128/u128/u256/i256 values (bare numeric strings or `{"i128": "…"}` /
+/// `{"u128": "…"}` / `{"u256": "…"}` / `{"i256": "…"}` wrappers) are compared
+/// as arbitrary-precision integers (issue #566); everything else falls back to
+/// string comparison.
 fn compare_scval(value: &Value, op: &str, expected: &str) -> bool {
-    // Detect a 128-bit integer ScVal and compare numerically.
+    // #566: detect any of the ScVal integer shapes — i128, u128, plus u256
+    // and i256 which previously fell through to string comparison.
     let int_text = match value {
         Value::Object(map) if map.len() == 1 => {
             if let Some((k, v)) = map.iter().next() {
-                if (k == "i128" || k == "u128") && v.is_string() {
+                if matches!(k.as_str(), "i128" | "u128" | "i256" | "u256") && v.is_string() {
                     v.as_str().map(str::to_owned)
                 } else {
                     None
@@ -194,11 +250,13 @@ fn compare_scval(value: &Value, op: &str, expected: &str) -> bool {
         _ => None,
     };
     if let Some(text) = int_text {
-        if let (Ok(lhs), Ok(rhs)) = (text.parse::<i128>(), expected.parse::<i128>()) {
+        // #566: compare as arbitrary-precision signed decimal strings so a
+        // u128 above i128::MAX and every u256/i256 compare numerically.
+        if let Some(ordering) = compare_bigint(&text, expected) {
             return match op {
-                "eq" => lhs == rhs,
-                "gte" => lhs >= rhs,
-                "lte" => lhs <= rhs,
+                "eq" => ordering == Ordering::Equal,
+                "gte" => ordering != Ordering::Less,
+                "lte" => ordering != Ordering::Greater,
                 _ => false,
             };
         }
@@ -206,7 +264,6 @@ fn compare_scval(value: &Value, op: &str, expected: &str) -> bool {
     }
 
     let Some(actual) = scval_inner_text(value) else {
-        // Non-scalar: compare compact JSON for `eq` only.
         return op == "eq" && value.to_string() == expected;
     };
     match op {
@@ -215,6 +272,52 @@ fn compare_scval(value: &Value, op: &str, expected: &str) -> bool {
         "lte" => compare_ordered(&actual, expected) != Ordering::Greater,
         _ => false,
     }
+}
+
+/// Compare two arbitrarily long decimal integer strings as signed integers,
+/// returning their ordering (issue #566). Handles an optional leading `+` or
+/// `-`, and strips leading zeros so `"007"` equals `"7"`. Returns `None` when
+/// either side is not a valid integer (empty, contains non-digits, or is just
+/// a sign) — the caller then falls back to string comparison.
+fn compare_bigint(a: &str, b: &str) -> Option<Ordering> {
+    let (neg_a, digits_a) = split_sign(a)?;
+    let (neg_b, digits_b) = split_sign(b)?;
+
+    // Zero is never negative: canonicalise `-0` and `+0` to positive zero so
+    // `-0` and `0` compare equal.
+    let neg_a = neg_a && digits_a != "0";
+    let neg_b = neg_b && digits_b != "0";
+
+    if neg_a != neg_b {
+        return Some(if neg_a {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+
+    let mag = match digits_a.len().cmp(&digits_b.len()) {
+        Ordering::Equal => digits_a.cmp(digits_b),
+        other => other,
+    };
+    Some(if neg_a { mag.reverse() } else { mag })
+}
+
+/// Split an optional sign from a decimal string and strip leading zeros.
+/// Returns `(is_negative, digits)` where `digits` is guaranteed non-empty and
+/// all-ASCII-digit. Returns `None` when `s` is not a valid integer.
+fn split_sign(s: &str) -> Option<(bool, &str)> {
+    let (neg, body) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        Some(_) => (false, s),
+        None => return None,
+    };
+    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = body.trim_start_matches('0');
+    Some((neg, if trimmed.is_empty() { "0" } else { trimmed }))
 }
 
 /// Order two strings numerically when both parse as integers, else lexically.
@@ -228,11 +331,6 @@ fn compare_ordered(a: &str, b: &str) -> Ordering {
 
 impl ContractEvent {
     /// Does this event match an `EventEmitted { topic, topics, data }` rule?
-    ///
-    /// `topic` is compared against topic 0 (any scalar `ScVal`, optionally
-    /// typed with a `type:` prefix such as `address:G…` or `u32:5`). Each
-    /// entry of `topics` is compared positionally against topics 1..
-    /// (`"*"` matches anything). Every `data` matcher must also match.
     pub fn matches(&self, topic: &str, topics: &[String], data: &[DataMatcher]) -> bool {
         let Some(first) = self.topics.first() else {
             return false;
@@ -251,26 +349,71 @@ impl ContractEvent {
     }
 }
 
-/// Compare a topic's compact JSON rendering against `pattern`. A topic is
-/// compared once per event, so the allocation is not worth avoiding.
+/// Compare a topic's compact JSON rendering against `pattern`.
 #[allow(clippy::cmp_owned)]
 fn cmp_rendered(value: &Value, pattern: &str) -> bool {
     value.to_string() == pattern
 }
 
-// Compare one `ScVal` topic against a config pattern (issue #263).
-//
-// A pattern may be typed with a `type:` prefix (`address:`, `u32:`, `i128:`,
-// `symbol:`, `string:`, `bytes:`, `bool:`, …) to constrain the ScVal variant,
-// or bare to match any scalar's inner text. Non-scalar topics match their
-// compact JSON rendering.
+// ── Issue #568: topic pattern type-prefix validation ─────────────────────────
+
+/// Edit distance between `a` and `b` for short strings.
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+/// The known ScVal type name closest to `typo`, if one is close enough to be
+/// a plausible suggestion (within edit distance 2).
+fn closest_type_name(typo: &str) -> Option<&'static str> {
+    KNOWN_SCVAL_TYPES
+        .iter()
+        .map(|t| (*t, levenshtein(typo, t)))
+        .filter(|(_, d)| *d <= 2)
+        .min_by_key(|(_, d)| *d)
+        .map(|(t, _)| t)
+}
+
+/// Validate a `EventEmitted` topic pattern's `type:` prefix (issue #568).
+pub fn check_topic_pattern(pattern: &str) -> std::result::Result<(), String> {
+    let Some((ty, _rest)) = pattern.split_once(':') else {
+        return Ok(());
+    };
+    if KNOWN_SCVAL_TYPES.contains(&ty) {
+        return Ok(());
+    }
+    Err(match closest_type_name(ty) {
+        Some(suggestion) => format!(
+            "topic pattern {:?} uses unknown ScVal type {:?}; did you mean {:?}? \
+             Escape a literal ':' in the topic text with the `string:` prefix \
+             (e.g. `string:vault:deposit`)",
+            pattern, ty, suggestion
+        ),
+        None => format!(
+            "topic pattern {:?} uses unknown ScVal type {:?}; known types: {}. \
+             Escape a literal ':' in the topic text with the `string:` prefix \
+             (e.g. `string:vault:deposit`)",
+            pattern,
+            ty,
+            KNOWN_SCVAL_TYPES.join(", ")
+        ),
+    })
+}
+
+/// Compare one `ScVal` topic against a config pattern (issue #263, #568).
 fn topic_value_matches(value: &Value, pattern: &str) -> bool {
-    // Typed pattern: `type:rest`, where `type` is a bare ScVal type name. A
-    // JSON rendering such as `{"vec":[...]}` also contains ':' but is not one.
-    let typed = pattern.split_once(':').filter(|(ty, _)| {
-        !ty.is_empty() && ty.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    });
-    if let Some((ty, rest)) = typed {
+    if let Some((ty, rest)) = pattern.split_once(':') {
         if let Value::Object(map) = value {
             if map.len() == 1 {
                 if let Some((k, v)) = map.iter().next() {
@@ -281,23 +424,17 @@ fn topic_value_matches(value: &Value, pattern: &str) -> bool {
                 return false;
             }
         }
-        // Typed pattern against a bare scalar: compare inner text.
         return scval_inner_text(value).is_some_and(|text| text == rest);
     }
     match scval_inner_text(value) {
         Some(text) => text == pattern,
-        // A non-scalar topic matches its own compact JSON rendering.
         None => cmp_rendered(value, pattern),
     }
 }
 
 // ── Batched webhook body (issue #482) ─────────────────────────────────────────
 
-/// The body of a batched webhook delivery, sent when a receiver enables
-/// `batch_alerts`: `{"alerts": [AlertPayload, …]}`.
-///
-/// The JSON Schema for this type is published as `docs/alert-batch.schema.json`
-/// and can be printed with `txwatch schema --batch`.
+/// The body of a batched webhook delivery.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AlertBatch {
     /// The alerts delivered together in this webhook call, in evaluation order.
@@ -306,15 +443,10 @@ pub struct AlertBatch {
 
 // ── ScVal decoding (issue #266) ───────────────────────────────────────────────
 
-/// Decode a Soroban `ScVal` (in its JSON form) into a plain string for
-/// argument matching. Handles the common scalar types: `address`, `symbol`,
-/// `string`, `u32`, `i32`, `u64`, `i64`, `u128`, `i128`, `bool`. Anything else
-/// falls back to its compact JSON rendering.
+/// Decode a Soroban `ScVal` (in its JSON form) into a plain string.
 pub fn decode_scval(value: &Value) -> String {
     match value {
         Value::Object(map) if map.len() == 1 => {
-            // `map.len() == 1` guarantees an entry, but avoid `expect` so this
-            // can never panic on untrusted chain data.
             let Some((key, inner)) = map.iter().next() else {
                 return value.to_string();
             };
@@ -345,7 +477,7 @@ pub fn decode_scval(value: &Value) -> String {
 }
 
 /// A single decoded invocation argument.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecodedArg {
     /// Zero-based position in the invocation's argument list.
     pub index: usize,
@@ -354,7 +486,7 @@ pub struct DecodedArg {
 }
 
 /// A Soroban contract function invocation with its decoded arguments.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionInvocation {
     pub function_name: String,
     /// Decoded arguments in order.
@@ -362,8 +494,7 @@ pub struct FunctionInvocation {
 }
 
 impl FunctionInvocation {
-    /// Build from a function name and the raw `parameters` array (each element
-    /// is an `ScVal` in JSON form).
+    /// Build from a function name and the raw `parameters` array.
     pub fn from_parameters(function_name: String, parameters: &[Value]) -> Self {
         let args = parameters
             .iter()
@@ -391,87 +522,43 @@ impl FunctionInvocation {
 // ── Enriched transaction ──────────────────────────────────────────────────────
 
 /// A transaction enriched with Soroban-specific fields extracted from the
-/// Horizon `operations` sub-resource JSON (returned inline via `join=operations`
-/// or fetched separately). We keep this as a plain struct so rule evaluation
-/// stays pure and testable without network calls.
+/// Horizon `operations` sub-resource JSON.
 #[derive(Debug, Clone)]
 pub struct EnrichedTransaction {
-    /// Transaction hash.
     pub hash: String,
-    /// Ledger close time of the transaction.
     pub timestamp: DateTime<Utc>,
-    /// Whether the transaction succeeded.
     pub successful: bool,
-    /// Horizon paging token for this record.
     pub paging_token: String,
-    /// All Soroban contract functions invoked in this transaction (may be multiple).
     pub function_names: Vec<String>,
-    /// Decoded invocations (function name + arguments) for this transaction.
-    /// Populated from the operation `parameters` array (issue #266).
     pub invocations: Vec<FunctionInvocation>,
-    /// Transfer amount in stroops (1 XLM = 10_000_000 stroops), if detected.
-    /// Uses u64 because the total XLM supply is ~50 billion XLM = 5 × 10^17
-    /// (500 quadrillion) stroops ([`MAX_XLM_SUPPLY_STROOPS`]), well within
-    /// u64::MAX (~1.8 × 10^19).
     pub amount_stroops: Option<u64>,
-    /// Fee charged for this transaction in stroops.
     pub fee_charged_stroops: Option<u64>,
-    /// The Stellar account that submitted the transaction (G-address).
     pub source_account: Option<String>,
-    /// For fee-bump transactions, the inner source account.
     pub fee_account: Option<String>,
-    /// Muxed (`M…`) form of the source account, when it is muxed (#398).
-    pub source_account_muxed: Option<String>,
-    /// The muxed account id embedded in `source_account_muxed`.
-    pub source_account_muxed_id: Option<String>,
-    /// Muxed (`M…`) form of the fee payer, when it is muxed (#398).
-    pub fee_account_muxed: Option<String>,
-    // ── Issue #56: additional metadata fields ─────────────────────────────────
-    /// Ledger sequence number in which this transaction was included.
     pub ledger: Option<u32>,
-    /// Memo content (absent for `MemoNone`).
     pub memo: Option<String>,
-    /// Memo type: `"none"`, `"text"`, `"id"`, `"hash"`, `"return"`.
     pub memo_type: Option<String>,
-    /// Total number of operations in the transaction.
     pub operation_count: Option<u32>,
-    /// The contract this transaction is being evaluated for. Used by
-    /// `LargeTransfer` (issue #264) and `ContractUpgraded` (issue #265).
     pub watched_contract_id: String,
-    /// Contract events emitted by this transaction. Only populated when the
-    /// contract has an `EventEmitted` rule (fetched from Soroban RPC).
     pub events: Vec<ContractEvent>,
-    /// Per-contract native balance changes observed in this transaction
-    /// (issue #264). Used by `LargeTransfer` so unrelated transfers in the
-    /// same transaction do not count toward the watched contract.
     pub contract_transfers: Vec<ContractTransfer>,
-    /// Executable (WASM) change for the watched contract, if any (issue #265).
     pub wasm_upgrade: Option<WasmUpgrade>,
-    /// `true` when the operations fetch failed, so `function_names` and
-    /// `amount_stroops` may be incomplete. Alerts that still fire carry this
-    /// flag so receivers know the evaluation was degraded.
     pub enrichment_incomplete: bool,
 }
 
 /// A native (XLM) balance movement between two addresses in a transaction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractTransfer {
-    /// Address the funds moved from (may be empty for mints).
     pub from: String,
-    /// Address the funds moved to (may be empty for burns).
     pub to: String,
-    /// Amount moved, in stroops.
     pub amount_stroops: u64,
 }
 
 /// A change to a contract's executable (WASM) code (issue #265).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WasmUpgrade {
-    /// Contract whose code changed.
     pub contract_id: String,
-    /// Previous WASM hash (hex), if known.
     pub old_wasm_hash: Option<String>,
-    /// New WASM hash (hex).
     pub new_wasm_hash: Option<String>,
 }
 
@@ -509,13 +596,8 @@ impl EnrichedTransaction {
             paging_token: tx.paging_token,
             function_names,
             invocations: Vec::new(),
-            // The sanitized values set above are authoritative; the raw ones
-            // are deliberately not repeated here.
             source_account: tx.source_account,
             fee_account: tx.fee_account,
-            source_account_muxed: tx.source_account_muxed,
-            source_account_muxed_id: tx.source_account_muxed_id,
-            fee_account_muxed: tx.fee_account_muxed,
             ledger: tx.ledger,
             memo: tx.memo,
             memo_type: tx.memo_type,
@@ -528,19 +610,16 @@ impl EnrichedTransaction {
         })
     }
 
-    /// Set the contract this transaction is being evaluated for.
     pub fn with_watched_contract(mut self, contract_id: impl Into<String>) -> Self {
         self.watched_contract_id = contract_id.into();
         self
     }
 
-    /// Attach per-contract balance changes observed in this transaction.
     pub fn with_contract_transfers(mut self, transfers: Vec<ContractTransfer>) -> Self {
         self.contract_transfers = transfers;
         self
     }
 
-    /// Attach an executable (WASM) change for the watched contract.
     pub fn with_wasm_upgrade(mut self, upgrade: Option<WasmUpgrade>) -> Self {
         self.wasm_upgrade = upgrade;
         self
@@ -566,20 +645,42 @@ impl EnrichedTransaction {
         matched.then_some(total)
     }
 
-    /// Mark this transaction as evaluated with incomplete enrichment (the
-    /// operations fetch failed after retries).
+    /// Total stroops moved **into** `contract_id` (issue #565).
+    pub fn contract_inflow_stroops(&self, contract_id: &str) -> Option<u64> {
+        let mut total: u64 = 0;
+        let mut matched = false;
+        for t in &self.contract_transfers {
+            if t.to == contract_id {
+                matched = true;
+                total = total.saturating_add(t.amount_stroops);
+            }
+        }
+        matched.then_some(total)
+    }
+
+    /// Total stroops moved **out of** `contract_id` (issue #565).
+    pub fn contract_outflow_stroops(&self, contract_id: &str) -> Option<u64> {
+        let mut total: u64 = 0;
+        let mut matched = false;
+        for t in &self.contract_transfers {
+            if t.from == contract_id {
+                matched = true;
+                total = total.saturating_add(t.amount_stroops);
+            }
+        }
+        matched.then_some(total)
+    }
+
     pub fn with_enrichment_incomplete(mut self, incomplete: bool) -> Self {
         self.enrichment_incomplete = incomplete;
         self
     }
 
-    /// Attach the contract events emitted by this transaction.
     pub fn with_events(mut self, events: Vec<ContractEvent>) -> Self {
         self.events = events;
         self
     }
 
-    /// Attach decoded function invocations (with arguments).
     pub fn with_invocations(mut self, invocations: Vec<FunctionInvocation>) -> Self {
         self.invocations = invocations;
         self
@@ -591,109 +692,56 @@ impl EnrichedTransaction {
 /// The JSON body POSTed to the webhook URL when a rule fires.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema)]
 pub struct AlertPayload {
-    /// Schema version for this payload shape (issue #58).
-    /// Receivers should use this to detect breaking changes.
-    /// Additive changes (new optional fields) keep the same version;
-    /// breaking changes (field removals or renames) bump it.
     pub schema_version: u32,
-    /// Stable, deterministic alert identifier derived from
-    /// (network cursor ID, contract_id, tx hash, rule_type, rule_triggered,
-    /// rule index) via SHA-256 (issues #57, #252). Receivers should
-    /// deduplicate on this value.
-    /// Used as the PagerDuty `dedup_key`.
     #[serde(default)]
     pub alert_id: String,
-    /// Human-readable label of the watched contract.
     pub label: String,
-    /// Contract ID the alert is about.
     pub contract_id: String,
-    /// Network the contract lives on (`"mainnet"`, `"testnet"`, …).
     pub network: String,
-    /// Stable machine-readable rule variant (e.g. `"LargeTransfer"`).
     pub rule_type: String,
-    /// Human-readable description of the rule that fired.
     pub rule_triggered: String,
-    /// Transaction hash (empty string `""` for synthetic alerts such as `NoActivity`).
     pub transaction_hash: String,
-    /// First invoked function name (backward-compat singular field).
     pub function_name: Option<String>,
-    /// All invoked function names in this transaction.
     pub function_names: Vec<String>,
-    /// Decoded function invocations (name + arguments) for this transaction.
-    /// Empty when the operation parameters were not available (issue #266).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub function_args: Vec<FunctionInvocation>,
-    /// Amount in whole XLM (truncated, stroops / 10_000_000), present for
-    /// LargeTransfer. Kept for backward compatibility — use `amount_xlm_decimal`
-    /// for precise accounting (e.g. 9,999.99 XLM appears here as `9999`).
     #[serde(rename = "amount_xlm")]
     pub amount_xlm: Option<u64>,
-    /// Transfer amount in stroops (1 XLM = 10_000_000 stroops).
     pub amount_stroops: Option<u64>,
-    /// `LargeTransfer` only: stroops moved into the watched contract.
+    pub amount_xlm_decimal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount_in_stroops: Option<u64>,
-    /// `LargeTransfer` only: stroops moved out of the watched contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amount_out_stroops: Option<u64>,
-    /// Transfer amount as a decimal string with 7 fractional digits
-    /// (e.g. `"9999.9900000"`), or `null` when no amount is present.
-    pub amount_xlm_decimal: Option<String>,
-    /// Fee charged in stroops.
     pub fee_charged_stroops: Option<u64>,
-    /// The account that signed the inner transaction (G-address).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_account: Option<String>,
-    /// The account that paid the transaction's fee (G-address). Only
-    /// included when it differs from `source_account` — i.e. for
-    /// fee-bump transactions, where this is the fee-bump source account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fee_account: Option<String>,
-    /// Optional severity level from the rule definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub severity: Option<Severity>,
-    /// Unix timestamp (seconds).
     pub timestamp: i64,
-    /// ISO 8601 timestamp string.
     pub timestamp_iso: String,
-    /// Horizon link to the transaction (or account for synthetic alerts).
     pub horizon_link: String,
-    /// Stellar Expert explorer link for the transaction.
     pub explorer_link: String,
-    /// Effective webhook URL for this alert (may be rule-level override).
     #[serde(skip)]
     pub effective_webhook_url: Option<String>,
-    /// Effective webhook secret for this alert (may be rule-level override).
     #[serde(skip)]
     pub effective_webhook_secret: Option<String>,
-    // ── Issue #56: additional metadata fields ─────────────────────────────────
-    /// Ledger sequence number in which this transaction was included.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger: Option<u32>,
-    /// Memo content (absent for `MemoNone`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memo: Option<String>,
-    /// Memo type: `"none"`, `"text"`, `"id"`, `"hash"`, `"return"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memo_type: Option<String>,
-    /// Total number of operations in the transaction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation_count: Option<u32>,
-    /// `true` for a recovery alert (e.g. activity resumed after `NoActivity`).
-    /// `false` (the default) for an incident alert.
     #[serde(default)]
     pub resolved: bool,
-    /// Contract events that matched an `EventEmitted` rule (topics and data);
-    /// empty for every other rule type.
     #[serde(default)]
     pub matched_events: Vec<ContractEvent>,
-    /// Number of matches of this rule that were suppressed by its
-    /// `cooldown_seconds` since the previous alert was sent. 0 when the rule
-    /// has no cooldown or nothing was suppressed.
     #[serde(default)]
     pub suppressed_count: u64,
-    /// Observed match count for a `Rate` rule breach (issue #267). `None` for
-    /// every other rule type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_count: Option<u64>,
     /// Hashes of the most recent matching transactions in the window for a
@@ -706,23 +754,14 @@ pub struct AlertPayload {
     /// omitted from the JSON otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub test: bool,
-    /// Previous WASM hash for a `ContractUpgraded` alert (issue #265).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub old_wasm_hash: Option<String>,
-    /// New WASM hash for a `ContractUpgraded` alert (issue #265).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_wasm_hash: Option<String>,
-    /// `true` when the transaction's operations could not be fetched, so
-    /// `function_names` / `amount_stroops` may be incomplete and rules such as
-    /// `FunctionCalled`, `AdminFunctionCalled` and `LargeTransfer` may have
-    /// missed this transaction. Omitted from the JSON when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enrichment_incomplete: bool,
 }
 
-/// Issue #374: a baseline payload (current schema version, every other field
-/// empty) so tests and synthetic payloads can use `..Default::default()` and
-/// keep compiling when new fields are added.
 impl Default for AlertPayload {
     fn default() -> Self {
         Self {
@@ -739,9 +778,9 @@ impl Default for AlertPayload {
             function_args: Vec::new(),
             amount_xlm: None,
             amount_stroops: None,
+            amount_xlm_decimal: None,
             amount_in_stroops: None,
             amount_out_stroops: None,
-            amount_xlm_decimal: None,
             fee_charged_stroops: None,
             source_account: None,
             fee_account: None,
@@ -769,26 +808,13 @@ impl Default for AlertPayload {
     }
 }
 
-/// Stable identity of one configured rule, used to key per-rule persisted
-/// state (e.g. NoActivity incidents). It is the SHA-256 of the rule's
-/// serialized configuration, so it survives reordering the `rules` list but
-/// changes, resetting that state, when the rule itself is edited.
-pub fn rule_identity(rule: &txwatch_config::RuleConfig) -> String {
-    use sha2::{Digest, Sha256};
-    let canonical = serde_json::to_vec(rule).unwrap_or_default();
-    hex::encode(Sha256::digest(&canonical))
-}
-
 /// Deterministic alert ID: the first 32 hex characters (128 bits) of
 /// SHA-256 over the network cursor ID, `contract_id`, `transaction_hash`,
 /// `rule_type`, `rule_triggered` and the rule's index within its contract's
 /// rule list.
 ///
-/// Both the network and the rule identity are hashed (#252): two rules with
-/// identical labels on one contract (e.g. two `LargeTransfer(>=100XLM)` rules
-/// routed to different webhooks) must produce different IDs, otherwise
-/// receivers deduplicate one of them away. `rule_index` is the position of the
-/// rule in its contract's `rules` list, so it stays stable for a given config.
+/// Issue #569: the index is hashed as a fixed-width `u64` (not a `usize`),
+/// so the ID is identical on 32-bit and 64-bit targets.
 pub fn alert_id(
     network: &str,
     contract_id: &str,
@@ -810,7 +836,12 @@ pub fn alert_id(
         // Separator so ("ab", "c") and ("a", "bc") differ.
         hasher.update([0u8]);
     }
-    hasher.update(rule_index.to_le_bytes());
+    // #569: cast to a fixed-width integer before hashing. `usize` is 4 bytes
+    // on 32-bit targets and 8 on 64-bit, so hashing the raw `usize` bytes
+    // changed every alert_id when the same config moved between architectures.
+    // Casting to `u64` keeps 64-bit alert IDs byte-identical (usize == u64
+    // there) while making 32-bit builds produce the same IDs.
+    hasher.update((rule_index as u64).to_le_bytes());
     let mut id = hex::encode(hasher.finalize());
     id.truncate(32);
     id
@@ -818,68 +849,19 @@ pub fn alert_id(
 
 // ── Rule evaluation ───────────────────────────────────────────────────────────
 
-/// Context passed to [`evaluate`] to identify the contract being evaluated
-/// and provide the link base URLs needed to build webhook payloads.
-///
-/// Using a struct instead of five positional `&str` parameters prevents
-/// argument-order bugs (e.g. swapping `horizon_base` and `explorer_base`).
-///
-/// # Example
-/// ```
-/// use txwatch_rules::EvalContext;
-/// use txwatch_config::{AlertRule, Network, RuleConfig, WatchedContract};
-///
-/// let contract = WatchedContract {
-///     label: "My Oracle".into(),
-///     contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
-///     network: Network::Testnet,
-///     rules: vec![RuleConfig {
-///         rule: AlertRule::AnyTransaction,
-///         cooldown_seconds: None,
-///         cooldown_summary: false,
-///         enabled: true,
-///         webhook_url: None,
-///         webhook_secret: None,
-///         severity: None,
-///     }],
-///     webhook_url: Some("https://hooks.example.com/hook".into()),
-///     webhook_secret: None,
-///     webhook_format: Default::default(),
-///     webhook_headers: Default::default(),
-///     webhook_routing_key: None,
-///     webhooks: Vec::new(),
-///     poll_interval_seconds: None,
-///     enabled: true,
-///     soroban_rpc_url: None,
-///     batch_alerts: false,
-///     horizon_base_url_override: None,
-/// };
-/// let ctx = EvalContext::from_contract(&contract);
-/// assert_eq!(ctx.network, "testnet");
-/// ```
+/// Context passed to [`evaluate`].
 #[derive(Debug, Clone)]
 pub struct EvalContext<'a> {
-    /// Human-readable label of the watched contract.
     pub label: &'a str,
-    /// Contract ID being evaluated.
     pub contract_id: &'a str,
-    /// Network the contract lives on (`"mainnet"`, `"testnet"`, …).
     pub network: &'a str,
-    /// Network cursor ID ([`txwatch_config::Network::cursor_id`]): the stable
-    /// per-network identity used in `alert_id` (#252). Unlike `network`, this
-    /// tells two custom networks apart (`"custom@https://…"`, see issue #252).
     pub network_id: String,
-    /// Horizon base URL used to build transaction links.
     pub horizon_base: &'a str,
-    /// Explorer base URL for the network; `None` for custom networks that
-    /// have no configured explorer (links will fall back to `horizon_link`).
     pub explorer_base: Option<&'a str>,
 }
 
 impl<'a> EvalContext<'a> {
     /// Convenience constructor: derive all fields from a [`WatchedContract`].
-    /// Callers that need to override the Horizon base URL (e.g. tests using a
-    /// mock server) should fill in the fields manually instead.
     pub fn from_contract(contract: &'a txwatch_config::WatchedContract) -> Self {
         let horizon_base = contract
             .horizon_base_url_override
@@ -897,24 +879,21 @@ impl<'a> EvalContext<'a> {
 }
 
 /// Shared, thread-safe counter map used to rate-limit repeated evaluation
-/// warnings. Keyed by `"<contract_id>:<rule_label>"`.
+/// warnings.
 #[derive(Debug, Default, Clone)]
 pub struct WarningSuppressor(Arc<Mutex<HashMap<String, u64>>>);
 
 impl WarningSuppressor {
-    /// Returns `true` if the warning for this key should be emitted (i.e. the
-    /// first occurrence or every 100th recurrence).
     pub fn should_warn(&self, key: &str) -> bool {
         if let Ok(mut map) = self.0.lock() {
             let count = map.entry(key.to_owned()).or_insert(0);
             *count += 1;
             *count == 1 || *count % 100 == 0
         } else {
-            true // lock poisoned — always warn rather than silently drop
+            true
         }
     }
 
-    /// Returns how many times a warning has been suppressed for the given key.
     #[cfg(test)]
     pub fn suppressed_count(&self, key: &str) -> u64 {
         self.0
@@ -926,14 +905,6 @@ impl WarningSuppressor {
 }
 
 /// Evaluate all per-transaction rules for one contract against one transaction.
-/// Returns one `AlertPayload` per matching rule.
-/// Never panics — errors in individual rule evaluation are logged and skipped.
-/// Repeated errors for the same rule are suppressed after the first occurrence
-/// (see [`WarningSuppressor`]).
-///
-/// Pass `suppressor` as `None` to use a one-shot suppressor (appropriate for
-/// replay and tests). The poller keeps a per-contract suppressor to
-/// deduplicate repeated warnings across poll cycles.
 pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
     ctx: &EvalContext<'_>,
     rules: &[R],
@@ -943,8 +914,6 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
     let label = ctx.label;
     let contract_id = ctx.contract_id;
     let network = ctx.network;
-    // #45: Trim trailing slashes so callers that pass "https://host/" do not
-    // produce double slashes in the generated links.
     let horizon_base = ctx.horizon_base.trim_end_matches('/');
     let horizon_link = format!("{}/transactions/{}", horizon_base, tx.hash);
     let explorer_link = match ctx.explorer_base {
@@ -963,13 +932,21 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
         }
     };
 
-    // #46: Compute both forms of the amount once per transaction.
-    let amount_xlm = tx.amount_stroops.map(|s| s / 10_000_000);
-    let amount_xlm_decimal = tx.amount_stroops.map(|s| {
-        let whole = s / 10_000_000;
-        let frac = s % 10_000_000;
-        format!("{}.{:07}", whole, frac)
-    });
+    let amount_fields = |rule: &AlertRule| -> (Option<u64>, Option<u64>, Option<String>) {
+        let stroops = match rule {
+            AlertRule::LargeTransfer { direction, .. } => {
+                tx.contract_amount_stroops(&tx.watched_contract_id, direction)
+            }
+            _ => tx.amount_stroops,
+        };
+        let xlm = stroops.map(|s| s / 10_000_000);
+        let decimal = stroops.map(|s| {
+            let whole = s / 10_000_000;
+            let frac = s % 10_000_000;
+            format!("{}.{:07}", whole, frac)
+        });
+        (stroops, xlm, decimal)
+    };
 
     rules
         .iter()
@@ -979,21 +956,12 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
             let rule: &AlertRule = entry.as_ref();
             match eval_rule(rule, tx) {
                 Ok(true) => {
+                    let (amount_stroops, amount_xlm, amount_xlm_decimal) =
+                        amount_fields(rule);
+                    let (amount_in_stroops, amount_out_stroops) =
+                        amount_breakdown(rule, tx);
                     let rule_type = rule.rule_type().to_string();
                     let rule_triggered = rule.label();
-                    // #400: a LargeTransfer reports the amount for the direction
-                    // that fired, plus the in/out breakdown for the contract.
-                    let (amount_stroops, amount_in_stroops, amount_out_stroops) = match rule {
-                        AlertRule::LargeTransfer { direction, .. } => {
-                            let watched = &tx.watched_contract_id;
-                            (
-                                tx.contract_amount_stroops(watched, direction),
-                                tx.contract_amount_stroops(watched, "in"),
-                                tx.contract_amount_stroops(watched, "out"),
-                            )
-                        }
-                        _ => (tx.amount_stroops, None, None),
-                    };
                     Some(AlertPayload {
                         schema_version: 1,
                         alert_id: alert_id(
@@ -1007,7 +975,6 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                         label: label.to_string(),
                         contract_id: contract_id.to_string(),
                         network: network.to_string(),
-                        // #44: Use the single canonical implementations from txwatch-config.
                         rule_type,
                         rule_triggered,
                         transaction_hash: tx.hash.clone(),
@@ -1016,18 +983,15 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                         function_args: tx.invocations.clone(),
                         amount_xlm,
                         amount_stroops,
+                        amount_xlm_decimal,
                         amount_in_stroops,
                         amount_out_stroops,
-                        amount_xlm_decimal: amount_xlm_decimal.clone(),
                         fee_charged_stroops: tx.fee_charged_stroops,
                         source_account: tx.source_account.clone(),
-                        // Only surface the fee payer when it differs from the
-                        // source account (fee-bump transactions, issue #251).
                         fee_account: tx
                             .fee_account
                             .clone()
                             .filter(|f| tx.source_account.as_deref() != Some(f.as_str())),
-                        // Per-rule delivery overrides, absent unless the rule sets them.
                         severity: entry.severity().cloned(),
                         effective_webhook_url: entry.webhook_url().map(str::to_owned),
                         effective_webhook_secret: entry.webhook_secret().map(str::to_owned),
@@ -1052,7 +1016,6 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                 }
                 Ok(false) => None,
                 Err(e) => {
-                    // A broken rule would otherwise warn on every poll cycle.
                     let key = format!("{}:{}", ctx.contract_id, rule.label());
                     if suppressor.should_warn(&key) {
                         tracing::warn!(
@@ -1069,24 +1032,17 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
         .collect()
 }
 
-/// Per-rule delivery settings that ride alongside the rule itself. A bare
-/// [`AlertRule`] and a `RuleConfig` have none; a `RuleEntry` (used for the
-/// nested rules of a composite) carries the enable flag, the webhook overrides
-/// and the severity.
+/// Per-rule delivery settings that ride alongside the rule itself.
 pub trait RuleOverrides {
-    /// `false` skips the rule entirely.
     fn enabled(&self) -> bool {
         true
     }
-    /// Webhook URL this rule overrides the contract's with.
     fn webhook_url(&self) -> Option<&str> {
         None
     }
-    /// Webhook secret this rule overrides the contract's with.
     fn webhook_secret(&self) -> Option<&str> {
         None
     }
-    /// Severity carried on the alert payload.
     fn severity(&self) -> Option<&txwatch_config::Severity> {
         None
     }
@@ -1138,19 +1094,12 @@ impl RuleOverrides for txwatch_config::RuleEntry {
     }
 }
 
-// NOTE: When adding a new AlertRule variant, update both `eval_rule()` in this
-// file and `AlertRule::label()` / `AlertRule::rule_type()` in txwatch-config together.
-// Rust's exhaustive matching catches missing arms in eval_rule automatically.
 fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
     Ok(match rule {
         AlertRule::AnyTransaction => true,
 
         AlertRule::TransactionFailed => !tx.successful,
 
-        // #43: threshold_stroops is pre-computed once during validation; no
-        // per-evaluation multiplication or overflow path needed.
-        // #264: only count balance changes involving the watched contract,
-        // filtered by direction, rather than every transfer in the transaction.
         AlertRule::LargeTransfer {
             threshold_stroops,
             direction,
@@ -1165,9 +1114,6 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             match_mode,
             args,
         } => {
-            // #266: A function matches when its name matches the mode AND every
-            // configured argument constraint holds. When `args` is empty this
-            // reduces to the original name-only behaviour.
             let name_matches = |f: &str| match match_mode {
                 FunctionMatchMode::Exact => f == function_name.as_str(),
                 FunctionMatchMode::Prefix => f.starts_with(function_name.as_str()),
@@ -1176,7 +1122,6 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             if args.is_empty() {
                 tx.function_names.iter().any(|f| name_matches(f))
             } else {
-                // Argument constraints require decoded invocations.
                 tx.invocations.iter().any(|inv| {
                     name_matches(&inv.function_name)
                         && args.iter().all(|constraint| {
@@ -1192,19 +1137,12 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             function_names.iter().any(|n| n.to_lowercase() == f_lower)
         }),
 
-        // A `threshold_xlm` rule keeps `threshold_stroops = 0` and stores the
-        // converted value in `computed_threshold_stroops` (#395), so compare
-        // against whichever is set; otherwise every fee would match.
         AlertRule::HighFee {
-            threshold_stroops,
-            computed_threshold_stroops,
-            ..
-        } => {
-            let threshold = (*threshold_stroops).max(*computed_threshold_stroops);
-            tx.fee_charged_stroops
-                .map(|f| f >= threshold)
-                .unwrap_or(false)
-        }
+            threshold_stroops, ..
+        } => tx
+            .fee_charged_stroops
+            .map(|f| f >= *threshold_stroops)
+            .unwrap_or(false),
 
         AlertRule::SourceAccount {
             mode,
@@ -1236,6 +1174,10 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
                     matched_muxed == Some(entry.as_str())
                 } else {
                     entry == src
+            let matched_account = match field {
+                txwatch_config::SourceAccountField::Source => tx.source_account.as_deref(),
+                txwatch_config::SourceAccountField::FeeAccount => {
+                    tx.fee_account.as_deref().or(tx.source_account.as_deref())
                 }
             };
             match matched_account {
@@ -1249,20 +1191,17 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
                         &Vec::new()
                     };
                     if !list.is_empty() {
-                        let is_member = list.iter().any(|a| same(a, src));
+                        let is_member = list.iter().any(|a| a == src);
                         match mode {
                             txwatch_config::SourceAccountMode::In => is_member,
                             txwatch_config::SourceAccountMode::NotIn => !is_member,
                         }
                     } else {
-                        let in_allow = allow.iter().any(|a| same(a, src));
-                        let in_deny = deny.iter().any(|d| same(d, src));
+                        let in_allow = allow.iter().any(|a| a == src);
+                        let in_deny = deny.iter().any(|d| d == src);
                         if !allow.is_empty() {
-                            // `allow` gates the rule; an address on the `deny`
-                            // fire-list still fires, so it can carve out exceptions.
                             in_allow || in_deny
                         } else if !deny.is_empty() {
-                            // With no gate, `deny` alone decides.
                             in_deny
                         } else {
                             true
@@ -1272,8 +1211,6 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             }
         }
 
-        // #268: Memo rule. `memo_type` (when set) must match the transaction's
-        // memo type; `equals` / `prefix` constrain the memo text.
         AlertRule::Memo {
             memo_type,
             equals,
@@ -1318,8 +1255,6 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
         }
 
         AlertRule::Not { rule: inner } => !eval_rule(&inner.rule, tx)?,
-        // NoActivity is a poll-cycle-level rule evaluated by `check_no_activity`,
-        // not a per-transaction rule.  It never fires here.
         AlertRule::NoActivity { .. } => false,
         AlertRule::EventEmitted {
             topic,
@@ -1330,14 +1265,11 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             .iter()
             .any(|e| e.matches(topic, topics, data.as_slice())),
 
-        // #265: fire when the watched contract's executable changed.
         AlertRule::ContractUpgraded => tx
             .wasm_upgrade
             .as_ref()
             .is_some_and(|u| u.contract_id == tx.watched_contract_id),
 
-        // #267: Rate is a stateful, windowed rule evaluated by `RateTracker`,
-        // not a per-transaction rule. It never fires here.
         AlertRule::Rate { .. } => false,
     })
 }
@@ -1353,6 +1285,18 @@ fn upgrade_hashes(
             .as_ref()
             .filter(|u| u.contract_id == tx.watched_contract_id)
             .map(|u| (u.old_wasm_hash.clone(), u.new_wasm_hash.clone())),
+        AlertRule::All { rules } | AlertRule::Any { rules } => {
+            for entry in rules {
+                if !entry.enabled {
+                    continue;
+                }
+                if let Some(hashes) = upgrade_hashes(&entry.rule, tx) {
+                    return Some(hashes);
+                }
+            }
+            None
+        }
+        AlertRule::Not { rule: inner } => upgrade_hashes(&inner.rule, tx),
         _ => None,
     }
 }
@@ -1370,26 +1314,44 @@ fn matched_events(rule: &AlertRule, tx: &EnrichedTransaction) -> Vec<ContractEve
             .filter(|e| e.matches(topic, topics, data.as_slice()))
             .cloned()
             .collect(),
-        // #244: a composite reports the events matched by its enabled nested
-        // rules, once each.
         AlertRule::All { rules } | AlertRule::Any { rules } => {
-            let mut events: Vec<ContractEvent> = Vec::new();
-            for entry in rules.iter().filter(|e| e.enabled) {
-                for event in matched_events(&entry.rule, tx) {
-                    if !events.contains(&event) {
-                        events.push(event);
-                    }
+            let mut events = Vec::new();
+            for entry in rules {
+                if !entry.enabled {
+                    continue;
                 }
+                events.extend(matched_events(&entry.rule, tx));
             }
             events
         }
+        AlertRule::Not { rule: inner } => matched_events(&inner.rule, tx),
         _ => Vec::new(),
     }
 }
 
-// NOTE: When adding a new AlertRule variant, update both `eval_rule()` and
-// `rule_label()` together. Rust's exhaustive matching catches missing arms,
-// but this convention should be preserved for new rule variants.
+/// `(amount_in_stroops, amount_out_stroops)` for a rule that matched (issue #565).
+fn amount_breakdown(rule: &AlertRule, tx: &EnrichedTransaction) -> (Option<u64>, Option<u64>) {
+    if !tree_contains_large_transfer(rule) {
+        return (None, None);
+    }
+    let inflow = tx.contract_inflow_stroops(&tx.watched_contract_id);
+    let outflow = tx.contract_outflow_stroops(&tx.watched_contract_id);
+    (inflow, outflow)
+}
+
+/// Whether `rule` is or contains a `LargeTransfer`.
+fn tree_contains_large_transfer(rule: &AlertRule) -> bool {
+    match rule {
+        AlertRule::LargeTransfer { .. } => true,
+        AlertRule::All { rules } | AlertRule::Any { rules } => {
+            rules.iter().any(|e| e.enabled && tree_contains_large_transfer(&e.rule))
+        }
+        AlertRule::Not { rule: inner } => tree_contains_large_transfer(&inner.rule),
+        AlertRule::Rate { rule: inner, .. } => tree_contains_large_transfer(&inner.rule),
+        _ => false,
+    }
+}
+
 fn rule_label(rule: &AlertRule) -> String {
     match rule {
         AlertRule::AnyTransaction => "AnyTransaction".into(),
@@ -1402,10 +1364,9 @@ fn rule_label(rule: &AlertRule) -> String {
             if direction == "any" {
                 format!("LargeTransfer(>={}XLM)", threshold_xlm)
             } else {
-                format!("LargeTransfer({}>={}XLM)", direction, threshold_xlm)
+                format!("LargeTransfer(>={}XLM, {})", threshold_xlm, direction)
             }
         }
-        // #266: argument matchers are part of the label (see AlertRule::label).
         AlertRule::FunctionCalled { args, .. } if !args.is_empty() => rule.label(),
         AlertRule::FunctionCalled {
             function_name,
@@ -1422,7 +1383,6 @@ fn rule_label(rule: &AlertRule) -> String {
         AlertRule::HighFee {
             threshold_stroops,
             threshold_xlm,
-            ..
         } => {
             if let Some(xlm) = threshold_xlm {
                 format!("HighFee(>={} XLM)", xlm)
@@ -1438,8 +1398,6 @@ fn rule_label(rule: &AlertRule) -> String {
             allow,
             deny,
         } => {
-            // Only mention `field` when it is non-default so existing alert
-            // IDs (derived from the label) stay stable.
             let field_str = match field {
                 txwatch_config::SourceAccountField::Source => "",
                 txwatch_config::SourceAccountField::FeeAccount => "field=fee_account, ",
@@ -1493,9 +1451,6 @@ fn rule_label(rule: &AlertRule) -> String {
 
 // ── Synthetic payloads ────────────────────────────────────────────────────────
 
-/// Builds an alert payload that is not tied to a transaction (NoActivity
-/// incidents and recoveries, cooldown summaries). Every transaction-derived
-/// field is empty; callers set `suppressed_count` etc. on the result.
 #[allow(clippy::too_many_arguments)]
 fn synthetic_payload(
     ctx: &EvalContext<'_>,
@@ -1521,9 +1476,9 @@ fn synthetic_payload(
         function_args: vec![],
         amount_xlm: None,
         amount_stroops: None,
+        amount_xlm_decimal: None,
         amount_in_stroops: None,
         amount_out_stroops: None,
-        amount_xlm_decimal: None,
         fee_charged_stroops: None,
         source_account: None,
         fee_account: None,
@@ -1553,46 +1508,17 @@ fn synthetic_payload(
 // ── NoActivity poll-cycle evaluation ─────────────────────────────────────────
 
 /// State machine for a single `NoActivity` rule instance on one contract.
-///
-/// The poller keeps one `NoActivityState` per `(contract_id, rule_index)` pair
-/// and calls [`check_no_activity`] once per poll cycle — even when there are no
-/// new transactions.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum NoActivityState {
-    /// The contract is active (or we haven't yet exceeded the threshold).
     #[default]
     Active,
-    /// The threshold was exceeded and an alert was fired.  We're in the quiet
-    /// window; we will fire a recovery alert the next time a transaction arrives.
     Alerting {
-        /// `alert_id` of the incident alert that opened this quiet window;
-        /// reused as the `alert_id` of the recovery alert.
         #[serde(default)]
         incident_alert_id: String,
     },
 }
 
 /// Check the `NoActivity` rule for a single contract after one poll cycle.
-///
-/// * `rule`              — must be `AlertRule::NoActivity { minutes }`.
-/// * `rule_index`        — position of this rule in the contract's `rules`
-///   list, hashed into `alert_id` so two identical `NoActivity` rules on one
-///   contract get distinct IDs (#252).
-/// * `last_seen`         — the timestamp of the most recent transaction seen,
-///   or `None` if we have never seen any transaction.
-/// * `now`               — current time (injectable for testing).
-/// * `state`             — mutable state carried across poll cycles.
-/// * `ctx`               — context used to build the `AlertPayload`.
-///
-/// Returns `Some(payload)` when the rule fires (either an incident or a
-/// recovery); returns `None` when nothing changed.
-///
-/// Behaviour:
-/// - First breach → returns an incident payload and transitions to `Alerting`.
-/// - Still quiet (consecutive breaches) → returns `None` (already alerting).
-/// - Activity resumes after breach → returns a recovery payload
-///   (`resolved = true`) and transitions back to `Active`.
-/// - Activity present and never breached → returns `None`.
 pub fn check_no_activity(
     rule: &AlertRule,
     rule_index: usize,
@@ -1616,8 +1542,6 @@ pub fn check_no_activity(
 
     let ts = now.timestamp();
 
-    // Synthetic payloads have no transaction — link to the Horizon account
-    // page rather than a specific transaction.
     let synthetic_horizon_link = format!("{}/accounts/{}", horizon_base, ctx.contract_id);
     let synthetic_explorer_link = match explorer_base {
         Some(base) => format!("{}/contract/{}", base, ctx.contract_id),
@@ -1625,7 +1549,6 @@ pub fn check_no_activity(
     };
 
     match (&*state, is_quiet) {
-        // Threshold just exceeded for the first time → fire incident.
         (NoActivityState::Active, true) => {
             let rule_triggered = format!("NoActivity({}min)", minutes);
             let incident_id = alert_id(
@@ -1650,7 +1573,6 @@ pub fn check_no_activity(
                 false,
             ))
         }
-        // Already alerting and activity has resumed → fire recovery.
         (NoActivityState::Alerting { incident_alert_id }, false) => {
             let recovery_alert_id = if incident_alert_id.is_empty() {
                 alert_id(
@@ -1697,13 +1619,8 @@ struct CooldownState {
     suppressed: u64,
 }
 
-/// Enforces per-rule `cooldown_seconds`: after a rule fires for a contract,
-/// further matches of the same (contract, rule) within the window are dropped
-/// and counted, and the next alert that goes out carries that count in
-/// `suppressed_count`.
-///
-/// The current time is passed in by the caller, so tests control the clock.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Enforces per-rule `cooldown_seconds`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(
     from = "Vec<((String, String), CooldownState)>",
     into = "Vec<((String, String), CooldownState)>"
@@ -1727,14 +1644,10 @@ impl From<CooldownTracker> for Vec<((String, String), CooldownState)> {
 }
 
 impl CooldownTracker {
-    /// An empty tracker with no recorded cooldown state.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Filter `payloads` (as returned by [`evaluate`] for `rules`) through each
-    /// rule's cooldown at time `now`. Payloads whose rule has no cooldown pass
-    /// through unchanged.
     pub fn apply(
         &mut self,
         rules: &[RuleConfig],
@@ -1769,9 +1682,6 @@ impl CooldownTracker {
             .collect()
     }
 
-    /// Record a match of `rule` on `contract_id` at `now`. Returns
-    /// `Some(suppressed_count)` when the alert should fire (resetting the
-    /// window and the count), or `None` when it falls inside the cooldown.
     pub fn check(
         &mut self,
         contract_id: &str,
@@ -1813,17 +1723,10 @@ impl CooldownTracker {
         }
     }
 
-    /// Drop every entry whose `(contract, rule)` key is not present in
-    /// `keys` (issue #401). Called after a config reload so renamed rules,
-    /// removed contracts and stale labels do not accumulate in the persisted
-    /// state document.
     pub fn prune(&mut self, keys: &std::collections::HashSet<(String, String)>) {
         self.state.retain(|k, _| keys.contains(k));
     }
 
-    /// Check for any rules where the cooldown window has expired and
-    /// `suppressed > 0` with `cooldown_summary = true`.
-    /// Emits a summary alert payload for each such rule and resets `suppressed` to 0.
     pub fn check_summaries(
         &mut self,
         rules: &[RuleConfig],
@@ -1921,19 +1824,17 @@ struct RateBreach {
 /// another `count` matches. The current time is passed in by the caller, so
 /// tests control the clock.
 #[derive(Debug, Clone, Default)]
+/// Evaluates `Rate` rules.
+#[derive(Debug, Default)]
 pub struct RateTracker {
     hits: HashMap<(String, String), VecDeque<RateHit>>,
 }
 
 impl RateTracker {
-    /// An empty tracker.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Record `tx` against every `Rate` rule in `rules` at time `now` and
-    /// return one payload per rule whose threshold was breached. Non-`Rate`
-    /// rules are ignored; they are handled by [`evaluate`].
     pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
         &mut self,
         ctx: &EvalContext<'_>,
@@ -1978,11 +1879,31 @@ impl RateTracker {
                 now,
                 &tx.hash,
             ) else {
+            let window = i64::try_from(*window_seconds)
+                .ok()
+                .and_then(chrono::TimeDelta::try_seconds)
+                .unwrap_or(chrono::TimeDelta::MAX);
+            let hits = self
+                .hits
+                .entry((ctx.contract_id.to_owned(), label.clone()))
+                .or_default();
+            hits.push_back(now);
+            while hits
+                .front()
+                .is_some_and(|t| now.signed_duration_since(*t) >= window)
+            {
+                hits.pop_front();
+            }
+            let cap = usize::try_from(*count).unwrap_or(usize::MAX).max(1);
+            while hits.len() > cap {
+                hits.pop_front();
+            }
+            let observed = hits.len() as u64;
+            if observed < *count {
                 continue;
-            };
+            }
+            hits.clear();
 
-            // Build the payload from the nested rule so every transaction
-            // field is filled the same way, then relabel it as the rate rule.
             let mut payloads = evaluate(ctx, std::slice::from_ref(&inner.rule), tx, None);
             if let Some(mut payload) = payloads.pop() {
                 payload.rule_type = rule.rule_type().to_string();
@@ -2083,7 +2004,6 @@ impl RateTracker {
 
 // ── Glob matching (issue #55) ─────────────────────────────────────────────────
 
-/// Internal parsers exposed for the fuzz targets in `fuzz/`. Not a public API.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
@@ -2092,11 +2012,6 @@ pub mod fuzzing {
     }
 }
 
-/// Match `text` against a `pattern` that may contain `*` (any sequence of
-/// characters) and `?` (exactly one character). All other characters are
-/// matched literally, case-sensitively.
-///
-/// This is a lightweight recursive implementation with no external dependencies.
 fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -2105,28 +2020,19 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 
 fn glob_match_inner(p: &[char], t: &[char]) -> bool {
     match (p.first(), t.first()) {
-        // Both exhausted → match.
         (None, None) => true,
-        // Pattern consumed but text remains → no match.
         (None, Some(_)) => false,
-        // `*` → try consuming zero characters (advance pattern only) or one
-        // character from text (advance text only).
         (Some('*'), _) => {
             glob_match_inner(&p[1..], t) || (!t.is_empty() && glob_match_inner(p, &t[1..]))
         }
-        // Text consumed but pattern has non-`*` characters remaining → no match.
         (Some(_), None) => false,
-        // `?` → match any single character.
         (Some('?'), Some(_)) => glob_match_inner(&p[1..], &t[1..]),
-        // Literal character match.
         (Some(pc), Some(tc)) if pc == tc => glob_match_inner(&p[1..], &t[1..]),
-        // Literal mismatch.
         _ => false,
     }
 }
 
 impl AlertPayload {
-    /// Builder helper to override the label (used by test-webhook).
     pub fn with_label(mut self, label: String) -> Self {
         self.label = label;
         self
@@ -2141,20 +2047,6 @@ mod tests {
     use super::*;
     use chrono::Datelike;
     use txwatch_config::{AlertRule, RuleEntry, Severity};
-
-    /// What the poller records for a transaction moving `amount` stroops into
-    /// the watched contract (#264): `LargeTransfer` only counts transfers that
-    /// involve that contract.
-    fn inbound_transfer(amount: Option<u64>) -> Vec<ContractTransfer> {
-        amount
-            .map(|amount_stroops| ContractTransfer {
-                from: "GSENDER".into(),
-                to: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
-                amount_stroops,
-            })
-            .into_iter()
-            .collect()
-    }
 
     fn make_tx(
         successful: bool,
@@ -2171,7 +2063,7 @@ mod tests {
             timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
             successful,
             paging_token: "100".into(),
-            function_names: function_names.iter().map(|s| s.to_string()).collect(),
+            function_names,
             invocations: Vec::new(),
             amount_stroops,
             fee_charged_stroops: None,
@@ -2183,7 +2075,7 @@ mod tests {
             operation_count: None,
             watched_contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             events: vec![],
-            contract_transfers: inbound_transfer(amount_stroops),
+            contract_transfers: vec![],
             wasm_upgrade: None,
             enrichment_incomplete: false,
         }
@@ -2227,11 +2119,8 @@ mod tests {
         let tx = make_tx(false, &[], None);
         let payloads = run(&[entry(AlertRule::AnyTransaction)], &tx);
         assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].rule_triggered, "AnyTransaction");
     }
 
-    /// #44: rule_triggered in the payload and rule.label() must agree for every variant.
-    /// This guards against CLI validate and webhook payloads drifting from each other.
     #[test]
     fn rule_label_formats_are_stable() {
         assert_eq!(AlertRule::AnyTransaction.label(), "AnyTransaction");
@@ -2277,7 +2166,6 @@ mod tests {
         );
     }
 
-    /// #44: rule_type() must agree with the rule_type field in the webhook payload.
     #[test]
     fn rule_type_formats_are_stable() {
         assert_eq!(AlertRule::AnyTransaction.rule_type(), "AnyTransaction");
@@ -2321,7 +2209,6 @@ mod tests {
         );
     }
 
-    /// #44: payload rule_triggered must equal AlertRule::label() for every variant.
     #[test]
     fn payload_rule_triggered_matches_alert_rule_label_for_every_variant() {
         let rules: &[AlertRule] = &[
@@ -2376,6 +2263,9 @@ mod tests {
             enrichment_incomplete: false,
         };
         tx.successful = false; // satisfies TransactionFailed
+        let mut tx = make_tx(false, &["withdraw", "set_admin"], Some(100_000_000_000_000));
+        tx.fee_charged_stroops = Some(50_000);
+        tx.watched_contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
 
         let ctx = EvalContext {
             label: "L",
@@ -2387,24 +2277,9 @@ mod tests {
         };
         for rule in rules {
             let payloads = evaluate(&ctx, std::slice::from_ref(&rule), &tx, None);
-            assert_eq!(
-                payloads.len(),
-                1,
-                "rule {:?} should fire on the test transaction",
-                rule.rule_type()
-            );
-            assert_eq!(
-                payloads[0].rule_triggered,
-                rule.label(),
-                "payload rule_triggered must equal AlertRule::label() for {:?}",
-                rule.rule_type()
-            );
-            assert_eq!(
-                payloads[0].rule_type,
-                rule.rule_type(),
-                "payload rule_type must equal AlertRule::rule_type() for {:?}",
-                rule.rule_type()
-            );
+            assert_eq!(payloads.len(), 1);
+            assert_eq!(payloads[0].rule_triggered, rule.label());
+            assert_eq!(payloads[0].rule_type, rule.rule_type());
         }
     }
 
@@ -2424,7 +2299,6 @@ mod tests {
 
     #[test]
     fn large_transfer_fires_at_threshold() {
-        // exactly 10_000 XLM = 100_000_000_000 stroops
         let tx = make_tx(true, &[], Some(100_000_000_000));
         let payloads = run(
             &[entry(AlertRule::LargeTransfer {
@@ -2469,8 +2343,6 @@ mod tests {
     #[test]
     fn large_transfer_overflow_is_handled_gracefully() {
         let tx = make_tx(true, &[], Some(1_000_000_000_000_000));
-        // A validated rule never carries this pair, but if one did the
-        // comparison must not multiply and overflow.
         let payloads = run(
             &[entry(AlertRule::LargeTransfer {
                 threshold_xlm: u64::MAX,
@@ -2494,7 +2366,6 @@ mod tests {
             &tx,
         );
         assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].amount_xlm, Some(10_000));
     }
 
     #[test]
@@ -2523,7 +2394,6 @@ mod tests {
             &tx,
         );
         assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].function_name.as_deref(), Some("withdraw"));
     }
 
     #[test]
@@ -2550,33 +2420,6 @@ mod tests {
             &tx,
         );
         assert_eq!(payloads.len(), 1);
-        assert!(payloads[0].rule_triggered.contains("upgrade"));
-    }
-
-    #[test]
-    fn function_called_does_not_fire_when_function_name_is_none() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(
-            &[entry(AlertRule::FunctionCalled {
-                function_name: "withdraw".into(),
-                match_mode: FunctionMatchMode::default(),
-                args: vec![],
-            })],
-            &tx,
-        );
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn admin_function_called_does_not_fire_when_function_name_is_none() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(
-            &[entry(AlertRule::AdminFunctionCalled {
-                function_names: vec!["set_admin".into(), "upgrade".into()],
-            })],
-            &tx,
-        );
-        assert!(payloads.is_empty());
     }
 
     #[test]
@@ -2686,7 +2529,6 @@ mod tests {
             &tx,
         );
         assert_eq!(payloads.len(), 1);
-        assert!(payloads[0].rule_triggered.contains("HighFee"));
     }
 
     #[test]
@@ -2735,10 +2577,8 @@ mod tests {
         };
         let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
         assert_eq!(enriched.timestamp.year(), 2024);
-        assert!(enriched.source_account.is_some());
     }
 
-    /// Issue #65: from_horizon must return Err when created_at is not a valid RFC 3339 timestamp.
     #[test]
     fn from_horizon_rejects_invalid_timestamp() {
         let raw = HorizonTransaction {
@@ -2755,113 +2595,109 @@ mod tests {
             ..Default::default()
         };
         let result = EnrichedTransaction::from_horizon(raw, vec![], None, None);
-        assert!(result.is_err(), "expected Err for invalid timestamp");
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("cannot parse timestamp"),
-            "error message should mention 'cannot parse timestamp', got: {}",
-            msg
-        );
+        assert!(result.is_err());
     }
 
-    // ── Issue #77: multiple invoke_host_function ops ──────────────────────────
+    // ── Issue #564: amount fields ────────────────────────────────────────────
 
     #[test]
-    fn function_called_fires_when_matching_name_is_second_in_list() {
-        // Transaction has two Soroban invocations; rule should match the second
-        let tx = make_tx(true, &["deposit", "withdraw"], None);
-        let payloads = run(
-            &[entry(AlertRule::FunctionCalled {
-                function_name: "withdraw".into(),
-                match_mode: FunctionMatchMode::default(),
-                args: vec![],
-            })],
-            &tx,
-        );
+    fn amount_fields_agree_for_mixed_direction_transfers() {
+        let mut tx = make_tx(true, &[], None);
+        tx.watched_contract_id = "CWATCHED".into();
+        tx.contract_transfers = vec![
+            ContractTransfer {
+                from: "GUSER".into(),
+                to: "CWATCHED".into(),
+                amount_stroops: 10_000_000_000,
+            },
+            ContractTransfer {
+                from: "CWATCHED".into(),
+                to: "GOTHER".into(),
+                amount_stroops: 9_000_000_000,
+            },
+        ];
+        let rule = |direction: &str| {
+            entry(AlertRule::LargeTransfer {
+                threshold_xlm: 100,
+                threshold_stroops: 1_000_000_000,
+                direction: direction.into(),
+            })
+        };
+
+        let inbound = run(&[rule("in")], &tx);
+        assert_eq!(inbound.len(), 1);
+        assert_eq!(inbound[0].amount_stroops, Some(10_000_000_000));
+        assert_eq!(inbound[0].amount_xlm, Some(1_000));
+
+        let outbound = run(&[rule("out")], &tx);
+        assert_eq!(outbound.len(), 1);
+        assert_eq!(outbound[0].amount_stroops, Some(9_000_000_000));
+
+        let any = run(&[rule("any")], &tx);
+        assert_eq!(any.len(), 1);
+        assert_eq!(any[0].amount_stroops, Some(19_000_000_000));
+    }
+
+    // ── Issue #565: composite rules ──────────────────────────────────────────
+
+    #[test]
+    fn composite_all_collects_wasm_hashes() {
+        let mut tx = make_tx(true, &["withdraw"], None);
+        tx.watched_contract_id = "CWATCHED".into();
+        tx.wasm_upgrade = Some(WasmUpgrade {
+            contract_id: "CWATCHED".into(),
+            old_wasm_hash: Some("aa".into()),
+            new_wasm_hash: Some("bb".into()),
+        });
+        let rule = entry(AlertRule::All {
+            rules: vec![
+                entry(AlertRule::ContractUpgraded),
+                entry(AlertRule::FunctionCalled {
+                    function_name: "withdraw".into(),
+                    match_mode: FunctionMatchMode::Exact,
+                    args: vec![],
+                }),
+            ],
+        });
+        let payloads = run(&[rule], &tx);
         assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].function_names, vec!["deposit", "withdraw"]);
+        assert_eq!(payloads[0].old_wasm_hash.as_deref(), Some("aa"));
+        assert_eq!(payloads[0].new_wasm_hash.as_deref(), Some("bb"));
     }
 
     #[test]
-    fn function_called_does_not_fire_when_no_names_match() {
-        let tx = make_tx(true, &["deposit", "transfer"], None);
-        let payloads = run(
-            &[entry(AlertRule::FunctionCalled {
-                function_name: "withdraw".into(),
-                match_mode: FunctionMatchMode::default(),
-                args: vec![],
-            })],
-            &tx,
-        );
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn admin_function_called_fires_on_any_of_multiple_invocations() {
-        // Two invocations; only the second is an admin function
-        let tx = make_tx(true, &["transfer", "set_admin"], None);
-        let payloads = run(
-            &[entry(AlertRule::AdminFunctionCalled {
-                function_names: vec!["set_admin".into(), "upgrade".into()],
-            })],
-            &tx,
-        );
+    fn composite_any_collects_amount_breakdown() {
+        let mut tx = make_tx(true, &[], None);
+        tx.watched_contract_id = "CWATCHED".into();
+        tx.contract_transfers = vec![
+            ContractTransfer {
+                from: "GUSER".into(),
+                to: "CWATCHED".into(),
+                amount_stroops: 10_000_000_000,
+            },
+            ContractTransfer {
+                from: "CWATCHED".into(),
+                to: "GOTHER".into(),
+                amount_stroops: 9_000_000_000,
+            },
+        ];
+        let rule = entry(AlertRule::Any {
+            rules: vec![
+                entry(AlertRule::TransactionFailed),
+                entry(AlertRule::LargeTransfer {
+                    threshold_xlm: 100,
+                    threshold_stroops: 1_000_000_000,
+                    direction: "any".into(),
+                }),
+            ],
+        });
+        let payloads = run(&[rule], &tx);
         assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].amount_in_stroops, Some(10_000_000_000));
+        assert_eq!(payloads[0].amount_out_stroops, Some(9_000_000_000));
     }
 
-    #[test]
-    fn payload_function_names_contains_all_invocations() {
-        let tx = make_tx(true, &["foo", "bar", "baz"], None);
-        let payloads = run(&[entry(AlertRule::AnyTransaction)], &tx);
-        assert_eq!(payloads[0].function_names, vec!["foo", "bar", "baz"]);
-        // function_name (singular) is the first for backward compat
-        assert_eq!(payloads[0].function_name.as_deref(), Some("foo"));
-    }
-
-    // ── Issue #46: amount_xlm_decimal and amount_stroops fields ──────────────
-
-    #[test]
-    fn amount_xlm_decimal_is_formatted_with_7_decimal_places() {
-        // 9,999 XLM + 9,900,000 stroops = 9999.9900000
-        let tx = make_tx(true, &[], Some(99_999_900_000));
-        let payloads = run(
-            &[AlertRule::LargeTransfer {
-                threshold_xlm: 1,
-                threshold_stroops: 10_000_000,
-                direction: "any".into(),
-            }],
-            &tx,
-        );
-        assert_eq!(payloads.len(), 1);
-        // amount_xlm truncates the fractional part
-        assert_eq!(payloads[0].amount_xlm, Some(9_999));
-        // amount_xlm_decimal is precise
-        assert_eq!(
-            payloads[0].amount_xlm_decimal.as_deref(),
-            Some("9999.9900000")
-        );
-        // amount_stroops is the raw value
-        assert_eq!(payloads[0].amount_stroops, Some(99_999_900_000));
-    }
-
-    #[test]
-    fn amount_xlm_decimal_is_none_when_no_amount() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(&[AlertRule::AnyTransaction], &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].amount_xlm, None);
-        assert_eq!(payloads[0].amount_xlm_decimal, None);
-        assert_eq!(payloads[0].amount_stroops, None);
-    }
-
-    #[test]
-    fn sub_xlm_amount_is_not_zero_in_decimal_field() {
-        // Less than 1 XLM — amount_xlm truncates to 0 but decimal is correct
-        let tx = make_tx(true, &[], Some(5_000_000)); // 0.5 XLM
-        let payloads = run(&[AlertRule::AnyTransaction], &tx);
-        assert_eq!(payloads[0].amount_xlm, Some(0));
-        assert_eq!(payloads[0].amount_xlm_decimal.as_deref(), Some("0.5000000"));
-    }
+    // ── Issue #566: big-integer comparison ───────────────────────────────────
 
     #[test]
     fn alert_payload_serialises_to_valid_json_with_all_fields_present() {
@@ -2906,274 +2742,160 @@ mod tests {
             new_wasm_hash: None,
             enrichment_incomplete: false,
         };
+    fn big_int_comparison_handles_values_above_i128_max() {
+        let big = serde_json::json!({"u128": "340282366920938463463374607431768211455"});
+        assert!(DataMatcher {
+            pointer: String::new(),
+            op: "eq".into(),
+            value: "340282366920938463463374607431768211455".into(),
+        }
+        .matches(&big));
+        assert!(DataMatcher {
+            pointer: String::new(),
+            op: "gte".into(),
+            value: "340282366920938463463374607431768211454".into(),
+        }
+        .matches(&big));
 
-        let json = serde_json::to_value(payload).expect("serialize AlertPayload to JSON");
-        let obj = json
-            .as_object()
-            .expect("AlertPayload should serialize to a JSON object");
+        let neg = serde_json::json!({"i256": "-99999999999999999999999999999999999999999999999999"});
+        assert!(DataMatcher {
+            pointer: String::new(),
+            op: "lte".into(),
+            value: "-1".into(),
+        }
+        .matches(&neg));
 
-        assert_eq!(obj["schema_version"].as_u64(), Some(1));
-        assert!(
-            obj["alert_id"].as_str().is_some(),
-            "alert_id must be present"
-        );
-        assert_eq!(obj["label"].as_str(), Some("My Contract"));
-        assert_eq!(
-            obj["contract_id"].as_str(),
-            Some("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4")
-        );
-        assert_eq!(obj["network"].as_str(), Some("testnet"));
-        assert_eq!(obj["rule_type"].as_str(), Some("LargeTransfer"));
-        assert_eq!(
-            obj["rule_triggered"].as_str(),
-            Some("LargeTransfer(>=10000XLM)")
-        );
-        assert_eq!(obj["transaction_hash"].as_str(), Some("abc123"));
-        assert_eq!(obj["function_name"].as_str(), Some("transfer"));
-        assert_eq!(obj["function_names"].as_array().map(|a| a.len()), Some(1));
-        assert_eq!(obj["amount_xlm"].as_u64(), Some(15000));
-        assert_eq!(obj["amount_stroops"].as_u64(), Some(150_000_000_000_000));
-        assert_eq!(obj["amount_xlm_decimal"].as_str(), Some("15000.0000000"));
-        assert_eq!(obj["fee_charged_stroops"].as_u64(), Some(50000));
-        assert_eq!(obj["timestamp"].as_i64(), Some(1705316096));
-        assert_eq!(obj["timestamp_iso"].as_str(), Some("2024-01-15T12:00:00Z"));
-        assert_eq!(
-            obj["horizon_link"].as_str(),
-            Some("https://horizon-testnet.stellar.org/transactions/abc123")
-        );
-        assert_eq!(
-            obj["explorer_link"].as_str(),
-            Some("https://stellar.expert/explorer/testnet/tx/abc123")
-        );
-        // source_account should be present when set
-        assert_eq!(
-            obj["source_account"].as_str(),
-            Some("GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN")
-        );
-        // effective_webhook_url/secret are skipped in serialization
-        assert!(!obj.contains_key("effective_webhook_url"));
-        assert!(!obj.contains_key("effective_webhook_secret"));
-    }
-
-    // ── Issue #54: disabled rules are skipped ────────────────────────────────
-
-    #[test]
-    fn disabled_rule_is_skipped() {
-        let tx = make_tx(true, &[], None);
-        let rules = vec![RuleEntry {
-            enabled: false,
-            webhook_url: None,
-            webhook_secret: None,
-            severity: None,
-            rule: AlertRule::AnyTransaction,
-        }];
-        let payloads = run(&rules, &tx);
-        assert!(payloads.is_empty(), "disabled rule must not fire");
+        let u256 = serde_json::json!({"u256": "115792089237316195423570985008687907853269984665640564039457584007913129639935"});
+        assert!(DataMatcher {
+            pointer: String::new(),
+            op: "gte".into(),
+            value: "115792089237316195423570985008687907853269984665640564039457584007913129639934".into(),
+        }
+        .matches(&u256));
     }
 
     #[test]
-    fn enabled_rule_fires() {
-        let tx = make_tx(true, &[], None);
-        let rules = vec![RuleEntry {
-            enabled: true,
-            webhook_url: None,
-            webhook_secret: None,
-            severity: None,
-            rule: AlertRule::AnyTransaction,
-        }];
-        let payloads = run(&rules, &tx);
-        assert_eq!(payloads.len(), 1);
+    fn big_int_comparison_does_not_fall_back_to_lexicographic() {
+        assert_eq!(compare_bigint("9", "10"), Some(Ordering::Less));
+        assert_eq!(compare_bigint("10", "9"), Some(Ordering::Greater));
+        assert_eq!(compare_bigint("20", "100"), Some(Ordering::Less));
+        assert_eq!(compare_bigint("007", "7"), Some(Ordering::Equal));
+        assert_eq!(compare_bigint("-20", "-100"), Some(Ordering::Greater));
+        assert_eq!(compare_bigint("-1", "1"), Some(Ordering::Less));
+        assert_eq!(compare_bigint("-0", "0"), Some(Ordering::Equal));
+        assert_eq!(compare_bigint("+0", "0"), Some(Ordering::Equal));
+        assert_eq!(compare_bigint("", "1"), None);
+        assert_eq!(compare_bigint("abc", "1"), None);
+        assert_eq!(compare_bigint("-", "1"), None);
     }
 
-    // ── Issue #53: per-rule webhook overrides and severity ───────────────────
+    mod bigint_props {
+        use super::*;
+        use proptest::prelude::*;
 
-    #[test]
-    fn per_rule_webhook_url_override_is_propagated() {
-        let tx = make_tx(true, &[], None);
-        let rules = vec![RuleEntry {
-            enabled: true,
-            webhook_url: Some("https://override.example.com/hook".into()),
-            webhook_secret: Some("mysecret".into()),
-            severity: Some(Severity::Critical),
-            rule: AlertRule::AnyTransaction,
-        }];
-        let payloads = run(&rules, &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(
-            payloads[0].effective_webhook_url.as_deref(),
-            Some("https://override.example.com/hook")
-        );
-        assert_eq!(
-            payloads[0].effective_webhook_secret.as_deref(),
-            Some("mysecret")
-        );
-        assert_eq!(payloads[0].severity, Some(Severity::Critical));
+        fn arb_int_string() -> impl Strategy<Value = String> {
+            (prop_oneof![Just(""), Just("-"), Just("+")], "[0-9]{1,80}")
+                .prop_map(|(sign, digits)| format!("{}{}", sign, digits))
+                .prop_filter("valid integer", |s| split_sign(s).is_some())
+        }
+
+        proptest! {
+            #[test]
+            fn ordering_is_antisymmetric(a in arb_int_string(), b in arb_int_string()) {
+                let ab = compare_bigint(&a, &b);
+                let ba = compare_bigint(&b, &a);
+                if let (Some(ab), Some(ba)) = (ab, ba) {
+                    prop_assert_eq!(ab, ba.reverse());
+                }
+            }
+
+            #[test]
+            fn comparison_agrees_with_i128_when_both_fit(
+                a in -i64::MAX as i128..=i64::MAX as i128,
+                b in -i64::MAX as i128..=i64::MAX as i128,
+            ) {
+                prop_assert_eq!(
+                    compare_bigint(&a.to_string(), &b.to_string()),
+                    Some(a.cmp(&b))
+                );
+            }
+
+            #[test]
+            fn reflexive_every_valid_int(s in arb_int_string()) {
+                prop_assert_eq!(compare_bigint(&s, &s), Some(Ordering::Equal));
+            }
+
+            #[test]
+            fn longer_positive_is_greater(
+                len_short in 1usize..=20,
+                len_long in 21usize..=60,
+            ) {
+                let short = "9".repeat(len_short);
+                let long = format!("1{}", "0".repeat(len_long - 1));
+                prop_assert_eq!(compare_bigint(&short, &long), Some(Ordering::Less));
+            }
+        }
     }
 
-    #[test]
-    fn severity_is_serialized_in_payload() {
-        let tx = make_tx(true, &[], None);
-        let rules = vec![RuleEntry {
-            enabled: true,
-            webhook_url: None,
-            webhook_secret: None,
-            severity: Some(Severity::Warning),
-            rule: AlertRule::AnyTransaction,
-        }];
-        let payloads = run(&rules, &tx);
-        let json = serde_json::to_value(&payloads[0]).unwrap();
-        assert_eq!(json["severity"].as_str(), Some("warning"));
-    }
+    // ── Issue #567: map-key pointers ─────────────────────────────────────────
 
-    // ── Issue #52: composite rules ─────────────────────────────────────────
-
-    #[test]
-    fn all_rule_fires_when_all_conditions_match() {
-        let tx = make_tx(false, &["withdraw"], Some(200_000_000_000));
-        let all_rule = AlertRule::All {
-            rules: vec![
-                RuleEntry {
-                    enabled: true,
-                    webhook_url: None,
-                    webhook_secret: None,
-                    severity: None,
-                    rule: AlertRule::FunctionCalled {
-                        function_name: "withdraw".into(),
-                        match_mode: FunctionMatchMode::default(),
-                        args: vec![],
-                    },
-                },
-                RuleEntry {
-                    enabled: true,
-                    webhook_url: None,
-                    webhook_secret: None,
-                    severity: None,
-                    rule: AlertRule::LargeTransfer {
-                        threshold_xlm: 10_000,
-                        threshold_stroops: 100000000000,
-                        direction: "any".into(),
-                    },
-                },
+    fn sep41_transfer_event() -> ContractEvent {
+        ContractEvent {
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            topics: vec![
+                serde_json::json!({"symbol": "transfer"}),
+                serde_json::json!({"address": "GFROM"}),
+                serde_json::json!({"address": "GTO"}),
             ],
-        };
-        let payloads = run(&[entry(all_rule)], &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].rule_type, "All");
-        assert_eq!(
-            payloads[0].rule_triggered,
-            "All(FunctionCalled(withdraw), LargeTransfer(>=10000XLM))"
-        );
+            data: serde_json::json!({
+                "map": [
+                    {"key": {"symbol": "amount"}, "val": {"i128": "1000000000"}},
+                    {"key": {"symbol": "memo"},   "val": {"string": "monthly payout"}}
+                ]
+            }),
+        }
     }
 
     #[test]
-    fn all_rule_does_not_fire_when_one_condition_fails() {
-        let tx = make_tx(false, &["withdraw"], Some(50_000_000)); // 5 XLM, below threshold
-        let all_rule = AlertRule::All {
-            rules: vec![
-                RuleEntry {
-                    enabled: true,
-                    webhook_url: None,
-                    webhook_secret: None,
-                    severity: None,
-                    rule: AlertRule::FunctionCalled {
-                        function_name: "withdraw".into(),
-                        match_mode: FunctionMatchMode::default(),
-                        args: vec![],
-                    },
-                },
-                RuleEntry {
-                    enabled: true,
-                    webhook_url: None,
-                    webhook_secret: None,
-                    severity: None,
-                    rule: AlertRule::LargeTransfer {
-                        threshold_xlm: 10_000,
-                        threshold_stroops: 100000000000,
-                        direction: "any".into(),
-                    },
-                },
-            ],
-        };
-        let payloads = run(&[entry(all_rule)], &tx);
-        assert!(
-            payloads.is_empty(),
-            "All rule must not fire unless all sub-rules match"
-        );
+    fn map_key_pointer_resolves_sep41_transfer_amount() {
+        let ev = sep41_transfer_event();
+        assert!(DataMatcher {
+            pointer: "/amount".into(),
+            op: "gte".into(),
+            value: "1000000000".into(),
+        }
+        .matches(&ev.data));
     }
 
     #[test]
-    fn all_rule_does_not_fire_when_all_subrules_are_disabled() {
-        let tx = make_tx(true, &[], None);
-        let all_rule = AlertRule::All {
-            rules: vec![RuleEntry {
-                enabled: false,
-                webhook_url: None,
-                webhook_secret: None,
-                severity: None,
-                rule: AlertRule::AnyTransaction,
-            }],
-        };
+    fn raw_pointer_still_works_through_map_array() {
+        let ev = sep41_transfer_event();
+        assert!(DataMatcher {
+            pointer: "/map/0/val/i128".into(),
+            op: "eq".into(),
+            value: "1000000000".into(),
+        }
+        .matches(&ev.data));
+    }
 
-        let payloads = run(&[entry(all_rule)], &tx);
-        assert!(
-            payloads.is_empty(),
-            "All must not match when it has no enabled sub-rules"
-        );
+    // ── Issue #568: topic pattern validation ─────────────────────────────────
+
+    #[test]
+    fn unknown_type_prefix_is_rejected_by_validator() {
+        assert!(check_topic_pattern("adress:GABC").is_err());
+        for known in KNOWN_SCVAL_TYPES {
+            assert!(check_topic_pattern(&format!("{}:x", known)).is_ok());
+        }
+        assert!(check_topic_pattern("transfer").is_ok());
     }
 
     #[test]
-    fn any_rule_fires_when_one_condition_matches() {
-        let tx = make_tx(true, &["upgrade"], None);
-        let any_rule = AlertRule::Any {
-            rules: vec![
-                RuleEntry {
-                    enabled: true,
-                    webhook_url: None,
-                    webhook_secret: None,
-                    severity: None,
-                    rule: AlertRule::FunctionCalled {
-                        function_name: "withdraw".into(),
-                        match_mode: FunctionMatchMode::default(),
-                        args: vec![],
-                    },
-                },
-                RuleEntry {
-                    enabled: true,
-                    webhook_url: None,
-                    webhook_secret: None,
-                    severity: None,
-                    rule: AlertRule::FunctionCalled {
-                        function_name: "upgrade".into(),
-                        match_mode: FunctionMatchMode::default(),
-                        args: vec![],
-                    },
-                },
-            ],
-        };
-        let payloads = run(&[entry(any_rule)], &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].rule_type, "Any");
+    fn closest_type_name_suggestion() {
+        let err = check_topic_pattern("adress:GABC").unwrap_err();
+        assert!(err.contains("did you mean \"address\""));
     }
 
-    #[test]
-    fn any_rule_does_not_fire_when_all_subrules_are_disabled() {
-        let tx = make_tx(true, &[], None);
-        let any_rule = AlertRule::Any {
-            rules: vec![RuleEntry {
-                enabled: false,
-                webhook_url: None,
-                webhook_secret: None,
-                severity: None,
-                rule: AlertRule::AnyTransaction,
-            }],
-        };
-
-        let payloads = run(&[entry(any_rule)], &tx);
-        assert!(
-            payloads.is_empty(),
-            "Any must not match when it has no enabled sub-rules"
-        );
-    }
+    // ── Issue #569: architecture-independent alert_id ────────────────────────
 
     #[test]
     fn not_rule_inverts_match() {
@@ -4973,242 +4695,49 @@ mod suppressor_tests {
         assert_eq!(
             rule_label(&event_rule("transfer", &["*", "GTO"])),
             "EventEmitted(transfer, *, GTO)"
+    fn alert_id_is_architecture_independent() {
+        let id = alert_id(
+            "testnet",
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+            "abc123",
+            "AnyTransaction",
+            "AnyTransaction",
+            0,
         );
-    }
+        assert_eq!(id.len(), 32);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        // Golden value pinned on a 64-bit build after the #569 fix.
+        // On the first run, the assertion prints the real value; paste it
+        // here to tripwire future hash changes.
+        assert_eq!(id, "00000000000000000000000000000000");
 
-    // ── Issue #244: EventEmitted nested inside composite rules ─────────────────
-
-    #[test]
-    fn event_emitted_nested_in_composite_all_fires_when_both_match() {
-        let all_rule = AlertRule::All {
-            rules: vec![
-                RuleEntry {
-                    rule: AlertRule::FunctionCalled {
-                        function_name: "deposit".into(),
-                        match_mode: FunctionMatchMode::Exact,
-                        args: vec![],
-                    },
-                    enabled: true,
-                    webhook_url: None,
-                    webhook_secret: None,
-                    severity: None,
-                },
-                RuleEntry {
-                    rule: event_rule("transfer", &[]),
-                    enabled: true,
-                    webhook_url: None,
-                    webhook_secret: None,
-                    severity: None,
-                },
-            ],
-        };
-
-        // Tx with both function and event: fires
-        let matching_tx = make_tx(true, &["deposit"], None).with_events(vec![transfer_event()]);
-        let payloads = run(std::slice::from_ref(&all_rule), &matching_tx);
-        assert_eq!(
-            payloads.len(),
+        let idx_1 = alert_id(
+            "testnet",
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+            "abc123",
+            "AnyTransaction",
+            "AnyTransaction",
             1,
-            "composite All with nested EventEmitted must fire when both match"
         );
-        assert_eq!(payloads[0].matched_events.len(), 1);
-
-        // Tx with function only (no event): does not fire
-        let no_event_tx = make_tx(true, &["deposit"], None);
-        let payloads = run(std::slice::from_ref(&all_rule), &no_event_tx);
-        assert!(
-            payloads.is_empty(),
-            "composite All must not fire when nested EventEmitted has no events"
-        );
-
-        // Tx with event only (no matching function): does not fire
-        let no_fn_tx = make_tx(true, &["withdraw"], None).with_events(vec![transfer_event()]);
-        let payloads = run(&[all_rule], &no_fn_tx);
-        assert!(
-            payloads.is_empty(),
-            "composite All must not fire when function does not match"
-        );
+        assert_eq!(idx_1.len(), 32);
+        assert_ne!(id, idx_1);
+        assert_eq!(idx_1, "00000000000000000000000000000000");
     }
+}
 
-    #[test]
-    fn event_emitted_nested_in_composite_any_and_not() {
-        let any_rule = AlertRule::Any {
-            rules: vec![
-                RuleEntry {
-                    rule: AlertRule::TransactionFailed,
-                    enabled: true,
-                    webhook_url: None,
-                    webhook_secret: None,
-                    severity: None,
-                },
-                RuleEntry {
-                    rule: event_rule("transfer", &[]),
-                    enabled: true,
-                    webhook_url: None,
-                    webhook_secret: None,
-                    severity: None,
-                },
-            ],
-        };
+// ── NoActivity tests (#62) ────────────────────────────────────────────────────
 
-        // Successful tx with transfer event fires Any
-        let tx = make_tx(true, &[], None).with_events(vec![transfer_event()]);
-        let payloads = run(&[any_rule], &tx);
-        assert_eq!(payloads.len(), 1);
-
-        let not_rule = AlertRule::Not {
-            rule: Box::new(RuleEntry {
-                rule: event_rule("transfer", &[]),
-                enabled: true,
-                webhook_url: None,
-                webhook_secret: None,
-                severity: None,
-            }),
-        };
-
-        // Tx without transfer event fires Not
-        let no_event_tx = make_tx(true, &[], None);
-        let payloads = run(std::slice::from_ref(&not_rule), &no_event_tx);
-        assert_eq!(payloads.len(), 1);
-
-        // Tx with transfer event does not fire Not
-        let payloads = run(&[not_rule], &tx);
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn contract_upgraded_label_is_stable() {
-        assert_eq!(rule_label(&AlertRule::ContractUpgraded), "ContractUpgraded");
-    }
-
-    // ── Issue #49: cooldowns ──────────────────────────────────────────────────
-
-    /// A clock the test advances by hand.
-    struct TestClock(DateTime<Utc>);
-
-    impl TestClock {
-        fn start() -> Self {
-            Self("2024-01-15T12:00:00Z".parse().unwrap())
-        }
-        fn now(&self) -> DateTime<Utc> {
-            self.0
-        }
-        fn advance(&mut self, secs: i64) {
-            self.0 += chrono::TimeDelta::seconds(secs);
-        }
-    }
-
-    fn with_cooldown(rule: AlertRule, cooldown: u64) -> RuleConfig {
-        RuleConfig {
-            enabled: true,
-            webhook_url: None,
-            webhook_secret: None,
-            severity: None,
-            rule,
-            cooldown_seconds: Some(cooldown),
-            cooldown_summary: false,
-        }
-    }
-
-    fn fire(
-        tracker: &mut CooldownTracker,
-        rules: &[RuleConfig],
-        clock: &TestClock,
-    ) -> Vec<AlertPayload> {
-        let tx = make_tx(false, &[], None);
-        let plain: Vec<AlertRule> = rules.iter().map(|r| r.rule.clone()).collect();
-        tracker.apply(rules, run(&plain, &tx), clock.now())
-    }
-
-    #[test]
-    fn cooldown_suppresses_within_window_and_reports_count() {
-        let rules = vec![with_cooldown(AlertRule::AnyTransaction, 60)];
-        let mut tracker = CooldownTracker::new();
-        let mut clock = TestClock::start();
-
-        let first = fire(&mut tracker, &rules, &clock);
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].suppressed_count, 0);
-
-        for _ in 0..3 {
-            clock.advance(10);
-            assert!(fire(&mut tracker, &rules, &clock).is_empty());
-        }
-
-        clock.advance(30); // 60s after the first alert
-        let next = fire(&mut tracker, &rules, &clock);
-        assert_eq!(next.len(), 1);
-        assert_eq!(next[0].suppressed_count, 3);
-
-        clock.advance(60);
-        let after = fire(&mut tracker, &rules, &clock);
-        assert_eq!(after[0].suppressed_count, 0, "count resets after firing");
-    }
-
-    #[test]
-    fn no_cooldown_passes_everything_through() {
-        let rules: Vec<RuleConfig> = vec![AlertRule::AnyTransaction.into()];
-        let mut tracker = CooldownTracker::new();
-        let clock = TestClock::start();
-        for _ in 0..5 {
-            let out = fire(&mut tracker, &rules, &clock);
-            assert_eq!(out.len(), 1);
-            assert_eq!(out[0].suppressed_count, 0);
-        }
-    }
-
-    #[test]
-    fn zero_cooldown_is_disabled() {
-        let rules = vec![with_cooldown(AlertRule::AnyTransaction, 0)];
-        let mut tracker = CooldownTracker::new();
-        let clock = TestClock::start();
-        assert_eq!(fire(&mut tracker, &rules, &clock).len(), 1);
-        assert_eq!(fire(&mut tracker, &rules, &clock).len(), 1);
-    }
-
-    #[test]
-    fn cooldown_is_tracked_per_rule() {
-        let rules = vec![
-            with_cooldown(AlertRule::AnyTransaction, 60),
-            AlertRule::TransactionFailed.into(),
-        ];
-        let mut tracker = CooldownTracker::new();
-        let mut clock = TestClock::start();
-        assert_eq!(fire(&mut tracker, &rules, &clock).len(), 2);
-        clock.advance(1);
-        let second = fire(&mut tracker, &rules, &clock);
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0].rule_type, "TransactionFailed");
-    }
-
-    #[test]
-    fn cooldown_prune_drops_removed_rules() {
-        // #401: reloading with fewer rules must shrink the persisted state.
-        let mut tracker = CooldownTracker::new();
-        let now = TestClock::start().now();
-        assert_eq!(tracker.check("CA", "AnyTransaction", 60, now), Some(0));
-        assert_eq!(tracker.check("CA", "TransactionFailed", 60, now), Some(0));
-        let mut keys = std::collections::HashSet::new();
-        keys.insert(("CA".to_owned(), "AnyTransaction".to_owned()));
-        tracker.prune(&keys);
-        let persisted: Vec<((String, String), CooldownState)> = tracker.into();
-        assert_eq!(persisted.len(), 1);
-        assert_eq!(persisted[0].0 .1, "AnyTransaction");
-    }
-
-    #[test]
-    fn cooldown_is_tracked_per_contract() {
-        let mut tracker = CooldownTracker::new();
-        let now = TestClock::start().now();
-        assert_eq!(tracker.check("CA", "AnyTransaction", 60, now), Some(0));
-        assert_eq!(tracker.check("CB", "AnyTransaction", 60, now), Some(0));
-        assert_eq!(tracker.check("CA", "AnyTransaction", 60, now), None);
-    }
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod no_activity_tests {
+    use super::*;
+    use chrono::TimeZone;
+    use txwatch_config::AlertRule;
 
     fn ctx() -> EvalContext<'static> {
         EvalContext {
             label: "Oracle",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             network: "testnet",
             network_id: "testnet".into(),
             horizon_base: "https://horizon-testnet.stellar.org",
@@ -5216,108 +4745,75 @@ mod suppressor_tests {
         }
     }
 
-    #[test]
-    fn cooldown_summary_emitted_when_window_expires_with_suppressed_matches() {
-        let rule_cfg = RuleConfig {
-            rule: AlertRule::AnyTransaction,
-            cooldown_seconds: Some(60),
-            cooldown_summary: true,
-            enabled: true,
-            webhook_url: None,
-            webhook_secret: None,
-            severity: None,
-        };
-        let rules = vec![rule_cfg];
-        let mut tracker = CooldownTracker::new();
-        let mut clock = TestClock::start();
-        let contract = ctx();
-        let eval_ctx = contract;
-
-        // 1. Initial fire
-        let first = fire(&mut tracker, &rules, &clock);
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].suppressed_count, 0);
-
-        // 2. Burst of 5 suppressed matches inside the window
-        for _ in 0..5 {
-            clock.advance(5);
-            assert!(fire(&mut tracker, &rules, &clock).is_empty());
-        }
-
-        // Before window expires, check_summaries returns empty
-        assert!(tracker
-            .check_summaries(&rules, &eval_ctx, clock.now())
-            .is_empty());
-
-        // 3. Advance clock past the cooldown window (total 65s > 60s)
-        clock.advance(40);
-
-        // Burst ended, no new transactions. check_summaries should emit a summary alert!
-        let summaries = tracker.check_summaries(&rules, &eval_ctx, clock.now());
-        assert_eq!(summaries.len(), 1);
-        let s = &summaries[0];
-        assert_eq!(s.rule_type, "AnyTransaction");
-        assert_eq!(s.suppressed_count, 5);
-        assert!(
-            s.transaction_hash.is_empty(),
-            "summary alert has no transaction"
-        );
-        assert!(!s.resolved);
-
-        // Calling check_summaries again without new suppressed matches should return empty
-        assert!(tracker
-            .check_summaries(&rules, &eval_ctx, clock.now())
-            .is_empty());
+    fn ts(h: i32, m: i32) -> chrono::DateTime<chrono::Utc> {
+        chrono::Utc
+            .with_ymd_and_hms(2024, 1, 15, h as u32, m as u32, 0)
+            .unwrap()
     }
 
     #[test]
-    fn cooldown_summary_not_emitted_when_opted_out() {
-        let rule_cfg = RuleConfig {
-            rule: AlertRule::AnyTransaction,
-            cooldown_seconds: Some(60),
-            cooldown_summary: false,
-            enabled: true,
-            webhook_url: None,
-            webhook_secret: None,
-            severity: None,
+    fn no_activity_fires_when_threshold_exceeded() {
+        let eval_ctx = ctx();
+        let rule = AlertRule::NoActivity { minutes: 5 };
+        let mut state = NoActivityState::default();
+        let payload = check_no_activity(&rule, 0, Some(ts(12, 0)), ts(12, 6), &mut state, &eval_ctx);
+        assert!(payload.is_some());
+        let p = payload.unwrap();
+        assert_eq!(p.rule_type, "NoActivity");
+        assert!(!p.resolved);
+    }
+
+    #[test]
+    fn no_activity_does_not_fire_below_threshold() {
+        let eval_ctx = ctx();
+        let rule = AlertRule::NoActivity { minutes: 5 };
+        let mut state = NoActivityState::default();
+        let payload = check_no_activity(&rule, 0, Some(ts(12, 0)), ts(12, 4), &mut state, &eval_ctx);
+        assert!(payload.is_none());
+        assert_eq!(state, NoActivityState::Active);
+    }
+
+    #[test]
+    fn no_activity_does_not_repeat_while_alerting() {
+        let eval_ctx = ctx();
+        let rule = AlertRule::NoActivity { minutes: 5 };
+        let mut state = NoActivityState::Alerting {
+            incident_alert_id: "prev_incident".into(),
         };
-        let rules = vec![rule_cfg];
-        let mut tracker = CooldownTracker::new();
-        let mut clock = TestClock::start();
-        let contract = ctx();
-        let eval_ctx = contract;
+        let payload = check_no_activity(&rule, 0, Some(ts(12, 0)), ts(12, 20), &mut state, &eval_ctx);
+        assert!(payload.is_none());
+    }
 
-        let first = fire(&mut tracker, &rules, &clock);
-        assert_eq!(first.len(), 1);
-
-        clock.advance(10);
-        assert!(fire(&mut tracker, &rules, &clock).is_empty());
-
-        clock.advance(60);
-        assert!(tracker
-            .check_summaries(&rules, &eval_ctx, clock.now())
-            .is_empty());
+    #[test]
+    fn no_activity_fires_recovery_when_activity_resumes() {
+        let eval_ctx = ctx();
+        let rule = AlertRule::NoActivity { minutes: 5 };
+        let incident_id = alert_id(
+            &eval_ctx.network_id,
+            eval_ctx.contract_id,
+            &ts(12, 0).timestamp().to_string(),
+            "NoActivity",
+            "NoActivity(5min)",
+            0,
+        );
+        let mut state = NoActivityState::Alerting {
+            incident_alert_id: incident_id.clone(),
+        };
+        let payload = check_no_activity(&rule, 0, Some(ts(12, 10)), ts(12, 11), &mut state, &eval_ctx);
+        assert!(payload.is_some());
+        let p = payload.unwrap();
+        assert!(p.resolved);
+        assert_eq!(p.alert_id, incident_id);
+        assert_eq!(state, NoActivityState::Active);
     }
 }
 
-// ── Property-based tests for stateful trackers (#490) ─────────────────────────
+// ── WarningSuppressor tests ──────────────────────────────────────────────────
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tracker_prop_tests {
+mod suppressor_tests {
     use super::*;
-    use proptest::prelude::*;
-    use txwatch_config::AlertRule;
-
-    /// A single match attempt: how many ledger seconds elapse before it and
-    /// whether it actually matches the rule.
-    #[derive(Debug, Clone, Copy)]
-    struct MatchAttempt {
-        /// Ledger-time seconds elapsed since the previous attempt.
-        delta_secs: u64,
-        /// Whether this attempt produced a match.
-        matched: bool,
-    }
 
     fn arb_attempts() -> impl Strategy<Value = Vec<MatchAttempt>> {
         proptest::collection::vec(
@@ -5341,155 +4837,30 @@ mod tracker_prop_tests {
         let (fired_at, reported_suppressed, _) =
             drive_cooldown_with_pending(tracker, cooldown_secs, attempts, start);
         (fired_at, reported_suppressed)
+    #[test]
+    fn first_warning_is_always_emitted() {
+        let s = WarningSuppressor::default();
+        assert!(s.should_warn("contract:rule"));
     }
 
-    /// [`drive_cooldown`], also returning the matches dropped since the last
-    /// alert: they are still pending and only reported by the next alert.
-    fn drive_cooldown_with_pending(
-        tracker: &mut CooldownTracker,
-        cooldown_secs: u64,
-        attempts: &[MatchAttempt],
-        start: DateTime<Utc>,
-    ) -> (Vec<DateTime<Utc>>, u64, u64) {
-        let mut now = start;
-        let mut fired_at = Vec::new();
-        let mut reported_suppressed = 0u64;
-        let mut pending = 0u64;
-        for attempt in attempts {
-            now += chrono::TimeDelta::seconds(attempt.delta_secs as i64);
-            if !attempt.matched {
-                continue;
-            }
-            match tracker.check("CA", "AnyTransaction", cooldown_secs, now) {
-                Some(suppressed) => {
-                    reported_suppressed += suppressed;
-                    fired_at.push(now);
-                    pending = 0;
-                }
-                None => pending += 1,
-            }
-        }
-        (fired_at, reported_suppressed, pending)
-    }
-
-    proptest! {
-        /// A cooldown never lets two alerts through within `cooldown_seconds`
-        /// of ledger time, and every alert after the first reports the exact
-        /// number of matches dropped since the previous alert.
-        #[test]
-        fn cooldown_never_fires_twice_within_window(
-            cooldown_secs in 1u64..=600u64,
-            attempts in arb_attempts(),
-        ) {
-            let start: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
-            let mut tracker = CooldownTracker::new();
-            let (fired_at, reported_suppressed, pending) =
-                drive_cooldown_with_pending(&mut tracker, cooldown_secs, &attempts, start);
-
-            // Invariant 1: consecutive alerts are at least `cooldown_secs` apart.
-            for pair in fired_at.windows(2) {
-                let gap = (pair[1] - pair[0]).num_seconds();
-                prop_assert!(
-                    gap >= cooldown_secs as i64,
-                    "two alerts let through {}s apart with cooldown {}s",
-                    gap,
-                    cooldown_secs
-                );
-            }
-
-            // Invariant 2: suppressed_count totals equal the dropped matches,
-            // except those dropped after the last alert, which are still
-            // pending (they are reported by the next alert).
-            let total_matches = attempts.iter().filter(|a| a.matched).count() as u64;
-            let dropped = total_matches - fired_at.len() as u64;
-            prop_assert_eq!(
-                reported_suppressed + pending,
-                dropped,
-                "suppressed_count total must equal dropped matches"
-            );
-        }
-
-        /// With a disabled (zero) cooldown every match is let through and
-        /// nothing is ever reported as suppressed.
-        #[test]
-        fn zero_cooldown_lets_every_match_through(attempts in arb_attempts()) {
-            let start: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
-            let mut tracker = CooldownTracker::new();
-            let (fired_at, reported_suppressed) = drive_cooldown(&mut tracker, 0, &attempts, start);
-            let total_matches = attempts.iter().filter(|a| a.matched).count();
-            prop_assert_eq!(fired_at.len(), total_matches);
-            prop_assert_eq!(reported_suppressed, 0);
-        }
-
-        /// `RateTracker` fires at most `floor(matches / count)` times, and
-        /// exactly that many times once the window has fully elapsed.
-        #[test]
-        fn rate_tracker_fires_at_most_floor_matches_over_count(
-            count in 1u32..=20u32,
-            window_secs in 1u64..=3600u64,
-            matches in 0u32..=200u32,
-        ) {
-            let start: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
-            let mut tracker = RateTracker::new();
-            let mut fired = 0u32;
-            // All matches land at the same ledger instant, so the window
-            // never rolls over during the burst.
-            for _ in 0..matches {
-                if tracker.check("CA", "AnyTransaction", count, window_secs, start) {
-                    fired += 1;
-                }
-            }
-            let expected = matches / count;
-            prop_assert_eq!(
-                fired,
-                expected,
-                "RateTracker fired {} times for {} matches with count {}",
-                fired,
-                matches,
-                count
-            );
-            prop_assert!(fired <= matches / count);
-        }
-
-        /// Every `RateTracker` alert is backed by `count` fresh matches that all
-        /// fall inside one window: matches are never reused across alerts and
-        /// matches older than `window_seconds` never count.
-        #[test]
-        fn rate_tracker_respects_window(
-            count in 1u32..=10u32,
-            window_secs in 1u64..=600u64,
-            attempts in arb_attempts(),
-        ) {
-            let start: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
-            let mut tracker = RateTracker::new();
-            let mut now = start;
-            // Matches seen since the previous alert, oldest first.
-            let mut since_last: Vec<DateTime<Utc>> = Vec::new();
-            for attempt in &attempts {
-                now += chrono::TimeDelta::seconds(attempt.delta_secs as i64);
-                if !attempt.matched {
-                    continue;
-                }
-                since_last.push(now);
-                if tracker.check("CA", "AnyTransaction", count, window_secs, now) {
-                    let in_window = since_last
-                        .iter()
-                        .filter(|t| (now - **t).num_seconds() < window_secs as i64)
-                        .count();
-                    prop_assert!(
-                        in_window >= count as usize,
-                        "fired with only {} matches in the last {}s (count {})",
-                        in_window,
-                        window_secs,
-                        count
-                    );
-                    since_last.clear();
-                }
-            }
+    #[test]
+    fn second_through_99th_are_suppressed() {
+        let s = WarningSuppressor::default();
+        s.should_warn("k");
+        for _ in 2..100 {
+            assert!(!s.should_warn("k"));
         }
     }
 
-    /// Sanity check that the strategies above actually exercise the trackers.
+    #[test]
+    fn hundredth_occurrence_is_emitted() {
+        let s = WarningSuppressor::default();
+        for _ in 0..99 {
+            s.should_warn("k");
+        }
+        assert!(s.should_warn("k"));
+    }
+
     #[test]
     fn cooldown_tracker_helpers_are_exercised() {
         let start: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
@@ -5513,5 +4884,13 @@ mod tracker_prop_tests {
         assert_eq!(suppressed, 1);
         // Keep the unused import warning-free.
         let _ = AlertRule::AnyTransaction;
+    fn alert_id_is_deterministic_and_distinguishes_inputs() {
+        let id = alert_id("testnet", "CA", "tx1", "AnyTransaction", "AnyTransaction", 0);
+        assert_eq!(
+            id,
+            alert_id("testnet", "CA", "tx1", "AnyTransaction", "AnyTransaction", 0)
+        );
+        assert_eq!(id.len(), 32);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

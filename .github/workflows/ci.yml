@@ -5,6 +5,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,6 +28,9 @@ jobs:
 
   # Issue #376: the default Docker image builds with `--features metrics`, so
   # check that exact feature set on its own, fast job.
+  # NOTE (#639): this job must be configured as a required status check for
+  # merges (branch protection on `main`); while it was optional, four type
+  # errors landed and the Docker image could not be built.
   check-metrics:
     name: Cargo check (metrics feature)
     runs-on: ubuntu-latest
@@ -104,6 +108,51 @@ jobs:
       - uses: azure/setup-helm@v5
       - run: helm lint deploy/helm/txwatch
       - run: helm template txwatch deploy/helm/txwatch --set metrics.serviceMonitor.enabled=true --set metrics.prometheusRule.enabled=true > /dev/null
+      - name: Render chart with extra volumes and existing config/secret
+        run: |
+          helm template txwatch deploy/helm/txwatch \
+            --set existingConfigMap=my-config \
+            --set existingSecret=my-secret \
+            --set 'extraVolumes[0].name=certs' \
+            --set 'extraVolumes[0].secret.secretName=my-certs' \
+            --set 'extraVolumeMounts[0].name=certs' \
+            --set 'extraVolumeMounts[0].mountPath=/etc/txwatch/certs' \
+            --set 'extraVolumeMounts[0].readOnly=true' \
+            > /tmp/helm-extra.yaml
+          # Extra volume and mount must be present on the Deployment.
+          grep -q 'name: certs' /tmp/helm-extra.yaml
+          grep -q 'mountPath: /etc/txwatch/certs' /tmp/helm-extra.yaml
+          # Existing ConfigMap/Secret must be referenced instead of generated ones.
+          grep -q 'name: my-config' /tmp/helm-extra.yaml
+          grep -q 'name: my-secret' /tmp/helm-extra.yaml
+          if grep -q 'kind: ConfigMap' /tmp/helm-extra.yaml; then
+            echo "::error::chart still renders a generated ConfigMap when existingConfigMap is set"
+            exit 1
+          fi
+          if grep -q 'kind: Secret' /tmp/helm-extra.yaml; then
+            echo "::error::chart still renders a generated Secret when existingSecret is set"
+            exit 1
+          fi
+      - name: Assert no preStop hook and derived grace period
+        run: |
+          helm template txwatch deploy/helm/txwatch > /tmp/helm-default.yaml
+          if grep -q 'preStop' /tmp/helm-default.yaml; then
+            echo "::error::rendered Deployment still contains a preStop hook"
+            exit 1
+          fi
+          grace=$(grep -A1 'terminationGracePeriodSeconds' /tmp/helm-default.yaml | head -n1 | awk '{print $2}')
+          if [ -z "$grace" ] || [ "$grace" -lt 30 ]; then
+            echo "::error::terminationGracePeriodSeconds is missing or too short ($grace)"
+            exit 1
+          fi
+      - name: Test pod shutdown during a slow webhook delivery
+        run: |
+          if [ -x scripts/test-slow-delivery-shutdown.sh ]; then
+            ./scripts/test-slow-delivery-shutdown.sh
+          else
+            echo "::error::scripts/test-slow-delivery-shutdown.sh not found"
+            exit 1
+          fi
 
   # Renders the chart with its default values and feeds the resulting config to
   # the real binary, so a config that crash-loops on install fails CI.
@@ -277,7 +326,22 @@ jobs:
         uses: taiki-e/install-action@cargo-hack
 
       - name: Check every feature combination
-        run: cargo hack check --workspace --feature-powerset --no-dev-deps --include-features soroban-xdr
+        run: cargo hack check --workspace --feature-powerset --no-dev-deps --include-features metrics,fuzzing
+
+  # ── Lockfile ────────────────────────────────────────────────────────────────
+  lockfile:
+    name: Cargo.lock is tracked and current
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify Cargo.lock is tracked by git
+        run: git ls-files --error-unmatch Cargo.lock
+
+      - name: Verify Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 > /dev/null
 
   # ── MSRV ────────────────────────────────────────────────────────────────────
   msrv:
@@ -351,6 +415,28 @@ jobs:
             --exclude 'friendbot\.stellar\.org'
             './**/*.md'
 
+  # ── Compose files ───────────────────────────────────────────────────────────
+  # Issue #646: both compose files pin image digests. If a digest is a
+  # placeholder or otherwise not present in the registry, `docker compose up`
+  # (the documented local dev path) fails before any container starts, so pull
+  # every service here to catch it in CI.
+  compose-pull:
+    name: Compose files pull
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate compose files
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.local.yml config --quiet
+
+      - name: Pull images pinned in docker-compose.yml
+        run: docker compose -f docker-compose.yml pull
+
+      - name: Pull images pinned in docker-compose.local.yml
+        run: docker compose -f docker-compose.local.yml pull
+
   # ── Docker image ────────────────────────────────────────────────────────────
   docker:
     name: Docker image
@@ -377,18 +463,47 @@ jobs:
   e2e-quickstart:
     name: E2E (stellar/quickstart --local)
     runs-on: ubuntu-latest
-    services:
-      stellar:
-        image: stellar/quickstart:latest
-        ports:
-          - 8000:8000
-        options: >-
-          --health-cmd "curl -sf http://localhost:8000/friendbot"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 30
     steps:
       - uses: actions/checkout@v7
+
+      # Service containers cannot take arguments, so the standalone network
+      # never starts in --local mode. Start it explicitly instead.
+      - name: Start stellar/quickstart in --local mode
+        run: |
+          docker run -d --name stellar -p 8000:8000 \
+            stellar/quickstart:latest --local
+
+      - name: Wait for Horizon and Soroban RPC to be ready
+        run: |
+          echo "Waiting for Horizon..."
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8000/health > /dev/null; then
+              echo "Horizon is ready"
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "::error::Horizon did not become ready in time"
+              docker logs stellar || true
+              exit 1
+            fi
+            sleep 5
+          done
+
+          echo "Waiting for Soroban RPC..."
+          for i in $(seq 1 60); do
+            if curl -sf -X POST http://localhost:8000/soroban/rpc \
+              -H 'Content-Type: application/json' \
+              -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' > /dev/null; then
+              echo "Soroban RPC is ready"
+              break
+            fi
+            if [ "$i" -eq 60 ]; then
+              echo "::error::Soroban RPC did not become ready in time"
+              docker logs stellar || true
+              exit 1
+            fi
+            sleep 5
+          done
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -418,6 +533,10 @@ jobs:
           RPC_URL: http://localhost:8000/soroban/rpc
           NETWORK_PASSPHRASE: "Standalone Network ; February 2017"
         run: ./scripts/e2e-quickstart.sh
+
+      - name: Dump stellar container logs on failure
+        if: failure()
+        run: docker logs stellar || true
 
   # ── Build (release) ─────────────────────────────────────────────────────────
   build:

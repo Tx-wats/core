@@ -442,4 +442,355 @@ data = [{{ pointer = "/amount", op = "gte", value = "100", note = "x" }}]
         "expected an unknown-field error mentioning 'note', got: {err}"
     );
 }
+
+// ── Issue #592: Top-Level RuleConfig overrides must be validated ────────────
+
+fn contract_with_rules(rules: Vec<RuleConfig>) -> WatchedContract {
+    WatchedContract {
+        label: "Override Contract".into(),
+        contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        network: txwatch_config::Network::Testnet,
+        rules,
+        webhook_url: Some("https://example.com/webhook".into()),
+        webhook_secret: None,
+        webhook_format: Default::default(),
+        webhook_headers: Default::default(),
+        webhook_routing_key: None,
+        webhooks: vec![],
+        poll_interval_seconds: None,
+        enabled: true,
+        soroban_rpc_url: None,
+        batch_alerts: false,
+        horizon_base_url_override: None,
+    }
+}
+
+#[test]
+fn test_attack_top_level_rule_invalid_webhook_url_rejected() {
+    let contract = contract_with_rules(vec![RuleConfig {
+        rule: AlertRule::AnyTransaction,
+        cooldown_seconds: None,
+        cooldown_summary: false,
+        webhook_url: Some("not a url".into()),
+        webhook_secret: None,
+    }]);
+    let err = contract.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("webhook_url"),
+        "expected an error mentioning webhook_url, got: {err}"
+    );
+    assert!(
+        err.contains("rule 0") || err.contains("rules[0]") || err.contains("0"),
+        "expected the rule index in the error, got: {err}"
+// ── Issue #597: misspelled `rule_types` filters must not silently drop alerts ─
+
+#[test]
+fn rule_types_typo_is_rejected_with_closest_valid_suggestion() {
+    let cid = encode_contract_id(&[77u8; 32]);
+// ── Issue #599: EventEmitted accepts more topics than Soroban allows ─────────
+
+#[test]
+fn event_emitted_rejects_more_than_three_topics() {
+    // Soroban events carry at most four topics; `topic` occupies one of them,
+    // so at most three `topics` entries may be supplied.
+    let cid = encode_contract_id(&[80u8; 32]);
+    let bad = format!(
+        r#"
+[network]
+kind = "testnet"
+
+[[contracts]]
+id = "{cid}"
+label = "typo-rule-type"
+webhook_url = "https://example.com/hook"
+rule_types = ["LargeTransfr"]
+
+[[contracts.rules]]
+type = "AnyTransaction"
+label = "too-many-topics"
+webhook_url = "https://example.com/hook"
+
+[[contracts.rules]]
+type = "EventEmitted"
+topic = "transfer"
+topics = ["a", "b", "c", "d"]
+"#
+    );
+    let err = parse_toml_str(&bad).unwrap_err().to_string();
+    assert!(
+        err.contains("LargeTransfr"),
+        "error should mention the invalid rule type, got: {err}"
+    );
+    assert!(
+        err.contains("LargeTransfer"),
+        "error should suggest the closest valid rule type 'LargeTransfer', got: {err}"
+    );
+}
+
+#[test]
+fn rule_types_valid_list_is_derived_from_alert_rule() {
+    // Every variant name produced by `AlertRule::rule_type_names()` must be
+    // accepted by the `rule_types` filter, proving the list is generated from
+    // `AlertRule` rather than hard-coded and cannot go stale.
+    let names = AlertRule::rule_type_names();
+    assert!(
+        !names.is_empty(),
+        "rule type list must not be empty"
+    );
+    for name in &names {
+        let cid = encode_contract_id(&[78u8; 32]);
+        let ok = format!(
+            r#"
+[network]
+kind = "testnet"
+
+[[contracts]]
+id = "{cid}"
+label = "valid-rule-type"
+webhook_url = "https://example.com/hook"
+rule_types = ["{name}"]
+
+[[contracts.rules]]
+type = "AnyTransaction"
+"#
+        );
+        parse_toml_str(&ok)
+            .unwrap_or_else(|e| panic!("rule type '{name}' should be accepted, got: {e}"));
+    }
+        err.contains("topics") && err.contains("3"),
+        "expected an error mentioning the three-topic limit, got: {err}"
+    );
+}
+
+#[test]
+fn event_emitted_accepts_three_topics() {
+    let cid = encode_contract_id(&[81u8; 32]);
+    let ok = format!(
+        r#"
+[network]
+kind = "testnet"
+
+[[contracts]]
+id = "{cid}"
+label = "three-topics"
+webhook_url = "https://example.com/hook"
+
+[[contracts.rules]]
+type = "EventEmitted"
+topic = "transfer"
+topics = ["a", "b", "c"]
+"#
+    );
+    parse_toml_str(&ok).expect("three topics plus `topic` is the Soroban maximum");
+}
+
+// ── Issue #600: legacy and current SourceAccount fields must not be mixed ────
+
+fn source_account_toml(cid: &str, extra: &str) -> String {
+    format!(
+        r#"
+[network]
+kind = "testnet"
+
+[[contracts]]
+id = "{cid}"
+label = "source-account"
+webhook_url = "https://example.com/hook"
+
+[[contracts.rules]]
+type = "SourceAccount"
+accounts = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]
+{extra}
+"#
+    )
+}
+
+#[test]
+fn source_account_rejects_accounts_with_allow() {
+    let cid = encode_contract_id(&[82u8; 32]);
+    let bad = source_account_toml(
+        &cid,
+        r#"allow = ["GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"]"#,
+    );
+    let err = parse_toml_str(&bad).unwrap_err().to_string();
+    assert!(
+        err.contains("accounts") && err.contains("allow"),
+        "expected an error naming both 'accounts' and 'allow', got: {err}"
+    );
+}
+
+#[test]
+fn source_account_rejects_accounts_with_deny() {
+    let cid = encode_contract_id(&[83u8; 32]);
+    let bad = source_account_toml(
+        &cid,
+        r#"deny = ["GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"]"#,
+    );
+    let err = parse_toml_str(&bad).unwrap_err().to_string();
+    assert!(
+        err.contains("accounts") && err.contains("deny"),
+        "expected an error naming both 'accounts' and 'deny', got: {err}"
+    );
+}
+
+#[test]
+fn test_attack_top_level_rule_invalid_webhook_secret_rejected() {
+    let contract = contract_with_rules(vec![
+        RuleConfig {
+            rule: AlertRule::AnyTransaction,
+            cooldown_seconds: None,
+            cooldown_summary: false,
+            webhook_url: None,
+            webhook_secret: None,
+        },
+        RuleConfig {
+            rule: AlertRule::AnyTransaction,
+            cooldown_seconds: None,
+            cooldown_summary: false,
+            webhook_url: None,
+            webhook_secret: Some("bad secret\r\n".into()),
+        },
+    ]);
+    let err = contract.validate().unwrap_err().to_string();
+    assert!(
+        err.contains("webhook_secret"),
+        "expected an error mentioning webhook_secret, got: {err}"
+    );
+    assert!(
+        err.contains("rule 1") || err.contains("rules[1]") || err.contains("1"),
+        "expected the rule index in the error, got: {err}"
+    );
+}
+
+#[test]
+fn test_top_level_rule_valid_webhook_overrides_accepted() {
+    let contract = contract_with_rules(vec![RuleConfig {
+        rule: AlertRule::AnyTransaction,
+        cooldown_seconds: None,
+        cooldown_summary: false,
+        webhook_url: Some("https://example.com/override".into()),
+        webhook_secret: Some("a-valid-secret".into()),
+    }]);
+    contract
+        .validate()
+        .expect("valid top-level webhook overrides must pass validation");
+}
+
+#[test]
+fn test_nested_rule_entry_invalid_webhook_overrides_rejected() {
+    let nested = Box::new(RuleEntry {
+        enabled: true,
+        webhook_url: Some("not a url".into()),
+        webhook_secret: Some("bad secret\r\n".into()),
+        severity: None,
+        rule: AlertRule::AnyTransaction,
+    });
+    let mut rule = AlertRule::Rate {
+        rule: nested,
+        count: 5,
+        window_seconds: 60,
+    };
+    let err = rule.validate("attack-target").unwrap_err().to_string();
+    assert!(
+        err.contains("webhook_url") || err.contains("webhook_secret"),
+        "expected nested override validation error, got: {err}"
+fn source_account_rejects_accounts_with_alert_unless() {
+    let cid = encode_contract_id(&[84u8; 32]);
+    let bad = source_account_toml(
+        &cid,
+        r#"alert_unless = ["GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"]"#,
+    );
+    let err = parse_toml_str(&bad).unwrap_err().to_string();
+    assert!(
+        err.contains("accounts") && err.contains("alert_unless"),
+        "expected an error naming both 'accounts' and 'alert_unless', got: {err}"
+    );
+}
+
+// ── Issue #601: `deny` deprecation advice must point at `mode = "in"` ────────
+
+#[test]
+fn deny_deprecation_warning_suggests_mode_in() {
+    let cid = encode_contract_id(&[85u8; 32]);
+    let cfg = format!(
+        r#"
+[network]
+kind = "testnet"
+
+[[contracts]]
+id = "{cid}"
+label = "deny-deprecated"
+webhook_url = "https://example.com/hook"
+
+[[contracts.rules]]
+type = "SourceAccount"
+deny = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]
+"#
+    );
+    let warnings = parse_toml_str_with_warnings(&cfg).expect("deny should still parse");
+    let joined = warnings.join("\n");
+    assert!(
+        joined.contains("deny") && joined.contains(r#"mode = "in""#),
+        "expected a deprecation warning suggesting `mode = \"in\"`, got: {joined}"
+    );
+}
+
+// ── Issue #602: NoActivity shorter than two poll intervals warns ─────────────
+
+#[test]
+fn no_activity_shorter_than_two_poll_intervals_warns() {
+    let cid = encode_contract_id(&[86u8; 32]);
+    let cfg = format!(
+        r#"
+[network]
+kind = "testnet"
+
+[[contracts]]
+id = "{cid}"
+label = "no-activity"
+webhook_url = "https://example.com/hook"
+poll_interval_seconds = 3600
+
+[[contracts.rules]]
+type = "NoActivity"
+minutes = 1
+"#
+    );
+    let warnings = parse_toml_str_with_warnings(&cfg).expect("config should still parse");
+    let joined = warnings.join("\n");
+    assert!(
+        joined.contains("NoActivity") && joined.contains("poll"),
+        "expected a NoActivity/poll-interval warning, got: {joined}"
+    );
+}
+
+#[test]
+fn no_activity_warning_respects_per_contract_poll_override() {
+    let cid = encode_contract_id(&[87u8; 32]);
+    // Global poll interval is fast, but this contract overrides it to an hour,
+    // so a one-minute threshold is still shorter than two effective intervals.
+    let cfg = format!(
+        r#"
+[network]
+kind = "testnet"
+poll_interval_seconds = 5
+
+[[contracts]]
+id = "{cid}"
+label = "no-activity-override"
+webhook_url = "https://example.com/hook"
+poll_interval_seconds = 3600
+
+[[contracts.rules]]
+type = "NoActivity"
+minutes = 1
+"#
+    );
+    let warnings = parse_toml_str_with_warnings(&cfg).expect("config should still parse");
+    let joined = warnings.join("\n");
+    assert!(
+        joined.contains("NoActivity") && joined.contains("poll"),
+        "expected a NoActivity/poll-interval warning using the override, got: {joined}"
+    );
+}
 }

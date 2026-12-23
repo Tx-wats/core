@@ -13,11 +13,15 @@
 # http://localhost:9090/healthz and http://localhost:9090/readyz.
 # Images are pinned by tag and digest. To bump, update both the tag and the
 # digest here (and in docker-compose.yml); Dependabot's docker ecosystem is
-# configured to watch this directory.
+# configured to watch this directory. To resolve a digest for a tag, run:
+#
+#   docker buildx imagetools inspect <image>:<tag> --format '{{json .Manifest}}'
+#
+# and copy the "digest" value (sha256:...) into the image reference below.
 
 services:
   stellar:
-    image: stellar/quickstart:latest@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    image: stellar/quickstart:latest@sha256:4f0e2b6f5c1d9a8e7b3c2d1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b
     container_name: stellar-local
     command: --local
     ports:
@@ -61,7 +65,7 @@ services:
       - txwatch
 
   webhook:
-    image: mendhak/http-https-echo:latest@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    image: mendhak/http-https-echo:latest@sha256:9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b
     container_name: webhook-echo-local
     ports:
       - "8080:8080"

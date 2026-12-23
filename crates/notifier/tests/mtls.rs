@@ -143,3 +143,78 @@ async fn server_rejects_delivery_without_client_certificate() {
         "no request should be accepted"
     );
 }
+
+#[tokio::test]
+async fn accepts_pkcs1_sec1_and_pkcs8_client_keys() {
+    for key in ["client_pkcs1.key", "client_sec1.key", "client_pkcs8.key"] {
+        let (port, mut requests) = start_mtls_server().await;
+        let mut dest = destination(port);
+        dest.client_cert = Some(fixture("client.pem"));
+        dest.client_key = Some(fixture(key));
+
+        let result =
+            send_to_destination_simple(&build_client().unwrap(), &dest, &test_payload("mtls"))
+                .await
+                .unwrap_or_else(|e| panic!("{key} should be accepted: {e}"));
+        assert_eq!(result.final_status, 200, "{key}");
+        assert!(requests.recv().await.unwrap().starts_with("POST /hook "), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn rejects_encrypted_client_key_with_specific_error() {
+    let (port, _requests) = start_mtls_server().await;
+    let mut dest = destination(port);
+    dest.client_cert = Some(fixture("client.pem"));
+    dest.client_key = Some(fixture("client_encrypted.key"));
+
+    let err = send_to_destination_simple(&build_client().unwrap(), &dest, &test_payload("mtls"))
+        .await
+        .expect_err("encrypted key must be rejected");
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("encrypted"),
+        "expected an encrypted-key specific error, got: {msg}"
+    );
+}
+
+#[test]
+fn group_readable_key_is_a_warning_not_an_error() {
+    let dir = std::env::temp_dir().join(format!("txwatch-mtls-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key_path = dir.join("client_group_readable.key");
+    std::fs::copy(fixture("client.key"), &key_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    let mut dest = WebhookDestination {
+        url: "https://localhost:1/hook".to_string(),
+        ca_cert: Some(fixture("ca.pem")),
+        client_cert: Some(fixture("client.pem")),
+        client_key: Some(key_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+
+    let (errors, warnings) = txwatch_config::validate_destination(&dest);
+    assert!(
+        errors.is_empty(),
+        "group-readable key must not be an error: {errors:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.to_lowercase().contains("permission")),
+        "expected a key permission warning, got: {warnings:?}"
+    );
+
+    // Strict mode keeps the check as an error behind an explicit option.
+    dest.strict_key_permissions = true;
+    let (errors, _warnings) = txwatch_config::validate_destination(&dest);
+    assert!(
+        errors.iter().any(|e| e.to_lowercase().contains("permission")),
+        "expected a key permission error in strict mode, got: {errors:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

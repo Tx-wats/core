@@ -27,6 +27,12 @@ sha2          = { workspace = true }
 hex           = { workspace = true }
 futures       = { workspace = true }
 minijinja     = { workspace = true }
+flate2        = { workspace = true }
+
+[features]
+# Enables the NATS JetStream-compatible sink adapter. The adapter uses the
+# NATS HTTP gateway, so the default build remains dependency-light.
+nats = []
 
 [dev-dependencies]
 wiremock      = { workspace = true }

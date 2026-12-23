@@ -75,6 +75,7 @@ async fn run_polls_once_and_fires_webhook() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -149,6 +150,7 @@ async fn poll_includes_fee_charged_and_fires_high_fee_rule() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -197,6 +199,7 @@ async fn cursor_file_is_loaded_and_used_for_initial_cursor() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -789,6 +792,151 @@ mod e2e_quickstart {
         )
     }
 
+    /// Issue #557: `cooldown_seconds` on a `NoActivity` rule limits new incidents
+/// but never suppresses the recovery of an already-delivered incident.
+///
+/// Scenario: contract goes quiet (incident → delivered), activity resumes
+/// (recovery → delivered, cooldown does not apply), then goes quiet again
+/// inside the cooldown window (incident → suppressed). Net result: 2 webhook
+/// POSTs, both delivered, none suppressed.
+#[tokio::test]
+async fn no_activity_flapping_respects_cooldown_on_incidents_only() {
+    use txwatch_config::RuleConfig;
+
+    let horizon = MockServer::start().await;
+    let receiver = MockServer::start().await;
+
+    // Poll 1: empty (no activity) → incident fires.
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .up_to_n_times(1)
+        .mount(&horizon)
+        .await;
+
+    // Poll 2: one recent transaction (activity resumes) → recovery fires.
+    // `created_at` must be recent so the NoActivity state machine treats the
+    // contract as active; helpers::tx_page uses a fixed 2024 timestamp which
+    // is too old to trigger a recovery.
+    let recent_ts = chrono::Utc::now().to_rfc3339();
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "_embedded": { "records": [{
+                "hash":         "recovery_tx",
+                "created_at":   recent_ts,
+                "successful":   true,
+                "paging_token": "1",
+                "envelope_xdr": null,
+                "result_xdr":   null
+            }]}
+        })))
+        .up_to_n_times(1)
+        .mount(&horizon)
+        .await;
+
+    // Poll 3+: empty again → incident attempted but suppressed by cooldown.
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("/transactions/.*/operations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    // NoActivity with a 300-second cooldown. Built as a RuleConfig so the
+    // cooldown field is set; the helper-level AlertRule list does not expose
+    // it.
+    let mut contract = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
+        vec![],
+    );
+    contract.rules = vec![RuleConfig {
+        enabled: true,
+        rule: AlertRule::NoActivity {
+            threshold_minutes: 0,
+            ..Default::default()
+        },
+        webhook_url: None,
+        webhook_secret: None,
+        severity: None,
+        cooldown_seconds: Some(300),
+        cooldown_summary: false,
+    }];
+    contract.horizon_base_url_override = Some(horizon.uri());
+
+    let cfg = AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![contract],
+        cursor_file: None,
+        state_file: None,
+        http_pool_max_idle_per_host: 10,
+        http_tcp_keepalive_secs: 30,
+        http_connection_verbose: None,
+        max_contracts: None,
+        max_pages_per_cycle: None,
+        readiness_policy: Default::default(),
+        ..Default::default()
+    };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(txwatch_poller::run_with_shutdown(cfg, false, shutdown_rx));
+
+    // Wait for the incident and the recovery (2 webhooks), then give the loop
+    // enough time for at least one more poll so the suppressed incident would
+    // have fired if the cooldown were broken.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while receiver.received_requests().await.unwrap().len() < 2
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        receiver.received_requests().await.unwrap().len(),
+        2,
+        "expected incident + recovery before the suppression window"
+    );
+
+    // ~2.5s = 2 more polls at poll_interval_seconds = 1. Both must be
+    // suppressed by the open cooldown, leaving the webhook count at 2.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("poller must stop cleanly")
+        .unwrap()
+        .unwrap();
+
+    let webhooks = receiver.received_requests().await.unwrap();
+    assert_eq!(
+        webhooks.len(),
+        2,
+        "expected exactly 2 webhooks (incident + recovery); the second incident \
+         must be suppressed by cooldown_seconds"
+    );
+
+    // Both delivered payloads must be for the NoActivity rule.
+    for request in &webhooks {
+        let body: serde_json::Value =
+            serde_json::from_slice(&request.body).expect("webhook body is JSON");
+        assert!(
+            body["rule_type"].as_str().unwrap_or("").contains("NoActivity"),
+            "expected a NoActivity payload, got: {body}"
+        );
+    }
+}
+
     /// Wait until the local quickstart Horizon answers, so the test does not
     /// race the service container's startup.
     async fn wait_for_horizon(client: &Client) {
@@ -975,6 +1123,7 @@ async fn run_polls_once_and_skips_webhook_in_dry_run() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1043,6 +1192,7 @@ async fn large_transfer_poll_fires_webhook_and_advances_cursor() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1123,6 +1273,7 @@ async fn horizon_link_uses_canonical_url_not_mock_server() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1224,6 +1375,7 @@ async fn contracts_polled_concurrently() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         cursor_file: None,
         ..Default::default()
     };
@@ -1346,6 +1498,7 @@ async fn slow_contract_does_not_block_fast_contract() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         cursor_file: None,
         ..Default::default()
     };
@@ -1423,6 +1576,7 @@ async fn reload_keeps_existing_cursors_and_starts_new_contracts() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1516,6 +1670,7 @@ async fn per_contract_poll_interval_is_scheduled_independently() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1575,6 +1730,7 @@ async fn horizon_rejects_a_contract_address_on_the_accounts_endpoint() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1651,6 +1807,7 @@ async fn cursor_file_is_persisted_after_a_poll_cycle() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -1971,6 +2128,7 @@ async fn transactions_request_includes_failed() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -2103,6 +2261,7 @@ async fn source_account_rule_matches_muxed_and_base_accounts() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -2322,6 +2481,7 @@ async fn crash_restart_does_not_skip_or_double_alert() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -2548,6 +2708,7 @@ async fn no_activity_incident_survives_a_crash() {
         max_contracts: None,
         max_pages_per_cycle: None,
         readiness_policy: Default::default(),
+        readiness_include_webhooks: false,
         ..Default::default()
     };
 
@@ -2611,6 +2772,7 @@ async fn no_activity_incident_survives_a_crash() {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             ..Default::default()
         },
         true,
@@ -2633,4 +2795,76 @@ async fn no_activity_incident_survives_a_crash() {
     );
 
     let _ = std::fs::remove_file(&state_file);
+}
+
+/// Issue #556: a `NoActivity` rule with `enabled = false` must not fire.
+/// Without the fix, the incident fires on the first poll cycle (because
+/// `last_seen = None` means "no transactions ever seen" = infinite quiet,
+/// well above any threshold).
+#[tokio::test]
+async fn disabled_no_activity_rule_does_not_fire() {
+    use txwatch_config::RuleConfig;
+
+    let horizon = MockServer::start().await;
+    let receiver = MockServer::start().await;
+
+    // Horizon always returns an empty page — the contract is quiet.
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    // No webhook should ever arrive.
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&receiver)
+        .await;
+
+    let mut contract = helpers::contract(&format!("{}/hook", receiver.uri()), vec![]);
+    contract.rules = vec![RuleConfig {
+        enabled: false,
+        rule: AlertRule::NoActivity { minutes: 1 },
+        webhook_url: None,
+        webhook_secret: None,
+        severity: None,
+        cooldown_seconds: None,
+        cooldown_summary: false,
+    }];
+    contract.horizon_base_url_override = Some(horizon.uri());
+
+    let cfg = AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![contract],
+        cursor_file: None,
+        state_file: None,
+        http_pool_max_idle_per_host: 10,
+        http_tcp_keepalive_secs: 30,
+        http_connection_verbose: None,
+        max_contracts: None,
+        max_pages_per_cycle: None,
+        readiness_policy: Default::default(),
+        ..Default::default()
+    };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(txwatch_poller::run_with_shutdown(cfg, false, shutdown_rx));
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("poller must stop cleanly")
+        .unwrap()
+        .unwrap();
+
+    let webhooks = receiver.received_requests().await.unwrap();
+    assert!(
+        webhooks.is_empty(),
+        "disabled NoActivity rule must not fire, got {} webhook(s)",
+        webhooks.len()
+    );
 }

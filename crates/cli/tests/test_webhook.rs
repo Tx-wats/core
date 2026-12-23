@@ -317,6 +317,23 @@ fn test_webhook_format_help_lists_teams_and_template() {
 }
 
 #[test]
+fn test_webhook_network_help_hides_internal_mainnet_alias() {
+    let output = txwatch_bin()
+        .args(["test-webhook", "--help"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert!(output.status.success(), "expected --help to succeed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("mainnet"), "expected mainnet in help: {stdout}");
+    assert!(stdout.contains("public"), "expected public alias in help: {stdout}");
+    assert!(
+        !stdout.contains("mainnet-alias"),
+        "internal alias leaked into help: {stdout}"
+    );
+}
+
+#[test]
 fn test_webhook_contract_miss_lists_configured_labels() {
     let dir = env::temp_dir();
     let cfg_path = dir.join("txwatch_test_webhook_contract_miss.toml");
@@ -352,6 +369,100 @@ webhook_url = "https://hooks.example.com/test"
     assert!(
         stderr.contains("Vault"),
         "expected the error to list configured labels, got: {stderr}"
+    );
+}
+
+#[test]
+fn test_webhook_batch_headers_omit_alert_id() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind test listener");
+    let addr = listener.local_addr().unwrap();
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured);
+
+    let server = thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let mut stream = stream.expect("failed to accept connection");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&buf).to_string();
+            captured_clone.lock().unwrap().push(request);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            );
+            let _ = stream.flush();
+        }
+    });
+
+    let url = format!("http://{addr}/webhook");
+    let output = txwatch_bin()
+        .args([
+            "test-webhook",
+            "--url",
+            &url,
+            "--secret",
+            "local-secret",
+            "--batch-size",
+            "2",
+        ])
+        .output()
+        .expect("failed to run txwatch");
+
+    let _ = server.join();
+
+    let requests = captured.lock().unwrap();
+    assert!(
+        !requests.is_empty(),
+        "expected the test webhook server to receive a request; stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let request = &requests[0];
+    let headers: Vec<&str> = request
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .skip(1)
+        .collect();
+
+    let batch_id = headers
+        .iter()
+        .find(|h| h.to_ascii_lowercase().starts_with("x-txwatch-batch-id:"))
+        .map(|h| h.split_once(':').unwrap().1.trim().to_string());
+    assert!(
+        batch_id.as_deref().is_some_and(|id| !id.is_empty()),
+        "expected a non-empty X-TxWatch-Batch-Id header, got headers: {headers:?}"
+    );
+
+    let alert_count = headers
+        .iter()
+        .find(|h| h.to_ascii_lowercase().starts_with("x-txwatch-alert-count:"))
+        .map(|h| h.split_once(':').unwrap().1.trim().to_string());
+    assert!(
+        alert_count.is_some(),
+        "expected an X-TxWatch-Alert-Count header, got headers: {headers:?}"
+    );
+
+    assert!(
+        !headers
+            .iter()
+            .any(|h| h.to_ascii_lowercase().starts_with("x-txwatch-alert-id:")),
+        "batched requests must omit X-TxWatch-Alert-Id, got headers: {headers:?}"
     );
 }
 
@@ -410,6 +521,119 @@ webhook_url = "https://hooks.example.com/test"
         assert!(
             stderr.contains("contract"),
             "expected the conflict error to mention --contract, got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn test_shorthand_webhook_template_format_is_accepted() {
+    let dir = env::temp_dir();
+    let cfg_path = dir.join("txwatch_test_shorthand_template.toml");
+    let config = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label          = "Vault"
+contract_id    = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network        = "testnet"
+webhook_url    = "https://hooks.example.com/test"
+webhook_format = "template"
+webhook_template = "{\"text\": \"{{ label }}\"}"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+    fs::write(&cfg_path, config).unwrap();
+
+    let output = txwatch_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "test-webhook",
+            "--url",
+            "http://127.0.0.1:1/webhook",
+            "--contract",
+            "Vault",
+        ])
+        .output()
+        .expect("failed to run txwatch");
+
+    // The webhook is unreachable, so exit code 1 is expected, but the config
+    // must load without rejecting the template fields as unknown.
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("unknown field") && !stderr.contains("webhook_template"),
+        "shorthand template fields should be accepted, got: {stderr}"
+    );
+}
+
+#[test]
+fn test_shorthand_and_full_destination_forms_share_options() {
+    let dir = env::temp_dir();
+
+    let shorthand = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label          = "Vault"
+contract_id    = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network        = "testnet"
+webhook_url    = "https://hooks.example.com/test"
+webhook_format = "slack"
+min_severity   = "warning"
+rule_types     = ["AnyTransaction"]
+content_type   = "application/json"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    let full = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Vault"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+
+  [[contracts.webhooks]]
+  url          = "https://hooks.example.com/test"
+  format       = "slack"
+  min_severity = "warning"
+  rule_types   = ["AnyTransaction"]
+  content_type = "application/json"
+"#;
+
+    for (name, config) in [("shorthand", shorthand), ("full", full)] {
+        let cfg_path = dir.join(format!("txwatch_test_destination_forms_{name}.toml"));
+        fs::write(&cfg_path, config).unwrap();
+
+        let output = txwatch_bin()
+            .args([
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "test-webhook",
+                "--url",
+                "http://127.0.0.1:1/webhook",
+                "--contract",
+                "Vault",
+            ])
+            .output()
+            .expect("failed to run txwatch");
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "expected exit code 1 (unreachable webhook) for {name} form"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("unknown field") && !stderr.contains("invalid value"),
+            "{name} destination form should accept all destination options, got: {stderr}"
         );
     }
 }

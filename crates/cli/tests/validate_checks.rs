@@ -1057,6 +1057,7 @@ async fn check_webhooks_fails_on_malformed_pem() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
+        combined
         combined.contains("webhooks[0].client_cert"),
         "expected indexed field path 'webhooks[0].client_cert' in: {combined}"
     );
@@ -1116,3 +1117,112 @@ async fn check_webhooks_warns_on_group_or_world_readable_key() {
         "must not print file contents: {combined}"
     );
 }
+
+// ── #593: group-readable mTLS key is a warning, not an error ─────────────────
+
+#[tokio::test]
+async fn check_webhooks_group_readable_key_0640_is_only_a_warning() {
+    let cert = write_temp_file("mtls_0640_cert.pem", VALID_CERT_PEM);
+    let key = write_temp_file("mtls_0640_key.pem", VALID_KEY_PEM);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&key).unwrap().permissions();
+        perms.set_mode(0o640);
+        fs::set_permissions(&key, perms).unwrap();
+    }
+
+    let config = write_config_with_mtls(
+        "mtls_0640_warn",
+        "https://hooks.example.com/unused",
+        cert.to_str().unwrap(),
+        key.to_str().unwrap(),
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_txwatch"))
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "validate",
+            "--check-webhooks",
+        ])
+        .output()
+        .await
+        .expect("failed to run txwatch");
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "group-readable key (0640) must not fail validation; output: {combined}"
+    );
+    assert!(
+        combined.contains("webhooks[0].client_key"),
+        "expected indexed field path 'webhooks[0].client_key' in: {combined}"
+    );
+    assert!(
+        combined.to_lowercase().contains("warn")
+            || combined.to_lowercase().contains("readable")
+            || combined.to_lowercase().contains("permission"),
+        "expected a permission warning in: {combined}"
+    );
+    assert!(
+        !combined.contains("BEGIN PRIVATE KEY"),
+        "must not print file contents: {combined}"
+    );
+}
+
+#[tokio::test]
+async fn check_webhooks_strict_key_permissions_fails_on_0640() {
+    let cert = write_temp_file("mtls_strict_cert.pem", VALID_CERT_PEM);
+    let key = write_temp_file("mtls_strict_key.pem", VALID_KEY_PEM);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&key).unwrap().permissions();
+        perms.set_mode(0o640);
+        fs::set_permissions(&key, perms).unwrap();
+    }
+
+    let config = write_config_with_mtls(
+        "mtls_strict_0640",
+        "https://hooks.example.com/unused",
+        cert.to_str().unwrap(),
+        key.to_str().unwrap(),
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_txwatch"))
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "validate",
+            "--check-webhooks",
+            "--strict-key-permissions",
+        ])
+        .output()
+        .await
+        .expect("failed to run txwatch");
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "strict key permissions must fail on 0640; output: {combined}"
+    );
+    assert!(
+        combined.contains("webhooks[0].client_key"),
+        "expected indexed field path 'webhooks[0].client_key' in: {combined}"
+    );
+    assert!(
+        !combined.contains("BEGIN PRIVATE KEY"),
+        "must not print file contents: {combined}"
+    );
+}
+        combined

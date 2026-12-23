@@ -158,6 +158,36 @@ services:
 To watch contracts on a local standalone network, `docker compose -f docker-compose.local.yml up`
 starts `stellar/quickstart --local` together with TxWatch using [`config/local.toml`](config/local.toml).
 
+### Updating pinned image digests
+
+Both `docker-compose.yml` and `docker-compose.local.yml` pin images by digest
+(`image: repo@sha256:…`). A digest that does not exist in the registry makes
+`docker compose up` fail before any container starts, so the pins must be
+refreshed whenever an upstream image is updated.
+
+Look up the current repo digest for an image tag:
+
+```bash
+# Option 1: buildx (no pull required)
+docker buildx imagetools inspect stellar/quickstart:testing --format '{{json .Manifest.Digest}}'
+
+# Option 2: pull and read the RepoDigests line
+docker pull stellar/quickstart:testing
+docker image inspect stellar/quickstart:testing --format '{{index .RepoDigests 0}}'
+```
+
+The second command prints `stellar/quickstart@sha256:<digest>`; copy the
+`sha256:…` part into the `image:` field of the Compose file(s). Repeat for every
+pinned image, then verify the pins resolve:
+
+```bash
+docker compose pull
+docker compose -f docker-compose.local.yml pull
+```
+
+CI runs `docker compose pull` on every change, so a stale or placeholder digest
+fails the build instead of failing on a developer's machine.
+
 For Kubernetes, a Helm chart lives in [`deploy/helm/txwatch`](deploy/helm/txwatch); see [docs/kubernetes.md](docs/kubernetes.md).
 
 For local development with webhook testing, see [Local Development with Docker Compose](#local-development-with-docker-compose) in [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -175,7 +205,13 @@ Commands:
   test-webhook --url <URL>       Send a test payload to a webhook URL and exit
   replay --contract <label> --tx <hash> [--send]
                                  Evaluate a contract's rules against one transaction
+  backtest --contract <label> --from <ledger> --to <ledger> [--format text|json]
+                                 Count what a contract's rules would have alerted on in a ledger range
+  init [--cursor-file <path> | --no-cursor-file]
+                                 Write a starter config (prompts for anything not passed)
   init                           Write a starter config (prompts for anything not passed)
+  status [--format text|json] [--stale-after <SECONDS>]
+                                 Show each contract's cursor, last poll, incidents and cooldowns
   completions <shell>            Print a completion script (bash, zsh, fish, powershell, elvish)
   man                            Print the txwatch(1) man page
 ```
@@ -188,11 +224,27 @@ or `txwatch completions zsh > "${fpath[1]}/_txwatch"`, and the man page with
 Start a new config with `txwatch init --contract-id C... --network testnet --webhook-url https://...`
 (add `--output <path>`, default `txwatch.toml`). Any value not passed as a flag is prompted for.
 The generated file is validated before it's written, and an existing file is only replaced with
-`--force`.
+`--force`. The starter config sets `cursor_file` to `<name>-cursors.json` next to the output file,
+so `watch` resumes where it stopped after a restart; pass `--cursor-file <path>` to choose another
+location or `--no-cursor-file` to leave it unset (every start then begins at "now").
 
 `replay` fetches a historical transaction and its operations from Horizon, runs the named
 contract's rules against it and prints every matched rule with its webhook payload, so rule authors
 can check "would my rules have fired for transaction X?". Nothing is sent unless `--send` is given.
+
+`backtest --contract <label> --from <ledger> --to <ledger>` replays every transaction of the
+contract in that (inclusive) ledger range through its rules and prints, per rule, how many
+transactions matched, how many alerts would have been sent and how many were suppressed by
+cooldowns. Cooldowns, `Rate` windows and `NoActivity` gaps are evaluated in ledger time, so the
+result shows what the rules would have done live. Nothing is ever delivered. `--format json` prints
+the report as JSON for scripts.
+`status` reads the state file (`state_file`, else `cursor_file`) and shows, per contract, the saved
+cursor and its ledger, when it last polled successfully and how long ago, open `NoActivity`
+incidents and rules inside their cooldown window. It does not take the state lock, so it works
+while `txwatch watch` is running, and needs no metrics build. It exits `1` when an enabled contract
+is stale: never polled, or not polled within `--stale-after` seconds (default: twice its poll
+interval plus 60 s, since poll times are written to the state file at most once a minute). Use
+`--format json` for scripts and health checks.
 
 `validate --format json` prints the parsed config as a single JSON object (webhook secrets are
 redacted to `webhook_secret_set`), or `{"valid": false, "error": "..."}` with exit code 1.
@@ -203,7 +255,9 @@ for every contract (for example a private Horizon instance).
 `watch --once` runs a single poll cycle, delivers any alerts, saves cursors to `cursor_file` (if
 configured) and exits, for use from cron, CI jobs or serverless schedulers. It exits `1` if any
 contract poll or webhook delivery failed, `0` otherwise. Set `cursor_file` so each run picks up
-where the previous one stopped; without it every run starts from `now`.
+where the previous one stopped; without it every run starts from `now`. A SIGTERM or Ctrl-C during
+`--once` stops after the transaction being processed, saves cursors and state up to that point and
+exits `75` (`EX_TEMPFAIL`), so the next run resumes without skipping or repeating alerts.
 The config path comes from `--config`, else the `TXWATCH_CONFIG` environment variable, else
 `./txwatch.toml`. TxWatch exits with an error if that file does not exist.
 
@@ -382,6 +436,9 @@ TxWatch uses `tracing` spans to correlate work across each poll cycle and webhoo
 - `txwatch-notifier::send_webhook` creates a span with `contract` and `rule` fields before sending the webhook request.
 
 Set `RUST_LOG=info` or a more specific filter to view structured tracing output in the CLI.
+Logs are written to **stderr**, so stdout carries only command output (`validate --format json`,
+`schema`, `replay`, ...) and can be piped safely. An invalid `RUST_LOG` value is reported with a
+warning and the default `info` level is used.
 
 Logs are human-readable text by default. For log pipelines (Loki, Datadog, CloudWatch), pass
 `--log-format json` or set `TXWATCH_LOG_FORMAT=json` to emit one JSON object per line. Event
@@ -410,10 +467,19 @@ This serves `GET /metrics` (Prometheus text format), `GET /healthz` (process ali
 `txwatch_webhook_deliveries_total` (`contract`, `format`, `destination`, `outcome`; `destination`
 is the destination's index, never its URL), the Horizon request latency histogram, the webhook
 delivery latency histogram `txwatch_webhook_delivery_duration_seconds` (`format`, `outcome`;
-buckets up to 60 s), per-contract freshness gauges, `txwatch_ledger_lag` (ledgers behind
+buckets up to 60 s), the end-to-end alert latency histogram `txwatch_alert_latency_seconds`
+(`contract`, `format`; seconds from the transaction's ledger close to successful delivery, buckets
+up to 1 h; replays and synthetic `NoActivity`/summary alerts are not observed), per-contract
+freshness gauges, `txwatch_ledger_lag` (ledgers behind
 Horizon's latest ledger; a warning is logged above `TXWATCH_LEDGER_LAG_WARN_THRESHOLD`,
-default 720) and `txwatch_build_info`. Series of contracts removed or relabelled by a reload
-are deleted. Without the feature (the default build), the `--metrics-addr` flag doesn't exist.
+default 720), `txwatch_webhook_destination_unhealthy` (`contract`, `destination` index; 1 while a
+destination's last delivery failed after all retries) and `txwatch_build_info`. Config reloads
+(`SIGHUP` or `--watch-config`) are counted by `txwatch_config_reloads_total{outcome}`, with
+`txwatch_config_last_reload_success_timestamp_seconds` and `txwatch_config_out_of_sync` (1 while
+a rejected reload leaves the previous config running). Series of contracts removed or relabelled
+by a reload, and of webhook destinations removed by one, are deleted. Set
+`readiness_include_webhooks = true` to make `/readyz` fail while a destination is unhealthy.
+Without the feature (the default build), the `--metrics-addr` flag doesn't exist.
 
 Library users can call `txwatch_poller::serve_metrics(addr, shutdown)` themselves before
 `run_with_shutdown`, with `txwatch-poller`'s `metrics` feature enabled.
@@ -433,6 +499,46 @@ scrape_configs:
 Ready-made alerting rules for TxWatch's own health (stale polls, consecutive poll failures,
 webhook failure rate) are in [`deploy/prometheus/txwatch-alerts.yml`](deploy/prometheus/txwatch-alerts.yml)
 and a Grafana dashboard is in [`deploy/grafana/txwatch.json`](deploy/grafana/txwatch.json).
+
+### Dead-man's-switch heartbeat
+
+If the host, the network or TxWatch itself fails, the result is silence — which looks
+the same as "no alerts". For teams that don't run Prometheus, TxWatch can ping an
+external dead-man's-switch service while it is healthy.
+
+Configure it at the top level of `txwatch.toml`:
+
+```toml
+heartbeat_url = "https://hc-ping.com/00000000-0000-0000-0000-000000000000"
+heartbeat_interval_seconds = 60
+```
+
+- `heartbeat_url` — URL pinged with an HTTP `GET` (or `POST`, depending on the service).
+  Omit it to disable heartbeats.
+- `heartbeat_interval_seconds` — how often to ping while healthy. Defaults to `60`.
+
+A ping is sent only while the enabled contracts are polling successfully: if every
+enabled contract's last poll failed (or no poll has succeeded yet), the ping is skipped
+so the external service notices the silence and alerts you. Failed pings are logged and
+counted, but never affect polling or alert delivery.
+
+**Healthchecks.io** — create a check, copy its ping URL, and set the period to match
+`heartbeat_interval_seconds` (plus a grace period):
+
+```toml
+heartbeat_url = "https://hc-ping.com/1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d"
+heartbeat_interval_seconds = 60
+```
+
+**Better Stack (Logtail) Uptime** — create a Heartbeat monitor, copy its URL, and set the
+expected period to match:
+
+```toml
+heartbeat_url = "https://uptime.betterstack.com/api/v1/heartbeat/abc123def456"
+heartbeat_interval_seconds = 60
+```
+
+Any service that accepts a plain HTTP request on a URL works the same way.
 
 ---
 
@@ -472,6 +578,79 @@ and a Grafana dashboard is in [`deploy/grafana/txwatch.json`](deploy/grafana/txw
 |---|---|
 | [tx-watch-web](https://github.com/Tx-wats/web) | Web dashboard for alert history and contract management |
 | [tx-watch-contracts](https://github.com/Tx-wats/contracts) | Example Soroban contracts to monitor with TxWatch |
+
+---
+
+## Verifying release artifacts
+
+Every release publishes, alongside the binaries and the container image:
+
+- **Build provenance attestations** (SLSA) for each binary archive and for the container image
+- A **CycloneDX SBOM** (`sbom.cdx.json`) describing the dependencies of the release
+- A **`SHA256SUMS`** file with the SHA-256 checksum of every artifact, signed with
+  `SHA256SUMS.sig` and `SHA256SUMS.pem` (cosign keyless) and `SHA256SUMS.asc` (GPG)
+
+### Verify build provenance
+
+Binaries (replace the archive name with the one you downloaded):
+
+```bash
+gh attestation verify txwatch-x86_64-unknown-linux-gnu.tar.gz \
+  --repo Tx-wats/core
+```
+
+Container image:
+
+```bash
+gh attestation verify oci://ghcr.io/tx-wats/txwatch:latest \
+  --repo Tx-wats/core
+```
+
+### Verify the signed checksums
+
+With cosign (keyless, using the GitHub Actions OIDC identity):
+
+```bash
+cosign verify-blob SHA256SUMS \
+  --bundle SHA256SUMS.sig \
+  --certificate SHA256SUMS.pem \
+  --certificate-identity-regexp 'https://github.com/Tx-wats/core/.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Or with GPG:
+
+```bash
+gpg --verify SHA256SUMS.asc SHA256SUMS
+```
+
+Then check the downloaded artifacts against the verified checksum file:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+### Inspect the SBOM
+
+The SBOM is published as a CycloneDX JSON document (`sbom.cdx.json`) attached to the release.
+List the components it contains:
+
+```bash
+jq -r '.components[] | "\(.name) \(.version)"' sbom.cdx.json
+```
+
+Or scan it with a tool such as [grype](https://github.com/anchore/grype):
+
+```bash
+grype sbom:sbom.cdx.json
+```
+
+The same SBOM is attached to the container image as an attestation:
+
+```bash
+cosign download attestation oci://ghcr.io/tx-wats/txwatch:latest \
+  --predicate-type https://cyclonedx.org/bom | jq -r '.payload' | base64 -d | jq .
+```
 
 ---
 
@@ -517,3 +696,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 - #287: A Debug Log Message Contains a Long Run of Embedded Spaces
 <!-- handsoff-issue-290 -->
 - #290: `SorobanEventStreamer` "Stream" Mode Calls a Non-Existent Endpoint and Hangs
+
+<!-- handsoff-issue-645 -->
+- #645: Heartbeat pings are skipped when no enabled contracts are configured
+<!-- handsoff-issue-646 -->
+- #646: Compose image digests must be refreshed manually when upstream tags move

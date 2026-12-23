@@ -303,9 +303,12 @@ threshold_xlm = 1
 | `accounts` | [G-address] | no | List of Stellar G-addresses to match against. |
 | `alert_unless` | [G-address] | no | Convenience alias: sets `accounts` and defaults `mode` to `"not_in"`. |
 | `allow` | [G-address] | no | (Deprecated) Legacy membership list. Use `mode = "in"` with `accounts`. |
-| `deny` | [G-address] | no | (Deprecated) Legacy membership list. Use `mode = "not_in"` with `accounts`. |
+| `deny` | [G-address] | no | (Deprecated) Legacy membership list. Use `mode = "in"` with `accounts`. |
 
-**Migration Note:** The legacy `allow` and `deny` fields are deprecated. Previously, both `allow` and `deny` fired on membership, which was counter-intuitive for users wanting to alert on unknown callers. To alert when the caller is **not** on an allowlist, use `mode = "not_in"` with `accounts = [...]` (or `alert_unless = [...]`). This also prevents false alerts on missing transaction source accounts.
+**Migration Note:** The legacy `allow` and `deny` fields are deprecated. Both `allow` and `deny` fired when the transaction source account was **in** the given list, so the equivalent current form for either is `mode = "in"` with `accounts = [...]`. To alert when the caller is **not** on an allowlist, use `mode = "not_in"` with `accounts = [...]` (or `alert_unless = [...]`). This also prevents false alerts on missing transaction source accounts.
+
+**Mutually exclusive fields:** `accounts` cannot be combined with any of the legacy fields `allow`, `deny`, or `alert_unless`. Combining them is a validation error that names the conflicting fields, because the legacy fields would otherwise be silently ignored.
+=======
 
 ```toml
 # Alert on any caller EXCEPT the approved admin (allowlist use case)
@@ -390,11 +393,14 @@ type = "TransactionFailed"
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `topic` | string | yes | Pattern that event topic 0 must match (see below) |
-| `topics` | [string] | no | Patterns for topics 1, 2, … in order; `"*"` matches any value |
+| `topics` | [string] | no | Patterns for topics 1, 2, … in order; `"*"` matches any value. At most **3** entries |
 | `data` | [matcher] | no | Matchers applied to the event's decoded data (see below) |
 
 Matches when the transaction emitted a contract event whose first topic matches `topic`, whose
 following topics match `topics` positionally, and whose data satisfies every `data` matcher.
+
+**Topic limit:** Soroban events carry at most four topics in total. Since `topic` matches topic 0,
+`topics` may contain at most three entries; a longer list is a validation error.
 
 #### Topic patterns
 
@@ -419,13 +425,18 @@ Each `data` matcher is a table:
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `pointer` | string | yes | JSON pointer into the decoded data (e.g. `"/0"`, `"/amount"`, `""` for the whole value) |
-| `eq` | scalar | one of | Match when the value at `pointer` equals this value |
-| `gte` | scalar | one of | Match when the value at `pointer` is ≥ this value |
-| `lte` | scalar | one of | Match when the value at `pointer` is ≤ this value |
+| `op` | string | yes | Comparison operator: `"eq"`, `"gte"`, or `"lte"` |
+| `value` | scalar | yes | Value to compare the value at `pointer` against |
 
-Exactly one of `eq`, `gte`, `lte` must be set per matcher. Pointers and comparison types are
-validated at load time: a malformed JSON pointer, or a comparison whose type is incompatible
-with the value it is compared against, is a configuration error.
+Exactly one comparison is performed per matcher: `op = "eq"` matches when the value at
+`pointer` equals `value`, `op = "gte"` when it is ≥ `value`, and `op = "lte"` when it is ≤
+`value`. Pointers and comparison types are validated at load time: a malformed JSON pointer, or
+a comparison whose type is incompatible with the value it is compared against, is a
+configuration error.
+
+**Legacy alias:** for backward compatibility, the older form that sets one of `eq`, `gte`, or
+`lte` directly on the matcher (instead of `op` + `value`) is still accepted and is treated as
+the equivalent `op`/`value` pair. New configurations should use `op` + `value`.
 
 **Integer comparison:** `i128` and `u128` values (decoded as decimal strings) are compared as
 integers, not lexicographically, so `"100" ≥ "20"` holds. Other scalars are compared by their
@@ -464,7 +475,8 @@ type   = "EventEmitted"
 topic  = "transfer"
 [[contracts.rules.data]]
 pointer = "/2"
-gte     = "1000"
+op      = "gte"
+value   = "1000"
 
 # admin_changed whose data is a specific address
 [[contracts.rules]]
@@ -472,7 +484,28 @@ type   = "EventEmitted"
 topic  = "admin_changed"
 [[contracts.rules.data]]
 pointer = ""
-eq      = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
+op      = "eq"
+value   = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"
+```
+
+### NoActivity
+
+Fires when the watched contract has had no matching activity for at least `minutes` minutes.
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `minutes` | u64 | yes | Silence threshold in minutes (> 0) |
+
+**Poll interval relationship:** the contract is only checked once per poll interval, so a
+threshold shorter than the polling schedule can report silence that merely reflects when
+txwatch happened to poll. A warning is logged when `minutes` is less than two effective poll
+intervals, taking per-contract `poll_interval_seconds` overrides into account. Set `minutes`
+to at least twice the effective poll interval to avoid misleading alerts.
+
+```toml
+[[contracts.rules]]
+type    = "NoActivity"
+minutes = 60
 ```
 
 ### ContractUpgraded
@@ -542,11 +575,58 @@ that rule: it inherits the rule's `severity` and any `webhook_url` / `webhook_se
 so a `severity = "critical"` rule routed to a dedicated PagerDuty endpoint sends its summary to
 that endpoint with `severity = "critical"` — not to the contract's default webhook.
 
+### Cooldowns and NoActivity recoveries
+
+For `NoActivity` rules, `cooldown_seconds` limits how often **new incidents** are emitted. It
+does **not** apply to recoveries:
+
+- A `NoActivity` **incident** fires the first time the contract crosses the inactivity
+  threshold. Further incidents for the same `(contract, rule)` within `cooldown_seconds` are
+  suppressed and counted, and the next delivered incident carries `suppressed_count`.
+- A `NoActivity` **recovery** is delivered whenever activity resumes, regardless of whether a
+  cooldown window is currently open. Suppressing a recovery would leave operators seeing a
+  silent contract that has actually recovered, and would hide the flapping pattern
+  (outage → recovery → outage) that a cooldown is meant to make visible, not invisible.
+- A recovery is only emitted for an incident that was **delivered**. When an incident is
+  suppressed by the cooldown, the contract's `NoActivity` state stays inactive, so activity
+  resuming produces no recovery — there is no delivered incident to recover from, and no
+  `incident_alert_id` to correlate the recovery with.
+
 ## Evaluation order
 
 - Rules are evaluated in the order they appear in the config file.
 - Disabled rules (`enabled = false`) are skipped entirely.
 - All matching enabled rules fire; there is no short-circuit.
+
+## Validation
+
+### `rule_types` filter validation
+
+The `rule_types` filter accepts only the canonical rule type names listed under
+[Rule types](#rule-types) above. The accepted list is generated from the `AlertRule`
+enum, so it always matches the rule types the engine actually implements and cannot
+go stale.
+
+An unknown entry — for example a typo such as `rule_types = ["LargeTransfr"]` — is a
+configuration error rather than a silent no-op. `txwatch validate` reports the
+offending entry together with the closest valid rule type name (e.g. `LargeTransfer`)
+so the mistake can be corrected without guessing. Previously such typos were accepted
+and the destination simply received nothing.
+
+### Severity filter warnings
+
+A destination with `min_severity` set only receives alerts whose `severity` is at or
+above that threshold. Alerts from rules that set no `severity` are treated as having
+no severity and are skipped by any severity filter.
+
+During validation, each enabled rule is checked against each destination. When a
+rule's severity cannot satisfy any destination's `min_severity` filter — for example
+a contract whose only destination has `min_severity = "critical"` while its rules set
+no `severity` — validation emits a warning naming the rule and the filter that
+excludes it. The finding is also included in `txwatch validate --format json` output.
+This is a warning, not an error: the configuration still loads, but the affected
+alerts will never be delivered.
+=======
 
 ## Webhook payload fields
 

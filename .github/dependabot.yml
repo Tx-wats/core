@@ -25,9 +25,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
-      interval: weekly
 
-  - package-ecosystem: docker
+  - package-ecosystem: docker-compose
     directory: /
     schedule:
       interval: weekly

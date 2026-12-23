@@ -17,6 +17,32 @@ To verify a request, a receiver must:
 3. **Reject** a missing header, a header without the `sha256=` prefix, invalid
    hex, or a mismatch, with `401` and without processing the body.
 
+## Identifying headers and deduplication
+
+Alongside the signature, TxWatch sends identifying headers so receivers can
+deduplicate deliveries. Their meaning differs between single-alert and batched
+requests:
+
+| Header                 | Single-alert request | Batched request                        |
+|------------------------|----------------------|----------------------------------------|
+| `X-TxWatch-Alert-Id`   | The alert's ID       | **Omitted**                            |
+| `X-TxWatch-Batch-Id`   | Not sent             | Deterministic ID for the whole batch   |
+| `X-TxWatch-Alert-Count`| Not sent             | Number of alerts in the batch          |
+
+- **Single-alert requests** carry `X-TxWatch-Alert-Id`. Deduplicate on it.
+- **Batched requests** carry `X-TxWatch-Batch-Id` and `X-TxWatch-Alert-Count`
+  and **never** carry `X-TxWatch-Alert-Id`. The batch ID is deterministic for
+  the same set of alerts, so retries of the same batch share an ID.
+
+Deduplication guidance:
+
+- Do not deduplicate a batch on `X-TxWatch-Alert-Id`; it is absent on batches,
+  and a batch must not be keyed by any single alert inside it.
+- Key batch deduplication on `X-TxWatch-Batch-Id`, and single-alert
+  deduplication on `X-TxWatch-Alert-Id`.
+- If you also deduplicate individual alerts, do so on the alert IDs inside the
+  JSON body, not on the request headers.
+
 ## Test vector
 
 Use this to check your implementation. It is also checked by the Rust test

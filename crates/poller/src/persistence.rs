@@ -17,14 +17,23 @@ pub struct StateDocument {
     /// NoActivity states keyed by contract name, then by stable rule identity.
     #[serde(default)]
     pub no_activity: HashMap<String, HashMap<String, NoActivityState>>,
+    /// Unix seconds of each contract's last successful poll, keyed by cursor
+    /// key. Written at most once per [`POLL_HEARTBEAT_SECS`] per contract and
+    /// read by `txwatch status` (#638).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub polled_at: HashMap<String, i64>,
 }
+
+/// How often a contract's `polled_at` is written to disk while nothing else
+/// about it changes, so an idle instance does not rewrite the state file on
+/// every poll.
+pub const POLL_HEARTBEAT_SECS: i64 = 60;
 
 impl StateDocument {
     pub fn from_cursors(cursors: HashMap<String, String>) -> Self {
         Self {
             cursors,
-            cooldowns: HashMap::new(),
-            no_activity: HashMap::new(),
+            ..Self::default()
         }
     }
 
@@ -37,6 +46,7 @@ impl StateDocument {
             cursors,
             cooldowns,
             no_activity,
+            polled_at: HashMap::new(),
         }
     }
 }
@@ -149,6 +159,24 @@ pub fn acquire_state_lock(state_path: Option<&str>) -> Result<StateLock> {
     })
 }
 
+/// Parse a persisted state file. The legacy format is a flat
+/// `{cursor_key: cursor}` map; the current format is a [`StateDocument`].
+/// Every field of `StateDocument` is `#[serde(default)]`, so a legacy map
+/// would parse as an empty document — try the flat map first (issue #375).
+///
+/// Shared between [`load_state`] and [`write_state_update_blocking`] so a
+/// legacy file is never rewritten as empty when one cursor is updated
+/// (issue #561).
+fn parse_state_document(content: &str) -> StateDocument {
+    if let Ok(cursors) = serde_json::from_str::<HashMap<String, String>>(content) {
+        StateDocument::from_cursors(cursors)
+    } else if let Ok(doc) = serde_json::from_str::<StateDocument>(content) {
+        doc
+    } else {
+        StateDocument::default()
+    }
+}
+
 pub fn load_state(cfg: &AppConfig) -> StateDocument {
     let Some(path) = state_path(cfg) else {
         return StateDocument::default();
@@ -156,17 +184,7 @@ pub fn load_state(cfg: &AppConfig) -> StateDocument {
     let Ok(content) = fs::read_to_string(path) else {
         return StateDocument::default();
     };
-    // Issue #375: try the legacy cursor-only map first. Every field of
-    // `StateDocument` is `#[serde(default)]`, so a legacy map would otherwise
-    // parse as an empty document and its cursors would be lost.
-    let doc = if let Ok(cursors) = serde_json::from_str::<HashMap<String, String>>(&content) {
-        StateDocument::from_cursors(cursors)
-    } else if let Ok(doc) = serde_json::from_str::<StateDocument>(&content) {
-        doc
-    } else {
-        StateDocument::default()
-    };
-    prune_state(cfg, doc)
+    prune_state(cfg, parse_state_document(&content))
 }
 
 /// Prune persisted tracker entries whose rule no longer exists in the config.
@@ -175,6 +193,9 @@ pub fn prune_state(cfg: &AppConfig, mut doc: StateDocument) -> StateDocument {
     let mut valid_rule_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
     for contract in &cfg.contracts {
         // Issue #375: state is keyed by cursor key, as the writer stores it.
+        // Issue #604: cursor keys are derived from the network id, never from
+        // a custom network's display `name`, so renaming a custom network does
+        // not orphan its persisted cursors.
         valid_contracts.insert(contract.cursor_key());
         for rule in &contract.rules {
             valid_rule_hashes.insert(txwatch_rules::rule_identity(rule));
@@ -182,6 +203,7 @@ pub fn prune_state(cfg: &AppConfig, mut doc: StateDocument) -> StateDocument {
     }
 
     doc.cooldowns.retain(|key, _| valid_contracts.contains(key));
+    doc.polled_at.retain(|key, _| valid_contracts.contains(key));
 
     doc.no_activity.retain(|contract, states| {
         if !valid_contracts.contains(contract) {
@@ -212,24 +234,28 @@ pub fn write_state_blocking(path: &Path, doc: &StateDocument) -> Result<()> {
     use std::io::Write;
 
     let raw = serde_json::to_string_pretty(doc).context("failed to serialize state document")?;
-    
+
     // Issue #444: use a unique temp file name to prevent collisions between
     // concurrent writers (async state writer, save_cursors, reload migration, etc.)
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
-    
+
     let mut temp_file = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("failed to create temp file in '{}'", parent.display()))?;
-    
-    temp_file.write_all(raw.as_bytes())
-        .with_context(|| format!("failed to write temp state file"))?;
-    temp_file.as_file().sync_all()
-        .with_context(|| format!("failed to fsync temp state file"))?;
-    
-    temp_file.persist(path)
+
+    temp_file
+        .write_all(raw.as_bytes())
+        .with_context(|| "failed to write temp state file")?;
+    temp_file
+        .as_file()
+        .sync_all()
+        .with_context(|| "failed to fsync temp state file")?;
+
+    temp_file
+        .persist(path)
         .with_context(|| format!("failed to rename state file to '{}'", path.display()))?;
-    
+
     sync_parent_dir(path)?;
     Ok(())
 }
@@ -256,16 +282,15 @@ fn sync_parent_dir(_path: &Path) -> Result<()> {
 /// Merge a single [`StateUpdate`] into the state document already on disk and
 /// write the result atomically.
 ///
-/// This is the synchronous counterpart of the background writer task: it lets
-/// callers (notably crash-survival tests) persist an update immediately without
-/// waiting for the writer task to drain its channel. The on-disk document is
-/// re-read first so unrelated keys are preserved.
-pub fn write_state_update_blocking(path: &Path, update: &StateUpdate) -> Result<()> {
-    let mut doc = if let Ok(content) = fs::read_to_string(path) {
-        serde_json::from_str::<StateDocument>(&content).unwrap_or_default()
-    } else {
-        StateDocument::default()
-    };
+/// Synchronous counterpart of the background writer task; used by tests that
+/// need an immediate durable write. Parses through [`parse_state_document`]
+/// so a legacy flat cursor file keeps every other cursor on rewrite
+/// (issue #561). `pub(crate)` because nothing outside this crate calls it —
+/// the live path goes through [`StateHandle::send`].
+pub(crate) fn write_state_update_blocking(path: &Path, update: &StateUpdate) -> Result<()> {
+    let mut doc = fs::read_to_string(path)
+        .map(|content| parse_state_document(&content))
+        .unwrap_or_default();
     doc.cursors
         .insert(update.cursor_key.clone(), update.cursor.clone());
     doc.cooldowns
@@ -290,6 +315,8 @@ enum WriterMessage {
     /// Replace the whole document (e.g. the full snapshot taken on shutdown
     /// or reload) and write it.
     Replace(StateDocument),
+    /// Record a contract's successful poll at the given Unix time.
+    Polled { cursor_key: String, at: i64 },
     /// Acknowledge once every earlier message has been written.
     Flush(tokio::sync::oneshot::Sender<()>),
     /// Stop after every earlier message has been written. Explicit, so
@@ -315,6 +342,18 @@ impl StateHandle {
     pub fn replace(&self, doc: StateDocument) {
         if let Some(s) = &self.sender {
             let _ = s.send(WriterMessage::Replace(doc));
+        }
+    }
+
+    /// Record that the contract with `cursor_key` polled successfully at `at`
+    /// (Unix seconds). Only written when the previous write for it is at least
+    /// [`POLL_HEARTBEAT_SECS`] old, or alongside any other change.
+    pub fn record_poll(&self, cursor_key: &str, at: i64) {
+        if let Some(s) = &self.sender {
+            let _ = s.send(WriterMessage::Polled {
+                cursor_key: cursor_key.to_owned(),
+                at,
+            });
         }
     }
 
@@ -350,6 +389,11 @@ impl StateWriter {
 
 /// The file the state document is read from and written to: `state_file`,
 /// falling back to `cursor_file`. Loading and writing must agree on this.
+///
+/// Issue #603: the config layer resolves both paths relative to the config
+/// file, so the values here are already absolute (or explicitly relative to
+/// the working directory when the user wrote them that way). No further
+/// resolution happens in this module.
 pub fn state_path(cfg: &AppConfig) -> Option<&str> {
     cfg.state_file.as_deref().or(cfg.cursor_file.as_deref())
 }
@@ -370,6 +414,8 @@ pub fn spawn_state_writer(state_path: Option<&str>, initial: StateDocument) -> S
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WriterMessage>();
     let join = tokio::spawn(async move {
         let mut current_doc = initial;
+        // When each contract's `polled_at` was last written to disk.
+        let mut polled_written: HashMap<String, i64> = current_doc.polled_at.clone();
         while let Some(message) = rx.recv().await {
             match message {
                 WriterMessage::Update(update) => {
@@ -383,7 +429,23 @@ pub fn spawn_state_writer(state_path: Option<&str>, initial: StateDocument) -> S
                         .no_activity
                         .insert(update.cursor_key, update.no_activity);
                 }
-                WriterMessage::Replace(doc) => current_doc = doc,
+                WriterMessage::Replace(mut doc) => {
+                    // Snapshots are built from cursors, cooldowns and
+                    // NoActivity state only; keep the poll times.
+                    for (key, at) in std::mem::take(&mut current_doc.polled_at) {
+                        doc.polled_at.entry(key).or_insert(at);
+                    }
+                    current_doc = doc;
+                }
+                WriterMessage::Polled { cursor_key, at } => {
+                    current_doc.polled_at.insert(cursor_key.clone(), at);
+                    let recent = polled_written
+                        .get(&cursor_key)
+                        .is_some_and(|written| at.saturating_sub(*written) < POLL_HEARTBEAT_SECS);
+                    if recent {
+                        continue;
+                    }
+                }
                 WriterMessage::Flush(ack) => {
                     let _ = ack.send(());
                     continue;
@@ -391,6 +453,7 @@ pub fn spawn_state_writer(state_path: Option<&str>, initial: StateDocument) -> S
                 WriterMessage::Shutdown => break,
             }
             // #446: write off the async workers; #445: never drop errors silently.
+            polled_written.clone_from(&current_doc.polled_at);
             let doc = current_doc.clone();
             let target = path.clone();
             match tokio::task::spawn_blocking(move || write_state_blocking(&target, &doc)).await {
@@ -433,7 +496,7 @@ mod tests {
             cursor_key: key.into(),
             cursor: cursor.into(),
             cooldowns: CooldownTracker::new(),
-            no_activity: Vec::new(),
+            no_activity: HashMap::new(),
         }
     }
 
@@ -564,6 +627,67 @@ mod tests {
             Some("9")
         );
         drop(outstanding);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Issue #561: `write_state_update_blocking` must not drop other cursors
+    /// when the file on disk is a legacy flat `{contract_key: cursor}` map.
+    /// Every field of `StateDocument` is `#[serde(default)]`, so a naive
+    /// `serde_json::from_str::<StateDocument>` on the legacy map parses as an
+    /// empty document and the rewrite loses every cursor but the one being
+    /// updated.
+    #[test]
+    fn write_state_update_blocking_preserves_cursors_in_a_legacy_file() {
+        let path = temp_state_path("legacy_update");
+        // Legacy format: a bare map, no `version`, no `contracts` wrapper.
+        let legacy = serde_json::json!({
+            "testnet:A": "100",
+            "testnet:B": "200",
+            "mainnet:C": "300",
+        });
+        fs::write(&path, legacy.to_string()).unwrap();
+
+        // Confirm the file really is the legacy shape, not a StateDocument
+        // that happens to serialize flat — guards the test from silently
+        // passing if the on-disk format ever changes.
+        assert!(
+            serde_json::from_str::<StateDocument>(&legacy.to_string()).is_ok(),
+            "legacy map must parse as a StateDocument for this test to be meaningful",
+        );
+        assert!(
+            serde_json::from_str::<HashMap<String, String>>(&legacy.to_string()).is_ok(),
+            "legacy map must parse as a flat cursor map",
+        );
+
+        // Update one contract's cursor through the blocking helper.
+        write_state_update_blocking(&path, &update("testnet:A", "150")).unwrap();
+
+        let on_disk = read_doc(&path);
+        assert_eq!(
+            on_disk.cursors.get("testnet:A").map(String::as_str),
+            Some("150"),
+            "the updated cursor must be written",
+        );
+        assert_eq!(
+            on_disk.cursors.get("testnet:B").map(String::as_str),
+            Some("200"),
+            "legacy cursor for B must survive the rewrite",
+        );
+        assert_eq!(
+            on_disk.cursors.get("mainnet:C").map(String::as_str),
+            Some("300"),
+            "legacy cursor for C must survive the rewrite",
+        );
+
+        // A fresh load must see every cursor, migrated into StateDocument
+        // form (a reload after this update is the common path).
+        let reloaded = parse_state_document(&fs::read_to_string(&path).unwrap());
+        assert_eq!(
+            reloaded.cursors.len(),
+            3,
+            "reloading the rewritten file must keep every contract's cursor",
+        );
+
         let _ = fs::remove_file(&path);
     }
 }

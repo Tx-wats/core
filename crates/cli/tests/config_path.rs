@@ -126,3 +126,120 @@ fn cursor_file_can_be_atomically_replaced_on_windows() {
     );
     assert!(!tmp_path.exists());
 }
+
+/// `cursor_file` and `state_file` must resolve relative to the config file,
+/// not the working directory. Closes #603.
+#[test]
+fn state_paths_resolve_relative_to_config_file() {
+    let root = env::temp_dir().join("txwatch_state_paths_relative");
+    let _ = fs::remove_dir_all(&root);
+    let config_dir = root.join("config");
+    let other_dir = root.join("elsewhere");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+
+    let config_path = config_dir.join("txwatch.toml");
+    fs::write(
+        &config_path,
+        r#"
+poll_interval_seconds = 10
+cursor_file = "cursor.json"
+state_file  = "state.json"
+
+[[contracts]]
+label       = "From Env"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/test"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#,
+    )
+    .unwrap();
+
+    // Seed a cursor/state file next to the config file.
+    fs::write(config_dir.join("cursor.json"), r#"{"last_ledger":42}"#).unwrap();
+    fs::write(config_dir.join("state.json"), r#"{"last_ledger":42}"#).unwrap();
+
+    let output = txwatch_bin()
+        .current_dir(&other_dir)
+        .env_remove("TXWATCH_CONFIG")
+        .arg("--config")
+        .arg(&config_path)
+        .arg("validate")
+        .output()
+        .expect("failed to run txwatch");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The state files must not be created in the working directory.
+    assert!(
+        !other_dir.join("cursor.json").exists(),
+        "cursor.json should not be created in the working directory"
+    );
+    assert!(
+        !other_dir.join("state.json").exists(),
+        "state.json should not be created in the working directory"
+    );
+}
+
+/// When a state file exists at the old working-directory location, the CLI
+/// should warn the user about the new resolution behaviour. Closes #603.
+#[test]
+fn warns_when_state_file_exists_at_old_location() {
+    let root = env::temp_dir().join("txwatch_state_paths_warn");
+    let _ = fs::remove_dir_all(&root);
+    let config_dir = root.join("config");
+    let other_dir = root.join("elsewhere");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+
+    let config_path = config_dir.join("txwatch.toml");
+    fs::write(
+        &config_path,
+        r#"
+poll_interval_seconds = 10
+cursor_file = "cursor.json"
+state_file  = "state.json"
+
+[[contracts]]
+label       = "From Env"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/test"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#,
+    )
+    .unwrap();
+
+    // A stale state file left behind in the working directory.
+    fs::write(other_dir.join("cursor.json"), r#"{"last_ledger":7}"#).unwrap();
+
+    let output = txwatch_bin()
+        .current_dir(&other_dir)
+        .env_remove("TXWATCH_CONFIG")
+        .arg("--config")
+        .arg(&config_path)
+        .arg("validate")
+        .output()
+        .expect("failed to run txwatch");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cursor.json"),
+        "expected a warning mentioning the old cursor file location, got: {}",
+        stderr
+    );
+    assert!(
+        stderr.to_lowercase().contains("warn"),
+        "expected a warning about the old location, got: {}",
+        stderr
+    );
+}

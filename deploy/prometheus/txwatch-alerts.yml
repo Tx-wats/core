@@ -14,13 +14,16 @@ groups:
           description: "Prometheus has not been able to scrape TxWatch for 5 minutes."
 
       - alert: TxWatchStalePolls
-        expr: time() - txwatch_last_successful_poll_timestamp_seconds > 300
+        expr: |
+          (time() - txwatch_last_successful_poll_timestamp_seconds)
+            >
+          (3 * clamp_min(txwatch_poll_interval_seconds, 60))
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "TxWatch has not polled {{ $labels.contract }} ({{ $labels.network }}) successfully for over 5 minutes"
-          description: "Last successful poll was {{ $value | humanizeDuration }} ago. Alerts for this contract may be missed."
+          summary: "TxWatch has not polled {{ $labels.contract }} ({{ $labels.network }}) successfully for over 3x its poll interval"
+          description: "Last successful poll was {{ $value | humanizeDuration }} ago, more than 3x the configured poll interval of {{ with printf `txwatch_poll_interval_seconds{contract=\"%s\",network=\"%s\"}` $labels.contract $labels.network | query }}{{ . | first | value | humanizeDuration }}{{ end }}. Alerts for this contract may be missed."
 
       - alert: TxWatchConsecutivePollFailures
         expr: txwatch_consecutive_poll_failures >= 5
@@ -52,3 +55,24 @@ groups:
           severity: info
         annotations:
           summary: "Horizon p95 latency on {{ $labels.network }} is above 5s"
+
+      - alert: TxWatchConfigReloadFailed
+        expr: txwatch_config_out_of_sync == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TxWatch {{ $labels.instance }} rejected its new config"
+          description: "The last config reload failed, so the previous config (and its rules) is still running. Run `txwatch validate` on the file and check the logs."
+      - alert: TxWatchRpcErrorRate
+        expr: |
+          sum by (network, endpoint) (rate(txwatch_rpc_request_duration_seconds_count{outcome="error"}[10m]))
+            /
+          clamp_min(sum by (network, endpoint) (rate(txwatch_rpc_request_duration_seconds_count[10m])), 1e-9)
+            > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Over 10% of Soroban RPC {{ $labels.endpoint }} requests on {{ $labels.network }} are failing"
+          description: "{{ $value | humanizePercentage }} of RPC {{ $labels.endpoint }} requests failed over the last 10 minutes. Check Soroban RPC reachability and health."

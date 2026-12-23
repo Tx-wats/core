@@ -343,6 +343,65 @@ async fn once_honors_explicit_concurrency_flag() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn once_warns_on_group_readable_mtls_key_but_succeeds() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let horizon = MockServer::start().await;
+    let receiver = MockServer::start().await;
+    mount_one_transaction(&horizon).await;
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    let dir = env::temp_dir();
+    let key_path = dir.join("txwatch_once_group_readable_key.pem");
+    fs::write(&key_path, "-----BEGIN PRIVATE KEY-----\nnot-a-real-key\n").unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let config_path = dir.join("txwatch_once_group_readable_key.toml");
+    let cursor_path = dir.join("txwatch_once_group_readable_key_cursors.json");
+    let _ = fs::remove_file(&cursor_path);
+    let config = format!(
+        r#"
+poll_interval_seconds = 10
+cursor_file = '{cursor}'
+
+[[contracts]]
+label       = "Once Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+webhook_url = "{webhook_url}"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+
+  [contracts.mtls]
+  client_key_path = '{key}'
+"#,
+        cursor = cursor_path.display(),
+        webhook_url = format!("{}/hook", receiver.uri()),
+        key = key_path.display(),
+    );
+    fs::write(&config_path, config).unwrap();
+
+    let output = run_once(&config_path, &horizon).await;
+
+    assert!(
+        output.status.success(),
+        "expected exit 0 with group-readable key, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.to_lowercase().contains("permission"),
+        "expected a key permission warning on stderr, got: {stderr}"
+    );
+}
+
 #[tokio::test]
 async fn once_fails_fast_when_cursor_lock_is_held() {
     let horizon = MockServer::start().await;
@@ -373,4 +432,109 @@ async fn once_fails_fast_when_cursor_lock_is_held() {
     );
 
     lock_file.unlock().expect("release advisory lock");
+}
+
+/// #635: SIGTERM during `watch --once` stops after the transaction in
+/// progress, saves the state and exits with the distinct code 75, so the
+/// next run neither re-sends nor skips anything.
+#[cfg(unix)]
+#[tokio::test]
+async fn sigterm_during_once_saves_state_after_current_transaction() {
+    use std::time::Duration;
+
+    let horizon = MockServer::start().await;
+    let record = |hash: &str, token: &str| {
+        serde_json::json!({
+            "hash": hash, "created_at": "2024-06-01T10:00:00Z", "successful": true,
+            "paging_token": token, "fee_charged": "100",
+            "envelope_xdr": null, "result_xdr": null
+        })
+    };
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "_embedded": { "records": [
+                record("int001", "701"), record("int002", "702"), record("int003", "703")
+            ] }
+        })))
+        .mount(&horizon)
+        .await;
+    // Each transaction's operations take a while, so the signal lands mid-run.
+    Mock::given(method("GET"))
+        .and(path_regex("/transactions/int00[0-9]/operations"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(empty_page())
+                .set_delay(Duration::from_millis(1500)),
+        )
+        .mount(&horizon)
+        .await;
+
+    let (config_path, cursor_path) = write_config("once_sigterm", "http://127.0.0.1:9/hook");
+    let child = txwatch_bin()
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "--horizon-url",
+            &horizon.uri(),
+            "watch",
+            "--once",
+            "--dry-run",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("failed to spawn txwatch");
+
+    // Wait until the first transaction is being processed.
+    let ops_requested = |hash: &'static str| {
+        let horizon = &horizon;
+        async move {
+            horizon
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|r| r.url.path() == format!("/transactions/{hash}/operations"))
+        }
+    };
+    let mut started = false;
+    for _ in 0..200 {
+        if ops_requested("int001").await {
+            started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(started, "first transaction was never processed");
+
+    let pid = child.id().expect("child pid");
+    let status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .await
+        .expect("failed to send SIGTERM");
+    assert!(status.success(), "kill -TERM failed");
+
+    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .expect("txwatch did not exit after SIGTERM")
+        .expect("failed to wait for txwatch");
+    assert_eq!(
+        output.status.code(),
+        Some(75),
+        "an interrupted run must exit 75, got {:?}",
+        output.status
+    );
+
+    // The transaction in progress was finished and saved; nothing after it ran.
+    let cursors: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cursor_path).expect("state file written"))
+            .unwrap();
+    assert_eq!(
+        cursors["cursors"]["testnet:CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"],
+        "701",
+        "{cursors}"
+    );
+    assert!(!ops_requested("int002").await);
 }

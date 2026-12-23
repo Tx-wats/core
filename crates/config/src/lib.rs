@@ -2,6 +2,12 @@
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
 
+mod network;
+mod rules;
+
+pub use network::{CustomNetwork, Network};
+pub use rules::{Severity, MAX_COMPOSITE_DEPTH};
+
 use anyhow::{anyhow, bail, Context, Result};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -22,6 +28,10 @@ const MAX_COOLDOWN_SECONDS: u64 = 7 * 24 * 3600;
 /// Wildcard accepted in `EventEmitted.topics` to match any value at that position.
 pub const EVENT_TOPIC_WILDCARD: &str = "*";
 
+/// Soroban events carry at most four topics in total. `EventEmitted.topic`
+/// occupies the first one, so at most three extra `topics` entries are allowed.
+pub const MAX_EVENT_EXTRA_TOPICS: usize = 3;
+
 /// Soroban function names are symbols: at most 32 characters from `[a-zA-Z0-9_]`.
 const MAX_SOROBAN_SYMBOL_LEN: usize = 32;
 
@@ -36,6 +46,11 @@ pub const DEFAULT_HTTP_POOL_MAX_IDLE_PER_HOST: usize = 10;
 const MAX_HTTP_POOL_MAX_IDLE_PER_HOST: usize = 100;
 pub const DEFAULT_HTTP_TCP_KEEPALIVE_SECS: u64 = 30;
 const MAX_HTTP_TCP_KEEPALIVE_SECS: u64 = 7200;
+
+/// Default interval between dead-man's-switch heartbeats, in seconds.
+pub const DEFAULT_HEARTBEAT_INTERVAL_SECONDS: u64 = 60;
+const MIN_HEARTBEAT_INTERVAL_SECONDS: u64 = 5;
+const MAX_HEARTBEAT_INTERVAL_SECONDS: u64 = 86_400;
 
 /// Default number of contracts polled concurrently by `watch --once`.
 pub const DEFAULT_CONCURRENCY: usize = 8;
@@ -80,6 +95,7 @@ fn validate_poll_interval(value: u64, field: &str) -> Result<()> {
 
 // ── Network ───────────────────────────────────────────────────────────────────
 
+// `Network` and `CustomNetwork` are defined in `network.rs` and re-exported above.
 /// The Stellar network a contract lives on: one of the public networks by name
 /// (`network = "testnet"`), or a custom / local network such as
 /// `stellar/quickstart --local` given as an inline table
@@ -96,6 +112,12 @@ pub enum Network {
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CustomNetwork {
+    /// Optional unique name for this custom network, used in payloads, logs
+    /// and metric labels so two private networks can be told apart. Must be
+    /// unique across the config and must not shadow `mainnet`, `testnet` or
+    /// `futurenet`. Not used in cursor keys.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Horizon base URL, e.g. `http://localhost:8000` for stellar/quickstart.
     pub horizon_url: String,
     /// Optional block-explorer base URL; transaction links are `<explorer_url>/tx/<hash>`.
@@ -202,12 +224,14 @@ impl Network {
     }
 
     /// Network name used in logs and the `network` field of alert payloads.
-    pub fn as_str(&self) -> &'static str {
+    /// Custom networks use their configured `name` when present, otherwise
+    /// `"custom"`.
+    pub fn as_str(&self) -> &str {
         match self {
             Network::Mainnet => "mainnet",
             Network::Testnet => "testnet",
             Network::Futurenet => "futurenet",
-            Network::Custom(_) => "custom",
+            Network::Custom(custom) => custom.name.as_deref().unwrap_or("custom"),
         }
     }
 
@@ -224,12 +248,12 @@ impl Network {
     }
 
     /// Human-readable display name shown in logs and CLI output.
-    pub fn display_name(&self) -> &'static str {
+    pub fn display_name(&self) -> &str {
         match self {
             Network::Mainnet => "Stellar Mainnet",
             Network::Testnet => "Stellar Testnet",
             Network::Futurenet => "Stellar Futurenet",
-            Network::Custom(_) => "Custom Network",
+            Network::Custom(custom) => custom.name.as_deref().unwrap_or("Custom Network"),
         }
     }
 
@@ -265,27 +289,7 @@ impl fmt::Display for Network {
 
 // ── AlertRule ─────────────────────────────────────────────────────────────────
 
-/// Maximum nesting depth for composite rules (All / Any / Not).
-pub const MAX_COMPOSITE_DEPTH: usize = 5;
-
-/// Allowed severity levels for alert rules, ordered from least to most severe.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "lowercase")]
-pub enum Severity {
-    Info,
-    Warning,
-    Critical,
-}
-
-impl fmt::Display for Severity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Severity::Info => f.write_str("info"),
-            Severity::Warning => f.write_str("warning"),
-            Severity::Critical => f.write_str("critical"),
-        }
-    }
-}
+// `Severity` and `MAX_COMPOSITE_DEPTH` are defined in `rules.rs` and re-exported above.
 
 /// A validated Stellar G-address (56 chars, starts with 'G') or muxed
 /// M-address (69 chars, starts with 'M').
@@ -1218,8 +1222,21 @@ impl AlertRule {
         match self {
             AlertRule::AnyTransaction => "AnyTransaction".into(),
             AlertRule::TransactionFailed => "TransactionFailed".into(),
-            AlertRule::LargeTransfer { threshold_xlm, .. } => {
-                format!("LargeTransfer(>={}XLM)", threshold_xlm)
+            AlertRule::LargeTransfer {
+                threshold_xlm,
+                direction,
+                ..
+            } => {
+                // Issue #563: include the direction when it is not the default
+                // "any" so the reader can tell inflows from outflows in logs,
+                // webhook payloads and `txwatch validate` output. The `any`
+                // label stays exactly as before to keep existing alert IDs
+                // (derived from the label) stable.
+                if direction == "any" {
+                    format!("LargeTransfer(>={}XLM)", threshold_xlm)
+                } else {
+                    format!("LargeTransfer(>={}XLM, {})", threshold_xlm, direction)
+                }
             }
             AlertRule::FunctionCalled {
                 function_name,
@@ -1565,8 +1582,16 @@ pub enum WebhookFormat {
     Pagerduty,
     /// Microsoft Teams Incoming Webhook / Workflows message with an Adaptive Card.
     Teams,
+    /// Opsgenie Alert API v2.
+    Opsgenie,
     /// User-defined body rendered from `template` or `template_file`.
     Template,
+    /// Email envelope rendered as plain text and HTML.
+    Email,
+    /// Prometheus Alertmanager `/api/v2/alerts` payload.
+    Alertmanager,
+    /// CloudEvents 1.0 JSON envelope.
+    Cloudevents,
 }
 
 impl WebhookFormat {
@@ -1577,7 +1602,11 @@ impl WebhookFormat {
             WebhookFormat::Discord => "discord",
             WebhookFormat::Pagerduty => "pagerduty",
             WebhookFormat::Teams => "teams",
+            WebhookFormat::Opsgenie => "opsgenie",
             WebhookFormat::Template => "template",
+            WebhookFormat::Email => "email",
+            WebhookFormat::Alertmanager => "alertmanager",
+            WebhookFormat::Cloudevents => "cloudevents",
         }
     }
 
@@ -1589,7 +1618,11 @@ impl WebhookFormat {
         WebhookFormat::Discord,
         WebhookFormat::Pagerduty,
         WebhookFormat::Teams,
+        WebhookFormat::Opsgenie,
         WebhookFormat::Template,
+        WebhookFormat::Email,
+        WebhookFormat::Alertmanager,
+        WebhookFormat::Cloudevents,
     ];
 
     /// `txwatch, slack, discord, pagerduty, teams, template` — the accepted
@@ -1719,7 +1752,8 @@ fn is_header_value(value: &str) -> bool {
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookDestination {
-    /// http(s) URL the alert is POSTed to.
+    /// http(s) URL the alert is POSTed to. Email destinations may leave this
+    /// empty and provide `smtp_host` instead.
     pub url: String,
     /// Optional secret: sent as `X-TxWatch-Secret` and used for the
     /// `X-TxWatch-Signature` HMAC. Supports `${ENV_VAR}` interpolation.
@@ -1728,6 +1762,18 @@ pub struct WebhookDestination {
     /// Body shape: `txwatch` (default), `slack`, `discord`, `pagerduty` or `template`.
     #[serde(default)]
     pub format: WebhookFormat,
+    /// Maximum delivery rate for this destination, in requests per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_second: Option<u32>,
+    /// Explicit HTTP proxy for this destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Comma-separated hosts that bypass `proxy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proxy: Option<String>,
+    /// Optional body compression. Currently supported: `gzip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
     /// Extra HTTP headers. Values support `${ENV_VAR}` interpolation.
     #[serde(default, skip_serializing_if = "WebhookHeaders::is_empty")]
     pub headers: WebhookHeaders,
@@ -1735,6 +1781,9 @@ pub struct WebhookDestination {
     /// Supports `${ENV_VAR}` interpolation.
     #[serde(default)]
     pub routing_key: Option<String>,
+    /// Opsgenie integration API key. Supports `${ENV_VAR}` interpolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
     /// Body template for `format = "template"` (minijinja syntax; values are
     /// JSON-escaped). Mutually exclusive with `template_file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1767,6 +1816,27 @@ pub struct WebhookDestination {
     /// Empty (default) delivers every rule type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_types: Vec<String>,
+    /// SMTP server and optional credentials used by email integrations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_password_file: Option<String>,
+    #[serde(default)]
+    pub smtp_tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_subject: Option<String>,
+    #[serde(default)]
+    pub email_digest: bool,
 }
 
 /// Reads and parses a PEM file, returning a short description of the problem
@@ -1825,6 +1895,16 @@ impl fmt::Debug for WebhookDestination {
             .field("ca_cert", &self.ca_cert)
             .field("min_severity", &self.min_severity)
             .field("rule_types", &self.rule_types)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_username", &self.smtp_username.as_ref().map(|_| REDACTED))
+            .field("smtp_password", &self.smtp_password.as_ref().map(|_| REDACTED))
+            .field("smtp_password_file", &self.smtp_password_file)
+            .field("smtp_tls", &self.smtp_tls)
+            .field("email_to", &self.email_to)
+            .field("email_from", &self.email_from)
+            .field("email_subject", &self.email_subject)
+            .field("email_digest", &self.email_digest)
             .finish()
     }
 }
@@ -1874,8 +1954,13 @@ impl WebhookDestination {
     /// secrets never appear in the messages.
     fn problems(&self, field: &dyn Fn(&str) -> String) -> Vec<String> {
         let mut problems = Vec::new();
-        if let Some(problem) = check_http_url(&self.url) {
+        if self.format != WebhookFormat::Email {
+            if let Some(problem) = check_http_url(&self.url) {
             problems.push(format!("{} {}", field("url"), problem));
+            }
+        } else if self.smtp_host.as_deref().is_none_or(str::is_empty) {
+            problems.push(format!("{} is required when format is \"email\"", field("smtp_host")));
+        }
         }
         for (name, value) in self.headers.iter() {
             if !is_header_name(name) {
@@ -1929,6 +2014,12 @@ impl WebhookDestination {
                 "{} is only used when format is \"pagerduty\"",
                 field("routing_key")
             )),
+            _ => {}
+        }
+        let has_api_key = self.api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+        match (self.format, has_api_key) {
+            (WebhookFormat::Opsgenie, false) => problems.push(format!("{} is required when format is \"opsgenie\"", field("api_key"))),
+            (format, true) if format != WebhookFormat::Opsgenie => problems.push(format!("{} is only used when format is \"opsgenie\"", field("api_key"))),
             _ => {}
         }
         match (self.format, &self.template) {
@@ -2003,6 +2094,14 @@ impl WebhookDestination {
                 "{} may not contain empty entries",
                 field("rule_types")
             ));
+        }
+        if self.max_per_second == Some(0) {
+            problems.push(format!("{} must be greater than zero", field("max_per_second")));
+        }
+        if let Some(compression) = &self.compression {
+            if !compression.eq_ignore_ascii_case("gzip") {
+                problems.push(format!("{} must be \"gzip\" when set", field("compression")));
+            }
         }
         problems
     }
@@ -2521,6 +2620,7 @@ pub const DEFAULT_MAX_PAGES_PER_CYCLE: usize = 10;
 
 /// Upper bound for the `max_pages_per_cycle` override.
 pub const MAX_PAGES_PER_CYCLE_CEILING: usize = 1_000;
+pub const MAX_PAGES_PER_CYCLE_CEILING: usize = 1_000;
 
 /// Key under which a contract's poll cursor is stored, in memory and in
 /// `cursor_file`: `<network>:<contract_id>`. Keying by network as well as
@@ -2548,9 +2648,14 @@ pub struct AppConfig {
     /// Optional path to a JSON file used to persist the cursor map across restarts.
     /// When set, the poller will load cursors from this file on startup and write
     /// the updated cursor map after each poll cycle. If absent, cursors default
-    /// to the Horizon keyword `now` and are not persisted.
+    /// to the Horizon keyword `now` and are not persisted. Relative paths resolve
+    /// against the directory of the config file.
     #[serde(default)]
     pub cursor_file: Option<String>,
+    /// Optional JSON Lines file receiving one record for each alert delivery.
+    /// Relative paths resolve against the directory of the config file.
+    #[serde(default)]
+    pub alert_log: Option<String>,
     /// Maximum number of idle connections per host in the HTTP connection pool.
     /// Lower values reduce memory usage; higher values improve throughput for many contracts.
     /// Must be 1–100. Default: 10.
@@ -2566,6 +2671,12 @@ pub struct AppConfig {
     /// Default: false.
     #[serde(default)]
     pub http_connection_verbose: Option<bool>,
+    /// Explicit proxy for Horizon and RPC requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Comma-separated hosts that bypass `proxy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proxy: Option<String>,
     /// Maximum number of `[[contracts]]` entries (1–10000). Default: 100.
     /// Raise it only when the Horizon instance (typically your own) can take
     /// the extra polling load.
@@ -2581,15 +2692,28 @@ pub struct AppConfig {
     #[serde(default)]
     pub concurrency: Option<usize>,
     /// Optional path to a JSON file used to persist state (cursors, cooldowns,
-    /// no-activity tracking) across restarts.
+    /// no-activity tracking) across restarts. Relative paths resolve against
+    /// the directory of the config file.
     #[serde(default)]
     pub state_file: Option<String>,
+    /// Optional `[defaults]` table of contract-level fields merged into every
+    /// contract that does not override them. Scalars are overridden by the
+    /// contract; lists such as `rules` are replaced by the contract's list
+    /// unless `append_rules = true` is set in the contract.
+    #[serde(default)]
+    pub defaults: Option<ContractDefaults>,
     /// How `/readyz` combines per-contract health: `"all"` (default), `"any"`,
     /// or a percentage of enabled contracts such as `"80%"`. A contract is
     /// healthy when it polled successfully within 2 × its effective
     /// `poll_interval_seconds`.
     #[serde(default)]
     pub readiness_policy: ReadinessPolicy,
+    /// When `true`, `/readyz` also reports not ready while any webhook
+    /// destination is unhealthy (its last delivery failed after all retries),
+    /// so a delivery outage fails the readiness probe instead of staying
+    /// green while alerts are dropped. Default: `false`.
+    #[serde(default)]
+    pub readiness_include_webhooks: bool,
     /// Optional list of glob patterns for files to include.
     /// Loaded in deterministic order (sorted lexicographically).
     #[serde(default)]
@@ -2625,20 +2749,59 @@ impl Default for AppConfig {
             poll_jitter_percent: default_poll_jitter_percent(),
             contracts: Vec::new(),
             cursor_file: None,
+            alert_log: None,
             http_pool_max_idle_per_host: DEFAULT_HTTP_POOL_MAX_IDLE_PER_HOST,
             http_tcp_keepalive_secs: DEFAULT_HTTP_TCP_KEEPALIVE_SECS,
             http_connection_verbose: None,
+            proxy: None,
+            no_proxy: None,
             max_contracts: None,
             max_pages_per_cycle: None,
             concurrency: None,
             state_file: None,
+            defaults: None,
             include: Vec::new(),
             loaded_files: Vec::new(),
             include_matches: Vec::new(),
             contract_files: std::collections::HashMap::new(),
             readiness_policy: ReadinessPolicy::default(),
+            readiness_include_webhooks: false,
         }
     }
+}
+
+/// Contract-level fields that can be set once in a `[defaults]` table and
+/// inherited by every contract. A contract overrides a scalar by setting it;
+/// lists (`rules`, `webhooks`) are replaced by the contract's list unless the
+/// contract sets `append_rules = true`, in which case the default rules are
+/// prepended to the contract's own rules.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ContractDefaults {
+    #[serde(default)]
+    pub network: Option<Network>,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+    #[serde(default)]
+    pub webhook_secret_file: Option<String>,
+    #[serde(default)]
+    pub webhook_routing_key: Option<String>,
+    #[serde(default)]
+    pub webhook_routing_key_file: Option<String>,
+    #[serde(default)]
+    pub webhook_headers: WebhookHeaders,
+    #[serde(default)]
+    pub webhooks: Vec<WebhookDestination>,
+    #[serde(default)]
+    pub soroban_rpc_url: Option<String>,
+    #[serde(default)]
+    pub poll_interval_seconds: Option<u64>,
+    #[serde(default)]
+    pub rules: Vec<RuleConfig>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 /// Readiness policy for `/readyz`; see [`AppConfig::readiness_policy`].
@@ -2839,15 +3002,44 @@ fn resolve_rule_entry(entry: &mut RuleEntry, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Interpolates a destination's secret-bearing fields.
+/// Reads a secret from `path`, trimming exactly one trailing newline and
+/// rejecting empty content. Errors never include the file contents.
+fn read_secret_file(path: &str, field: &str) -> Result<String> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("{}: cannot read secret file '{}'", field, path))?;
+    let trimmed = raw.strip_suffix('\n').unwrap_or(&raw);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        bail!("{}: secret file '{}' is empty", field, path);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Interpolates a destination's secret-bearing fields, and loads any
+/// `*_file` variants into their inline counterparts.
 fn resolve_destination(
     secret: &mut Option<String>,
+    secret_file: &mut Option<String>,
     headers: &mut WebhookHeaders,
     routing_key: &mut Option<String>,
+    routing_key_file: &mut Option<String>,
+    base_dir: &Path,
     field: &dyn Fn(&str) -> String,
 ) -> Result<()> {
     if let Some(secret) = secret {
         resolve_field(secret, &field("secret"))?;
+    }
+    if let Some(path) = secret_file {
+        resolve_field(path, &field("secret_file"))?;
+        resolve_relative_path(base_dir, path);
+        if secret.is_some() {
+            bail!(
+                "{} and {} are mutually exclusive",
+                field("secret"),
+                field("secret_file")
+            );
+        }
+        *secret = Some(read_secret_file(path, &field("secret_file"))?);
     }
     for (name, value) in headers.0.iter_mut() {
         resolve_field(value, &format!("{}.{}", field("headers"), name))?;
@@ -2855,8 +3047,21 @@ fn resolve_destination(
     if let Some(key) = routing_key {
         resolve_field(key, &field("routing_key"))?;
     }
+    if let Some(path) = routing_key_file {
+        resolve_field(path, &field("routing_key_file"))?;
+        resolve_relative_path(base_dir, path);
+        if routing_key.is_some() {
+            bail!(
+                "{} and {} are mutually exclusive",
+                field("routing_key"),
+                field("routing_key_file")
+            );
+        }
+        *routing_key = Some(read_secret_file(path, &field("routing_key_file"))?);
+    }
     Ok(())
 }
+>>
 
 /// One `include` pattern after `${VAR}` interpolation and expansion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2948,11 +3153,43 @@ impl AppConfig {
     /// Expands `${VAR}` references in every string field that may carry a
     /// secret or a deployment-specific value.
     fn resolve_env_vars(&mut self) -> Result<()> {
+        let root_dir = self
+            .loaded_files
+            .first()
+            .and_then(|file| file.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| Path::new(".").to_path_buf());
         if let Some(cursor_file) = &mut self.cursor_file {
             resolve_field(cursor_file, "cursor_file")?;
+            let old = PathBuf::from(cursor_file.as_str());
+            resolve_relative_path(&root_dir, cursor_file);
+            if old.is_relative() && Path::new(cursor_file.as_str()) != old && old.exists() {
+                eprintln!(
+                    "warning: cursor_file '{}' now resolves relative to the config file \
+                     ('{}'); a file still exists at the old working-directory location '{}'",
+                    cursor_file,
+                    root_dir.display(),
+                    old.display()
+                );
+            }
         }
         if let Some(state_file) = &mut self.state_file {
             resolve_field(state_file, "state_file")?;
+            let old = PathBuf::from(state_file.as_str());
+            resolve_relative_path(&root_dir, state_file);
+            if old.is_relative() && Path::new(state_file.as_str()) != old && old.exists() {
+                eprintln!(
+                    "warning: state_file '{}' now resolves relative to the config file \
+                     ('{}'); a file still exists at the old working-directory location '{}'",
+                    state_file,
+                    root_dir.display(),
+                    old.display()
+                );
+            }
+        }
+        if let Some(alert_log) = &mut self.alert_log {
+            resolve_field(alert_log, "alert_log")?;
+            resolve_relative_path(&root_dir, alert_log);
         }
         for (i, contract) in self.contracts.iter_mut().enumerate() {
             let field = |name: &str| format!("contracts[{}].{}", i, name);
@@ -2969,8 +3206,11 @@ impl AppConfig {
             // The shorthand destination's secret, header values and routing key.
             resolve_destination(
                 &mut contract.webhook_secret,
+                &mut contract.webhook_secret_file,
                 &mut contract.webhook_headers,
                 &mut contract.webhook_routing_key,
+                &mut contract.webhook_routing_key_file,
+                base_dir,
                 &|name| field(&format!("webhook_{name}")),
             )?;
             // Each entry of the `webhooks` array is a destination in its own right.
@@ -2980,8 +3220,11 @@ impl AppConfig {
                 resolve_field(&mut destination.url, &field("url"))?;
                 resolve_destination(
                     &mut destination.secret,
+                    &mut destination.secret_file,
                     &mut destination.headers,
                     &mut destination.routing_key,
+                    &mut destination.routing_key_file,
+                    base_dir,
                     &field,
                 )?;
                 for (name, value) in [
@@ -2989,11 +3232,31 @@ impl AppConfig {
                     ("client_key", &mut destination.client_key),
                     ("ca_cert", &mut destination.ca_cert),
                     ("template_file", &mut destination.template_file),
+                    ("smtp_host", &mut destination.smtp_host),
+                    ("smtp_username", &mut destination.smtp_username),
+                    ("email_to", &mut destination.email_to),
+                    ("email_from", &mut destination.email_from),
+                    ("email_subject", &mut destination.email_subject),
                 ] {
                     if let Some(value) = value {
                         resolve_field(value, &field(name))?;
                         resolve_relative_path(base_dir, value);
                     }
+                }
+                if let Some(password) = &mut destination.smtp_password {
+                    resolve_field(password, &field("smtp_password"))?;
+                }
+                if let Some(path) = &mut destination.smtp_password_file {
+                    resolve_field(path, &field("smtp_password_file"))?;
+                    resolve_relative_path(base_dir, path);
+                    if destination.smtp_password.is_some() {
+                        bail!(
+                            "{} and {} are mutually exclusive",
+                            field("smtp_password"),
+                            field("smtp_password_file")
+                        );
+                    }
+                    destination.smtp_password = Some(read_secret_file(path, &field("smtp_password_file"))?);
                 }
                 if let Some(path) = &destination.template_file {
                     if destination.template.is_some() {
@@ -3093,10 +3356,109 @@ impl AppConfig {
         let base_dir = source.parent().unwrap_or_else(|| Path::new("."));
         cfg.resolve_includes(base_dir, &mut loaded, &mut stack)?;
 
+        cfg.apply_defaults();
         cfg.resolve_env_vars()?;
         cfg.validate()?;
         Ok(cfg)
     }
+
+    /// Merges the `[defaults]` table into every contract. Scalars are only
+    /// filled in when the contract leaves them unset; `rules` and `webhooks`
+    /// are replaced by the contract's own list unless the contract sets
+    /// `append_rules = true`, in which case the default rules are prepended.
+    fn apply_defaults(&mut self) {
+        let Some(defaults) = self.defaults.clone() else {
+            return;
+        };
+        for contract in &mut self.contracts {
+            if contract.network.is_none() {
+                contract.network = defaults.network.clone();
+            }
+            if contract.webhook_url.is_none() {
+                contract.webhook_url = defaults.webhook_url.clone();
+            }
+            if contract.webhook_secret.is_none() {
+                contract.webhook_secret = defaults.webhook_secret.clone();
+            }
+            if contract.webhook_secret_file.is_none() {
+                contract.webhook_secret_file = defaults.webhook_secret_file.clone();
+            }
+            if contract.webhook_routing_key.is_none() {
+                contract.webhook_routing_key = defaults.webhook_routing_key.clone();
+            }
+            if contract.webhook_routing_key_file.is_none() {
+                contract.webhook_routing_key_file = defaults.webhook_routing_key_file.clone();
+            }
+            if contract.webhook_headers.0.is_empty() {
+                contract.webhook_headers = defaults.webhook_headers.clone();
+            }
+            if contract.webhooks.is_empty() {
+                contract.webhooks = defaults.webhooks.clone();
+            }
+            if contract.soroban_rpc_url.is_none() {
+                contract.soroban_rpc_url = defaults.soroban_rpc_url.clone();
+            }
+            if contract.poll_interval_seconds.is_none() {
+                contract.poll_interval_seconds = defaults.poll_interval_seconds;
+            }
+            if contract.enabled.is_none() {
+                contract.enabled = defaults.enabled;
+            }
+            if contract.rules.is_empty() {
+                contract.rules = defaults.rules.clone();
+            } else if contract.append_rules {
+                let mut merged = defaults.rules.clone();
+                merged.append(&mut contract.rules);
+                contract.rules = merged;
+            }
+        }
+    }
+>>>>>> REPLACE
+
+    #[test]
+    fn app_config_default_initialises_every_field() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.concurrency, None);
+        assert_eq!(cfg.state_file, None);
+    }
+}
+    #[test]
+    fn app_config_default_initialises_every_field() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.concurrency, None);
+        assert_eq!(cfg.state_file, None);
+        assert!(cfg.defaults.is_none());
+    }
+
+    #[test]
+    fn custom_network_name_is_used_in_display_and_not_cursor_id() {
+        let custom = CustomNetwork {
+            name: Some("staging".into()),
+            horizon_url: "http://localhost:8000".into(),
+            explorer_url: None,
+            passphrase: None,
+            rpc_url: None,
+        };
+        let network = Network::Custom(custom);
+        assert_eq!(network.as_str(), "staging");
+        assert_eq!(network.display_name(), "staging");
+        assert_eq!(network.cursor_id(), "custom@http://localhost:8000");
+    }
+
+    #[test]
+    fn secret_file_trims_one_newline_and_rejects_empty() {
+        let dir = fresh_dir("secret_file");
+        let secret = dir.join("secret");
+        fs::write(&secret, "s3cr3t\n").unwrap();
+        assert_eq!(
+            read_secret_file(secret.to_str().unwrap(), "secret_file").unwrap(),
+            "s3cr3t"
+        );
+        fs::write(&secret, "\n").unwrap();
+        assert!(read_secret_file(secret.to_str().unwrap(), "secret_file").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
 
     /// Resolves `include` patterns relative to `base_dir`.
     ///
@@ -3676,6 +4038,73 @@ mod tests {
         }
     }
 
+    // Network-specific tests live in `network.rs`.
+    #[test]
+    // ── #645: dead-man's-switch heartbeat ────────────────────────────────────
+
+    #[test]
+    fn heartbeat_defaults_when_omitted() {
+        let mut cfg: AppConfig = toml::from_str(MINIMAL_TOML).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.heartbeat_url, None);
+        assert_eq!(cfg.heartbeat_interval_seconds, None);
+        assert_eq!(
+            cfg.effective_heartbeat_interval_seconds(),
+            DEFAULT_HEARTBEAT_INTERVAL_SECONDS
+        );
+    }
+
+    #[test]
+    fn heartbeat_url_and_interval_parse() {
+        let raw = format!(
+            "heartbeat_url = \"https://hc-ping.com/abc\"\nheartbeat_interval_seconds = 30\n{}",
+            MINIMAL_TOML
+        );
+        let mut cfg: AppConfig = toml::from_str(&raw).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.heartbeat_url.as_deref(), Some("https://hc-ping.com/abc"));
+        assert_eq!(cfg.heartbeat_interval_seconds, Some(30));
+        assert_eq!(cfg.effective_heartbeat_interval_seconds(), 30);
+    }
+
+    #[test]
+    fn rejects_invalid_heartbeat_url() {
+        for bad in ["ftp://hc-ping.com/abc", "not a url", "https://"] {
+            let mut cfg: AppConfig = toml::from_str(MINIMAL_TOML).unwrap();
+            cfg.heartbeat_url = Some(bad.into());
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("heartbeat_url"),
+                "val={}: {}",
+                bad,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_heartbeat_interval_out_of_bounds() {
+        for bad in [0, MIN_HEARTBEAT_INTERVAL_SECONDS - 1, MAX_HEARTBEAT_INTERVAL_SECONDS + 1] {
+            let mut cfg: AppConfig = toml::from_str(MINIMAL_TOML).unwrap();
+            cfg.heartbeat_url = Some("https://hc-ping.com/abc".into());
+            cfg.heartbeat_interval_seconds = Some(bad);
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("heartbeat_interval_seconds"),
+                "val={}: {}",
+                bad,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn heartbeat_interval_without_url_is_allowed() {
+        let mut cfg: AppConfig = toml::from_str(MINIMAL_TOML).unwrap();
+        cfg.heartbeat_interval_seconds = Some(30);
+        assert!(cfg.validate().is_ok());
+    }
+
     #[test]
     fn network_urls() {
         assert!(Network::Mainnet
@@ -3818,6 +4247,7 @@ mod tests {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             cursor_file: None,
             concurrency: None,
             state_file: None,
@@ -3857,6 +4287,7 @@ mod tests {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             cursor_file: None,
             concurrency: None,
             state_file: None,
@@ -3877,6 +4308,7 @@ mod tests {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             cursor_file: None,
             concurrency: None,
             state_file: None,
@@ -3973,6 +4405,7 @@ mod tests {
                 max_contracts: None,
                 max_pages_per_cycle: None,
                 readiness_policy: Default::default(),
+                readiness_include_webhooks: false,
                 cursor_file: None,
                 concurrency: None,
                 state_file: None,
@@ -4015,6 +4448,7 @@ mod tests {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             cursor_file: None,
             concurrency: None,
             state_file: None,
@@ -4123,30 +4557,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn custom_networks_are_told_apart_by_horizon_url() {
-        let a = Network::Custom(CustomNetwork {
-            horizon_url: "http://localhost:8000/".to_owned(),
-            explorer_url: None,
-            passphrase: None,
-            rpc_url: None,
-        });
-        let same_as_a = Network::Custom(CustomNetwork {
-            horizon_url: "http://localhost:8000".to_owned(),
-            explorer_url: None,
-            passphrase: None,
-            rpc_url: None,
-        });
-        let b = Network::Custom(CustomNetwork {
-            horizon_url: "http://localhost:9000".to_owned(),
-            explorer_url: None,
-            passphrase: None,
-            rpc_url: None,
-        });
-        assert_eq!(a.cursor_id(), same_as_a.cursor_id());
-        assert_ne!(a.cursor_id(), b.cursor_id());
-        assert_ne!(cursor_key(&a, "CX"), cursor_key(&Network::Testnet, "CX"));
-    }
+    // `custom_networks_are_told_apart_by_horizon_url` lives in `network.rs`.
 
     // ── max_pages_per_cycle ───────────────────────────────────────────────────
 
@@ -4572,6 +4983,64 @@ mod tests {
         assert!(err.contains("rule webhook_url"), "got: {}", err);
     }
 
+    // ── #592: top-level rule override validation ─────────────────────────────
+
+    #[test]
+    fn top_level_rule_invalid_webhook_url_is_rejected() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            [[contracts]]
+            label       = "C"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network     = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type        = "AnyTransaction"
+            webhook_url = "not a url"
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("rule webhook_url"), "got: {}", err);
+        assert!(err.contains("rules[0]"), "error must name the rule index: {}", err);
+    }
+
+    #[test]
+    fn top_level_rule_invalid_webhook_secret_is_rejected() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            [[contracts]]
+            label       = "C"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network     = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type           = "AnyTransaction"
+            webhook_secret = "short"
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("webhook_secret"), "got: {}", err);
+        assert!(err.contains("rules[0]"), "error must name the rule index: {}", err);
+    }
+
+    #[test]
+    fn top_level_rule_valid_overrides_are_accepted() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            [[contracts]]
+            label       = "C"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network     = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type           = "AnyTransaction"
+            webhook_url    = "https://pagerduty.example.com/alert"
+            webhook_secret = "a-sufficiently-long-secret-value"
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        cfg.validate().unwrap();
+    }
+
     // ── #52: composite rules ─────────────────────────────────────────────────
 
     #[test]
@@ -4645,6 +5114,30 @@ mod tests {
         c.rules = vec![event_rule("transfer", &["  "])];
         let err = c.validate().unwrap_err().to_string();
         assert!(err.contains("blank"), "got: {}", err);
+    }
+
+    #[test]
+    fn event_emitted_accepts_three_extra_topics() {
+        let mut c = valid_contract();
+        c.rules = vec![event_rule("transfer", &["*", "GABC", "GABC"])];
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn event_emitted_rejects_more_than_three_extra_topics() {
+        let mut c = valid_contract();
+        c.rules = vec![event_rule("transfer", &["*", "GABC", "GABC", "GABC"])];
+        let err = c.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("at most 3"),
+            "error should state the limit, got: {}",
+            err
+        );
+        assert!(
+            err.contains("four topics"),
+            "error should explain Soroban's four-topic limit, got: {}",
+            err
+        );
     }
 
     #[test]
@@ -4873,6 +5366,233 @@ mod tests {
         );
     }
 
+    // ── #595: template format on the shorthand destination ───────────────────
+
+    #[test]
+    fn shorthand_template_format_requires_a_template() {
+        let err = parse_err(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_format = "template"
+            "#,
+        );
+        assert!(
+            err.contains("webhook_template or webhook_template_file is required"),
+            "got: {}",
+            err
+        );
+        assert!(err.contains("[[contracts.webhooks]]"), "got: {}", err);
+    }
+
+    #[test]
+    fn shorthand_template_format_accepts_inline_template() {
+        let cfg = parse_contract(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_format = "template"
+            webhook_template = "{\"text\": {{ label }}}"
+            "#,
+        )
+        .unwrap();
+        let d = cfg.contracts[0].destinations();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].format, WebhookFormat::Template);
+        assert_eq!(d[0].template.as_deref(), Some("{\"text\": {{ label }}}"));
+    }
+
+    #[test]
+    fn shorthand_template_format_accepts_template_file() {
+        let dir = fresh_dir("shorthand_template_file");
+        let template = dir.join("body.j2");
+        fs::write(&template, "{{ label }}").unwrap();
+        let root = dir.join("txwatch.toml");
+        fs::write(
+            &root,
+            format!(
+                r#"
+                [[contracts]]
+                label = "x"
+                contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+                network = "testnet"
+                webhook_url = "https://example.com/hook"
+                webhook_format = "template"
+                webhook_template_file = "body.j2"
+                [[contracts.rules]]
+                type = "AnyTransaction"
+                "#
+            ),
+        )
+        .unwrap();
+        let cfg = AppConfig::from_file(&root).unwrap();
+        let d = cfg.contracts[0].destinations();
+        assert_eq!(d[0].format, WebhookFormat::Template);
+        assert_eq!(d[0].template.as_deref(), Some("{{ label }}"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shorthand_template_fields_without_template_format_are_rejected() {
+        let err = parse_err(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_template = "{{ label }}"
+            "#,
+        );
+        assert!(
+            err.contains("webhook_template set without webhook_format = \"template\""),
+            "got: {}",
+            err
+        );
+    }
+
+    // ── #596: shorthand destination options ──────────────────────────────────
+
+    #[test]
+    fn shorthand_accepts_destination_filters_and_mtls_fields() {
+        let cfg = parse_contract(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_min_severity = "critical"
+            webhook_rule_types = ["LargeTransfer"]
+            webhook_content_type = "application/json"
+            "#,
+        )
+        .unwrap();
+        let d = cfg.contracts[0].destinations();
+        assert_eq!(d.len(), 1);
+        assert!(d[0].accepts(Some(&Severity::Critical), "LargeTransfer"));
+        assert!(!d[0].accepts(Some(&Severity::Warning), "LargeTransfer"));
+        assert!(!d[0].accepts(Some(&Severity::Critical), "AnyTransaction"));
+        assert_eq!(d[0].content_type.as_deref(), Some("application/json"));
+    }
+
+    #[test]
+    fn shorthand_accepts_inline_table_url_with_all_destination_fields() {
+        let cfg = parse_contract(
+            r#"
+            webhook_url = { url = "https://example.com/hook", format = "slack", min_severity = "warning" }
+            "#,
+        )
+        .unwrap();
+        let d = cfg.contracts[0].destinations();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].url, "https://example.com/hook");
+        assert_eq!(d[0].format, WebhookFormat::Slack);
+        assert!(d[0].accepts(Some(&Severity::Warning), "AnyTransaction"));
+        assert!(!d[0].accepts(Some(&Severity::Info), "AnyTransaction"));
+    }
+
+    #[test]
+    fn shorthand_mtls_requires_cert_and_key_together() {
+        let err = parse_err(
+            r#"
+            webhook_url = "http://example.com/hook"
+            webhook_client_cert = "/certs/client.pem"
+            "#,
+        );
+        assert!(
+            err.contains("webhook_client_cert and webhook_client_key must be set together"),
+            "got: {}",
+            err
+        );
+        assert!(err.contains("must use https"), "got: {}", err);
+    }
+
+    // ── #597: rule_types validation ──────────────────────────────────────────
+
+    #[test]
+    fn misspelled_rule_type_is_rejected_with_a_suggestion() {
+        let err = parse_err(
+            r#"
+            [[contracts.webhooks]]
+            url = "https://example.com/hook"
+            rule_types = ["LargeTransfr"]
+            "#,
+        );
+        assert!(
+            err.contains("webhooks[0].rule_types[0] 'LargeTransfr' is not a known rule type"),
+            "got: {}",
+            err
+        );
+        assert!(err.contains("LargeTransfer"), "got: {}", err);
+    }
+
+    #[test]
+    fn shorthand_misspelled_rule_type_is_rejected_with_a_suggestion() {
+        let err = parse_err(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_rule_types = ["AnyTransacton"]
+            "#,
+        );
+        assert!(err.contains("AnyTransaction"), "got: {}", err);
+    }
+
+    #[test]
+    fn every_rule_type_name_is_accepted_by_rule_types() {
+        for (pascal, _, _) in RULE_SPELLINGS {
+            let cfg = parse_contract(&format!(
+                r#"
+                [[contracts.webhooks]]
+                url = "https://example.com/hook"
+                rule_types = ["{}"]
+                "#,
+                pascal
+            ))
+            .unwrap_or_else(|e| panic!("rule type {} should be accepted: {:#}", pascal, e));
+            assert_eq!(cfg.contracts[0].destinations().len(), 1);
+        }
+    }
+
+    // ── #598: rules that no destination will ever deliver ────────────────────
+
+    #[test]
+    fn warns_when_no_destination_can_deliver_a_rule() {
+        let cfg = parse_contract(
+            r#"
+            [[contracts.webhooks]]
+            url = "https://example.com/hook"
+            min_severity = "critical"
+            "#,
+        )
+        .unwrap();
+        let warnings = cfg.contracts[0].undeliverable_rule_warnings();
+        assert_eq!(warnings.len(), 1, "got: {:?}", warnings);
+        assert!(warnings[0].contains("AnyTransaction"), "got: {:?}", warnings);
+        assert!(warnings[0].contains("min_severity"), "got: {:?}", warnings);
+    }
+
+    #[test]
+    fn no_warning_when_a_destination_accepts_the_rule() {
+        let cfg = parse_contract(
+            r#"
+            [[contracts.webhooks]]
+            url = "https://example.com/hook"
+            min_severity = "critical"
+            [[contracts.webhooks]]
+            url = "https://example.com/all"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.contracts[0].undeliverable_rule_warnings().is_empty());
+    }
+
+    #[test]
+    fn no_warning_when_the_rule_sets_a_sufficient_severity() {
+        let cfg = parse_contract(
+            r#"
+            [[contracts.webhooks]]
+            url = "https://example.com/hook"
+            min_severity = "critical"
+            [[contracts.rules]]
+            type = "TransactionFailed"
+            severity = "critical"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.contracts[0].undeliverable_rule_warnings().is_empty());
+    }
+
     // ── Contract limit ───────────────────────────────────────────────────────
 
     /// `n` contracts with unique labels.
@@ -5052,6 +5772,56 @@ mod tests {
             "got: {}",
             err
         );
+    }
+
+    #[test]
+    fn source_account_accounts_conflicts_with_legacy_fields() {
+        let addr = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWNA".to_string();
+        for (legacy, build) in [
+            (
+                "allow",
+                (|a: String| AlertRule::SourceAccount {
+                    mode: SourceAccountMode::In,
+                    field: SourceAccountField::Source,
+                    accounts: vec![a.clone()],
+                    alert_unless: vec![],
+                    allow: vec![a],
+                    deny: vec![],
+                }) as fn(String) -> AlertRule,
+            ),
+            (
+                "deny",
+                |a: String| AlertRule::SourceAccount {
+                    mode: SourceAccountMode::In,
+                    field: SourceAccountField::Source,
+                    accounts: vec![a.clone()],
+                    alert_unless: vec![],
+                    allow: vec![],
+                    deny: vec![a],
+                },
+            ),
+            (
+                "alert_unless",
+                |a: String| AlertRule::SourceAccount {
+                    mode: SourceAccountMode::In,
+                    field: SourceAccountField::Source,
+                    accounts: vec![a.clone()],
+                    alert_unless: vec![a],
+                    allow: vec![],
+                    deny: vec![],
+                },
+            ),
+        ] {
+            let mut c = valid_contract();
+            c.rules = vec![rule(build(addr.clone()))];
+            let err = c.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("accounts") && err.contains(legacy),
+                "error should name both 'accounts' and '{}', got: {}",
+                legacy,
+                err
+            );
+        }
     }
 
     #[test]
@@ -5982,6 +6752,34 @@ mod tests {
     }
 
     #[test]
+    fn warns_when_no_activity_is_shorter_than_two_poll_intervals() {
+        let mut c = valid_contract();
+        c.poll_interval_seconds = Some(3600);
+        c.rules = vec![rule(AlertRule::NoActivity { minutes: 1 })];
+        let warnings = c.validate().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("NoActivity") && w.contains("poll interval")),
+            "expected a NoActivity poll-interval warning, got: {:?}",
+            warnings
+        );
+    }
+
+    #[test]
+    fn no_activity_warning_uses_per_contract_poll_interval() {
+        let mut c = valid_contract();
+        c.poll_interval_seconds = Some(5);
+        c.rules = vec![rule(AlertRule::NoActivity { minutes: 1 })];
+        // 60s >= 2 * 5s: no warning.
+        assert!(c.validate().unwrap().is_empty());
+
+        c.poll_interval_seconds = Some(60);
+        // 60s < 2 * 60s: warning.
+        assert!(!c.validate().unwrap().is_empty());
+    }
+
+    #[test]
     fn needs_events_recurses_into_composite_rules() {
         let event_rule = AlertRule::EventEmitted {
             topic: "mint".into(),
@@ -6236,142 +7034,169 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ── Rule type aliases and labels (#367, #368) ───────────────────────────
-
-    /// `(PascalCase, snake_case, extra TOML body)` for every `AlertRule` variant.
-    const RULE_SPELLINGS: &[(&str, Option<&str>, &str)] = &[
-        ("AnyTransaction", Some("any_transaction"), ""),
-        ("TransactionFailed", Some("transaction_failed"), ""),
-        (
-            "LargeTransfer",
-            Some("large_transfer"),
-            "threshold_xlm = 5\ndirection = \"in\"",
-        ),
-        (
-            "FunctionCalled",
-            Some("function_called"),
-            "function_name = \"withdraw\"\nmatch_mode = \"prefix\"\nargs = [{ index = 0, eq = \"a\" }]",
-        ),
-        (
-            "AdminFunctionCalled",
-            Some("admin_function_called"),
-            "function_names = [\"upgrade\"]",
-        ),
-        ("HighFee", Some("high_fee"), "threshold_stroops = 100"),
-        (
-            "SourceAccount",
-            Some("source_account"),
-            "mode = \"not_in\"\nfield = \"fee_account\"\naccounts = [\"GABC\"]",
-        ),
-        ("All", Some("all"), "rules = [{ type = \"AnyTransaction\" }]"),
-        ("Any", Some("any"), "rules = [{ type = \"AnyTransaction\" }]"),
-        ("Not", Some("not"), "rule = { type = \"AnyTransaction\" }"),
-        ("NoActivity", Some("no_activity"), "minutes = 10"),
-        (
-            "EventEmitted",
-            Some("event_emitted"),
-            "topic = \"transfer\"\ntopics = [\"*\"]",
-        ),
-        ("ContractUpgraded", Some("contract_upgraded"), ""),
-        (
-            "Rate",
-            None,
-            "rule = { type = \"AnyTransaction\" }\ncount = 3\nwindow_seconds = 60",
-        ),
-        ("Memo", None, "memo_type = \"text\"\nprefix = \"inv-\""),
-    ];
-
-    fn parse_alert_rule(type_name: &str, body: &str) -> AlertRule {
-        toml::from_str(&format!("type = \"{}\"\n{}", type_name, body))
-            .unwrap_or_else(|e| panic!("failed to parse {}: {}", type_name, e))
-    }
-
-    #[test]
-    fn every_rule_alias_spelling_round_trips() {
-        for (pascal, snake, body) in RULE_SPELLINGS {
-            let canonical = parse_alert_rule(pascal, body);
-            if let Some(snake) = snake {
-                assert_eq!(
-                    parse_alert_rule(snake, body),
-                    canonical,
-                    "alias {} should parse like {}",
-                    snake,
-                    pascal
-                );
-            }
-            let json = serde_json::to_string(&canonical).unwrap();
-            let back: AlertRule = serde_json::from_str(&json)
-                .unwrap_or_else(|e| panic!("failed to re-parse {}: {}", json, e));
-            assert_eq!(back, canonical, "round trip of {}", pascal);
-        }
-    }
-
-    #[test]
-    fn large_transfer_accepts_threshold_stroops() {
-        let rule = parse_alert_rule("large_transfer", "threshold_stroops = 50000000");
-        assert_eq!(
-            rule,
-            AlertRule::LargeTransfer {
-                threshold_xlm: 5,
-                direction: "any".into(),
-                threshold_stroops: 50_000_000,
-            }
-        );
-        assert!(toml::from_str::<AlertRule>(
-            "type = \"LargeTransfer\"\nthreshold_xlm = 5\nthreshold_stroops = 50000000"
-        )
-        .is_err());
-        assert!(toml::from_str::<AlertRule>("type = \"LargeTransfer\"").is_err());
-    }
-
-    #[test]
-    fn function_called_alias_keeps_match_mode_and_args() {
-        let rule = parse_alert_rule(
-            "function_called",
-            "function_name = \"withdraw\"\nmatch_mode = \"glob\"\nargs = [{ index = 1, eq = \"x\" }]",
-        );
-        assert_eq!(
-            rule,
-            AlertRule::FunctionCalled {
-                function_name: "withdraw".into(),
-                match_mode: FunctionMatchMode::Glob,
-                args: vec![ArgMatcher {
-                    index: 1,
-                    eq: "x".into()
-                }],
-            }
-        );
-    }
-
-    #[test]
-    fn label_snapshot_covers_every_rule_variant() {
-        let expected = [
-            "AnyTransaction",
-            "TransactionFailed",
-            "LargeTransfer(>=5XLM)",
-            "FunctionCalled(prefix:withdraw)([0]=a)",
-            "AdminFunctionCalled([upgrade])",
-            "HighFee(>=100 stroops)",
-            "SourceAccount(field=fee_account, not_in: [GABC])",
-            "All(AnyTransaction)",
-            "Any(AnyTransaction)",
-            "Not(AnyTransaction)",
-            "NoActivity(10min)",
-            "EventEmitted(transfer, *)",
-            "ContractUpgraded",
-            "Rate(3x AnyTransaction in 60s)",
-            "Memo(text:^inv-)",
-        ];
-        assert_eq!(RULE_SPELLINGS.len(), expected.len());
-        for ((pascal, _, body), want) in RULE_SPELLINGS.iter().zip(expected) {
-            assert_eq!(parse_alert_rule(pascal, body).label(), want);
-        }
-    }
+    // Rule alias/label tests live in `rules.rs`.
 
     #[test]
     fn app_config_default_initialises_every_field() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.concurrency, None);
         assert_eq!(cfg.state_file, None);
+        assert_eq!(cfg.heartbeat_url, None);
+        assert_eq!(cfg.heartbeat_interval_seconds, None);
+        assert!(cfg.destinations.is_empty());
+    }
+
+    // ── #607: named webhook destinations ─────────────────────────────────────
+
+    #[test]
+    fn named_destinations_parse_and_resolve() {
+        let raw = r#"
+            [destinations.slack_ops]
+            url = "https://hooks.slack.com/services/T/B/X"
+            format = "slack"
+            headers = { "X-Api-Key" = "k" }
+
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network = "testnet"
+            destination = "slack_ops"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg = AppConfig::parse(raw, Path::new("named.toml")).unwrap();
+        cfg.validate().unwrap();
+        let destinations = cfg.contracts[0].destinations();
+        assert_eq!(destinations.len(), 1);
+        assert_eq!(destinations[0].url, "https://hooks.slack.com/services/T/B/X");
+        assert_eq!(destinations[0].format, WebhookFormat::Slack);
+        assert_eq!(destinations[0].name.as_deref(), Some("slack_ops"));
+        assert_eq!(
+            destinations[0].headers.get("X-Api-Key").map(String::as_str),
+            Some("k")
+        );
+    }
+
+    #[test]
+    fn named_destination_reference_allows_url_and_secret_overrides() {
+        let raw = r#"
+            [destinations.ops]
+            url = "https://example.com/base"
+            format = "txwatch"
+            secret = "base-secret"
+
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network = "testnet"
+            [[contracts.webhooks]]
+            name = "ops"
+            url = "https://example.com/override"
+            secret = "override-secret"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg = AppConfig::parse(raw, Path::new("named.toml")).unwrap();
+        cfg.validate().unwrap();
+        let d = &cfg.contracts[0].destinations()[0];
+        assert_eq!(d.url, "https://example.com/override");
+        assert_eq!(d.secret.as_deref(), Some("override-secret"));
+        assert_eq!(d.name.as_deref(), Some("ops"));
+    }
+
+    #[test]
+    fn rule_level_named_destination_reference_resolves() {
+        let raw = r#"
+            [destinations.pd]
+            url = "https://events.pagerduty.com/v2/enqueue"
+            format = "pagerduty"
+            routing_key = "R0UT1NG"
+
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+            destination = "pd"
+        "#;
+        let mut cfg = AppConfig::parse(raw, Path::new("named.toml")).unwrap();
+        cfg.validate().unwrap();
+        let rule = &cfg.contracts[0].rules[0];
+        let resolved = rule.resolved_destination(&cfg.destinations).unwrap();
+        assert_eq!(resolved.name.as_deref(), Some("pd"));
+        assert_eq!(resolved.format, WebhookFormat::Pagerduty);
+    }
+
+    #[test]
+    fn unknown_named_destination_is_reported() {
+        let raw = r#"
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network = "testnet"
+            destination = "missing"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let err = format!(
+            "{:#}",
+            AppConfig::parse(raw, Path::new("named.toml")).unwrap_err()
+        );
+        assert!(err.contains("unknown destination 'missing'"), "got: {}", err);
+    }
+
+    #[test]
+    fn unused_named_destination_is_reported() {
+        let raw = r#"
+            [destinations.unused]
+            url = "https://example.com/hook"
+
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg = AppConfig::parse(raw, Path::new("named.toml")).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("unused"), "got: {}", err);
+        assert!(err.contains("unused"), "got: {}", err);
+    }
+
+    // ── #593: mTLS key permission warning ────────────────────────────────────
+
+    #[cfg(unix)]
+    #[test]
+    fn group_readable_mtls_key_is_a_warning_not_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fresh_dir("mtls_key_warn");
+        let key = dir.join("client.key");
+        fs::write(&key, "-----BEGIN PRIVATE KEY-----\n").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let warning = key_permission_warning(&key).expect("0640 key should warn");
+        assert!(warning.contains("client.key"), "got: {}", warning);
+
+        // Default (non-strict) validation succeeds and surfaces the warning.
+        let mut cfg = config_with(vec![valid_contract()]);
+        cfg.mtls_key_path = Some(key.clone());
+        let warnings = cfg.validate_with_warnings().unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("client.key")),
+            "expected a key permission warning, got: {:?}",
+            warnings
+        );
+
+        // Strict mode promotes the warning to an error.
+        cfg.strict_key_permissions = true;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("client.key"), "got: {}", err);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
