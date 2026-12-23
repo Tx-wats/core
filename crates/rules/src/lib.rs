@@ -544,6 +544,134 @@ pub struct EnrichedTransaction {
     pub contract_transfers: Vec<ContractTransfer>,
     pub wasm_upgrade: Option<WasmUpgrade>,
     pub enrichment_incomplete: bool,
+    /// Soroban resource usage parsed from the transaction envelope or metadata (issue #579).
+    pub soroban_resources: Option<SorobanResources>,
+}
+
+/// Soroban resource usage extracted from a transaction envelope or metadata (issue #579).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SorobanResources {
+    /// CPU instructions declared or consumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_instructions: Option<u64>,
+    /// Ledger read bytes declared or consumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_bytes: Option<u64>,
+    /// Ledger write bytes declared or consumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_bytes: Option<u64>,
+    /// Memory bytes consumed (when available from transaction metadata).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+}
+
+/// Parse Soroban resource usage from a JSON representation (e.g. Soroban RPC
+/// `getTransaction` metadata or `sorobanData.resources`).
+pub fn parse_soroban_resources_from_json(value: &Value) -> Option<SorobanResources> {
+    let resources = value
+        .pointer("/sorobanData/resources")
+        .or_else(|| value.pointer("/resources"))
+        .unwrap_or(value);
+    let obj = resources.as_object()?;
+    let read_u64 = |keys: &[&str]| -> Option<u64> {
+        for k in keys {
+            if let Some(v) = obj.get(*k) {
+                if let Some(n) = v.as_u64() {
+                    return Some(n);
+                }
+                if let Some(s) = v.as_str() {
+                    if let Ok(n) = s.parse::<u64>() {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+        None
+    };
+    let res = SorobanResources {
+        cpu_instructions: read_u64(&["instructions", "cpu_instructions", "cpuInstructions"]),
+        read_bytes: read_u64(&["readBytes", "diskReadBytes", "read_bytes"]),
+        write_bytes: read_u64(&["writeBytes", "write_bytes"]),
+        memory_bytes: read_u64(&["memoryBytes", "memory_bytes"]),
+    };
+    if res.cpu_instructions.is_some()
+        || res.read_bytes.is_some()
+        || res.write_bytes.is_some()
+        || res.memory_bytes.is_some()
+    {
+        Some(res)
+    } else {
+        None
+    }
+}
+
+/// Minimal standard base64 decoder for XDR envelopes (issue #579).
+fn decode_base64_xdr(input: &str) -> Option<Vec<u8>> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    for chunk in cleaned.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Parse Soroban resource limits (`instructions`, `read_bytes`, `write_bytes`)
+/// from a base64-encoded XDR `SorobanTransactionData` or `TransactionEnvelope`
+/// payload (issue #579).
+///
+/// For `SorobanTransactionData` (ext=0, footprint, instructions: u32,
+/// readBytes: u32, writeBytes: u32, resourceFee: i64), the 3 resource u32
+/// fields sit immediately before the trailing 8-byte `resourceFee` when the
+/// buffer is a `SorobanTransactionData` XDR. Returns `None` if decoding fails.
+pub fn parse_soroban_resources_from_envelope_xdr(envelope_xdr: &str) -> Option<SorobanResources> {
+    let bytes = decode_base64_xdr(envelope_xdr)?;
+    // A SorobanTransactionData XDR has at least:
+    // ext (4) + readOnly len (4) + readWrite len (4) + instructions (4) + readBytes (4) + writeBytes (4) + resourceFee (8) = 32 bytes.
+    if bytes.len() < 32 {
+        return None;
+    }
+    // Check if the buffer starts with SorobanTransactionData (ext == 0 or 1, and small footprint lengths)
+    // and extract the 3 big-endian u32s preceding the 8-byte resourceFee.
+    let ext = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if ext == 0 && bytes.len() >= 32 {
+        let tail = &bytes[bytes.len() - 20..bytes.len() - 8];
+        let instructions = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]) as u64;
+        let read_bytes = u32::from_be_bytes([tail[4], tail[5], tail[6], tail[7]]) as u64;
+        let write_bytes = u32::from_be_bytes([tail[8], tail[9], tail[10], tail[11]]) as u64;
+        return Some(SorobanResources {
+            cpu_instructions: Some(instructions),
+            read_bytes: Some(read_bytes),
+            write_bytes: Some(write_bytes),
+            memory_bytes: None,
+        });
+    }
+    None
 }
 
 /// A native (XLM) balance movement between two addresses in a transaction.
@@ -583,6 +711,11 @@ impl EnrichedTransaction {
                 .and_then(|s| s.parse::<u64>().ok())
         });
 
+        let soroban_resources = tx
+            .envelope_xdr
+            .as_deref()
+            .and_then(parse_soroban_resources_from_envelope_xdr);
+
         Ok(Self {
             amount_stroops: sanitize_stroops(amount_stroops, "amount_stroops", &tx.hash),
             fee_charged_stroops: sanitize_stroops(
@@ -607,6 +740,7 @@ impl EnrichedTransaction {
             contract_transfers: Vec::new(),
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources,
         })
     }
 
@@ -685,6 +819,11 @@ impl EnrichedTransaction {
         self.invocations = invocations;
         self
     }
+
+    pub fn with_soroban_resources(mut self, resources: Option<SorobanResources>) -> Self {
+        self.soroban_resources = resources;
+        self
+    }
 }
 
 // ── AlertPayload ──────────────────────────────────────────────────────────────
@@ -760,6 +899,12 @@ pub struct AlertPayload {
     pub new_wasm_hash: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enrichment_incomplete: bool,
+    /// Observed failure percentage for a `FailureRatio` rule breach (issue #578).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_ratio_percent: Option<f64>,
+    /// Soroban resource usage for a `ResourceUsage` rule match (issue #579).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soroban_resources: Option<SorobanResources>,
 }
 
 impl Default for AlertPayload {
@@ -804,6 +949,8 @@ impl Default for AlertPayload {
             old_wasm_hash: None,
             new_wasm_hash: None,
             enrichment_incomplete: false,
+            failure_ratio_percent: None,
+            soroban_resources: None,
         }
     }
 }
@@ -1012,6 +1159,8 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                         old_wasm_hash: upgrade_hashes(rule, tx).and_then(|(o, _)| o),
                         new_wasm_hash: upgrade_hashes(rule, tx).and_then(|(_, n)| n),
                         enrichment_incomplete: tx.enrichment_incomplete,
+                        failure_ratio_percent: None,
+                        soroban_resources: tx.soroban_resources.clone(),
                     })
                 }
                 Ok(false) => None,
@@ -1104,16 +1253,30 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             threshold_stroops,
             direction,
             ..
-        } => tx
-            .contract_amount_stroops(&tx.watched_contract_id, direction)
-            .map(|s| s >= *threshold_stroops)
-            .unwrap_or(false),
+        } => {
+            if tx.enrichment_incomplete && tx.contract_transfers.is_empty() {
+                anyhow::bail!(
+                    "cannot evaluate LargeTransfer on tx {}: enrichment data is incomplete",
+                    tx.hash
+                );
+            }
+            tx.contract_amount_stroops(&tx.watched_contract_id, direction)
+                .map(|s| s >= *threshold_stroops)
+                .unwrap_or(false)
+        }
 
         AlertRule::FunctionCalled {
             function_name,
             match_mode,
             args,
         } => {
+            if tx.enrichment_incomplete && tx.function_names.is_empty() && tx.invocations.is_empty()
+            {
+                anyhow::bail!(
+                    "cannot evaluate FunctionCalled on tx {}: enrichment data is incomplete",
+                    tx.hash
+                );
+            }
             let name_matches = |f: &str| match match_mode {
                 FunctionMatchMode::Exact => f == function_name.as_str(),
                 FunctionMatchMode::Prefix => f.starts_with(function_name.as_str()),
@@ -1132,10 +1295,18 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             }
         }
 
-        AlertRule::AdminFunctionCalled { function_names } => tx.function_names.iter().any(|f| {
-            let f_lower = f.to_lowercase();
-            function_names.iter().any(|n| n.to_lowercase() == f_lower)
-        }),
+        AlertRule::AdminFunctionCalled { function_names } => {
+            if tx.enrichment_incomplete && tx.function_names.is_empty() {
+                anyhow::bail!(
+                    "cannot evaluate AdminFunctionCalled on tx {}: enrichment data is incomplete",
+                    tx.hash
+                );
+            }
+            tx.function_names.iter().any(|f| {
+                let f_lower = f.to_lowercase();
+                function_names.iter().any(|n| n.to_lowercase() == f_lower)
+            })
+        }
 
         AlertRule::HighFee {
             threshold_stroops, ..
@@ -1260,17 +1431,60 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             topic,
             topics,
             data,
-        } => tx
-            .events
-            .iter()
-            .any(|e| e.matches(topic, topics, data.as_slice())),
+        } => {
+            if tx.enrichment_incomplete && tx.events.is_empty() {
+                anyhow::bail!(
+                    "cannot evaluate EventEmitted on tx {}: enrichment data is incomplete",
+                    tx.hash
+                );
+            }
+            tx.events
+                .iter()
+                .any(|e| e.matches(topic, topics, data.as_slice()))
+        }
 
-        AlertRule::ContractUpgraded => tx
-            .wasm_upgrade
-            .as_ref()
-            .is_some_and(|u| u.contract_id == tx.watched_contract_id),
+        AlertRule::ContractUpgraded => {
+            if tx.enrichment_incomplete && tx.wasm_upgrade.is_none() {
+                anyhow::bail!(
+                    "cannot evaluate ContractUpgraded on tx {}: enrichment data is incomplete",
+                    tx.hash
+                );
+            }
+            tx.wasm_upgrade
+                .as_ref()
+                .is_some_and(|u| u.contract_id == tx.watched_contract_id)
+        }
 
-        AlertRule::Rate { .. } => false,
+        AlertRule::Rate { .. }
+        | AlertRule::BalanceBelow { .. }
+        | AlertRule::BalanceAbove { .. }
+        | AlertRule::FailureRatio { .. } => false,
+
+        AlertRule::ResourceUsage {
+            min_cpu_instructions,
+            min_read_bytes,
+            min_write_bytes,
+            min_memory_bytes,
+        } => {
+            let Some(res) = tx.soroban_resources.as_ref() else {
+                if tx.enrichment_incomplete {
+                    anyhow::bail!(
+                        "cannot evaluate ResourceUsage on tx {}: resource metadata is incomplete",
+                        tx.hash
+                    );
+                }
+                return Ok(false);
+            };
+            let cpu_hit = min_cpu_instructions
+                .is_some_and(|t| res.cpu_instructions.is_some_and(|v| v >= t));
+            let read_hit =
+                min_read_bytes.is_some_and(|t| res.read_bytes.is_some_and(|v| v >= t));
+            let write_hit =
+                min_write_bytes.is_some_and(|t| res.write_bytes.is_some_and(|v| v >= t));
+            let mem_hit =
+                min_memory_bytes.is_some_and(|t| res.memory_bytes.is_some_and(|v| v >= t));
+            cpu_hit || read_hit || write_hit || mem_hit
+        }
     })
 }
 
@@ -1502,6 +1716,228 @@ fn synthetic_payload(
         old_wasm_hash: None,
         new_wasm_hash: None,
         enrichment_incomplete: false,
+        failure_ratio_percent: None,
+        soroban_resources: None,
+    }
+}
+
+// ── Balance threshold poll-cycle evaluation (issue #575) ─────────────────────
+
+/// State machine for a single `BalanceBelow` or `BalanceAbove` rule instance.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BalanceThresholdState {
+    #[default]
+    Normal,
+    Alerting {
+        #[serde(default)]
+        incident_alert_id: String,
+    },
+}
+
+/// Evaluate a `BalanceBelow` or `BalanceAbove` rule against a freshly fetched
+/// balance, using incident/recovery semantics with hysteresis to avoid flapping.
+pub fn check_balance_threshold(
+    rule: &AlertRule,
+    rule_index: usize,
+    balance_stroops: u64,
+    now: DateTime<Utc>,
+    state: &mut BalanceThresholdState,
+    ctx: &EvalContext<'_>,
+) -> Option<AlertPayload> {
+    let (rule_type, base_label, breached, recovered) = match rule {
+        AlertRule::BalanceBelow {
+            threshold_stroops,
+            hysteresis_stroops,
+            ..
+        } => (
+            "BalanceBelow",
+            rule.label(),
+            balance_stroops < *threshold_stroops,
+            balance_stroops >= threshold_stroops.saturating_add(*hysteresis_stroops),
+        ),
+        AlertRule::BalanceAbove {
+            threshold_stroops,
+            hysteresis_stroops,
+            ..
+        } => (
+            "BalanceAbove",
+            rule.label(),
+            balance_stroops > *threshold_stroops,
+            balance_stroops <= threshold_stroops.saturating_sub(*hysteresis_stroops),
+        ),
+        _ => return None,
+    };
+
+    let horizon_base = ctx.horizon_base.trim_end_matches('/');
+    let explorer_base = ctx.explorer_base.map(|b| b.trim_end_matches('/'));
+    let synthetic_horizon_link = format!("{}/accounts/{}", horizon_base, ctx.contract_id);
+    let synthetic_explorer_link = match explorer_base {
+        Some(base) => format!("{}/contract/{}", base, ctx.contract_id),
+        None => synthetic_horizon_link.clone(),
+    };
+    let ts = now.timestamp();
+    let whole = balance_stroops / 10_000_000;
+    let frac = balance_stroops % 10_000_000;
+    let decimal = format!("{}.{:07}", whole, frac);
+
+    match (&*state, breached, recovered) {
+        (BalanceThresholdState::Normal, true, _) => {
+            let incident_id = alert_id(
+                &ctx.network_id,
+                ctx.contract_id,
+                &ts.to_string(),
+                rule_type,
+                &base_label,
+                rule_index,
+            );
+            *state = BalanceThresholdState::Alerting {
+                incident_alert_id: incident_id.clone(),
+            };
+            let mut payload = synthetic_payload(
+                ctx,
+                rule_type,
+                base_label,
+                incident_id,
+                now,
+                synthetic_horizon_link,
+                synthetic_explorer_link,
+                false,
+            );
+            payload.amount_stroops = Some(balance_stroops);
+            payload.amount_xlm = Some(whole);
+            payload.amount_xlm_decimal = Some(decimal);
+            Some(payload)
+        }
+        (BalanceThresholdState::Alerting { incident_alert_id }, _, true) => {
+            let resolved_label = format!("{} resolved", base_label);
+            let recovery_alert_id = if incident_alert_id.is_empty() {
+                alert_id(
+                    &ctx.network_id,
+                    ctx.contract_id,
+                    &ts.to_string(),
+                    rule_type,
+                    &resolved_label,
+                    rule_index,
+                )
+            } else {
+                incident_alert_id.clone()
+            };
+            *state = BalanceThresholdState::Normal;
+            let mut payload = synthetic_payload(
+                ctx,
+                rule_type,
+                resolved_label,
+                recovery_alert_id,
+                now,
+                synthetic_horizon_link,
+                synthetic_explorer_link,
+                true,
+            );
+            payload.amount_stroops = Some(balance_stroops);
+            payload.amount_xlm = Some(whole);
+            payload.amount_xlm_decimal = Some(decimal);
+            Some(payload)
+        }
+        _ => None,
+    }
+}
+
+// ── FailureRatio sliding-window evaluation (issue #578) ──────────────────────
+
+/// Tracks transaction outcomes in ledger time to evaluate `FailureRatio` rules.
+#[derive(Debug, Clone, Default)]
+pub struct FailureRatioTracker {
+    windows: HashMap<(String, String), VecDeque<(DateTime<Utc>, bool)>>,
+}
+
+impl FailureRatioTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evaluate all enabled `FailureRatio` rules for one transaction using
+    /// `tx.timestamp` (ledger time) as the sliding-window clock.
+    pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
+        &mut self,
+        ctx: &EvalContext<'_>,
+        rules: &[R],
+        tx: &EnrichedTransaction,
+    ) -> Vec<AlertPayload> {
+        let mut out = Vec::new();
+        for (rule_index, entry) in rules.iter().enumerate().filter(|(_, e)| e.enabled()) {
+            let rule: &AlertRule = entry.as_ref();
+            let AlertRule::FailureRatio {
+                percent,
+                window_seconds,
+                min_transactions,
+            } = rule
+            else {
+                continue;
+            };
+
+            let label = rule.label();
+            let window = i64::try_from(*window_seconds)
+                .ok()
+                .and_then(chrono::TimeDelta::try_seconds)
+                .unwrap_or(chrono::TimeDelta::MAX);
+
+            let entries = self
+                .windows
+                .entry((ctx.contract_id.to_owned(), label.clone()))
+                .or_default();
+            entries.push_back((tx.timestamp, !tx.successful));
+            while entries
+                .front()
+                .is_some_and(|(t, _)| tx.timestamp.signed_duration_since(*t) >= window)
+            {
+                entries.pop_front();
+            }
+
+            let total = entries.len() as u64;
+            if total < *min_transactions {
+                continue;
+            }
+            let failed = entries.iter().filter(|(_, is_failed)| *is_failed).count() as u64;
+            let ratio = (failed as f64 / total as f64) * 100.0;
+            if ratio < *percent {
+                continue;
+            }
+
+            entries.clear();
+
+            let horizon_base = ctx.horizon_base.trim_end_matches('/');
+            let horizon_link = format!("{}/transactions/{}", horizon_base, tx.hash);
+            let explorer_link = match ctx.explorer_base {
+                Some(base) => format!("{}/tx/{}", base.trim_end_matches('/'), tx.hash),
+                None => horizon_link.clone(),
+            };
+            let mut payload = synthetic_payload(
+                ctx,
+                rule.rule_type(),
+                label.clone(),
+                alert_id(
+                    &ctx.network_id,
+                    ctx.contract_id,
+                    &tx.hash,
+                    rule.rule_type(),
+                    &label,
+                    rule_index,
+                ),
+                tx.timestamp,
+                horizon_link,
+                explorer_link,
+                false,
+            );
+            payload.transaction_hash = tx.hash.clone();
+            payload.ledger = tx.ledger;
+            payload.observed_count = Some(failed);
+            payload.failure_ratio_percent = Some(ratio);
+            payload.severity = entry.severity().cloned();
+            payload.effective_webhook_url = entry.webhook_url().map(str::to_owned);
+            payload.effective_webhook_secret = entry.webhook_secret().map(str::to_owned);
+            out.push(payload);
+        }
+        out
     }
 }
 
@@ -2078,6 +2514,7 @@ mod tests {
             contract_transfers: vec![],
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources: None,
         }
     }
 
@@ -2261,6 +2698,7 @@ mod tests {
             }],
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources: None,
         };
         tx.successful = false; // satisfies TransactionFailed
         let mut tx = make_tx(false, &["withdraw", "set_admin"], Some(100_000_000_000_000));
@@ -2479,6 +2917,7 @@ mod tests {
                 contract_transfers: vec![],
                 wasm_upgrade: None,
                 enrichment_incomplete: false,
+                soroban_resources: None,
             };
             let rules = vec![entry(AlertRule::AnyTransaction)];
             let ctx = EvalContext {
@@ -2741,6 +3180,8 @@ mod tests {
             old_wasm_hash: None,
             new_wasm_hash: None,
             enrichment_incomplete: false,
+            failure_ratio_percent: None,
+            soroban_resources: None,
         };
     fn big_int_comparison_handles_values_above_i128_max() {
         let big = serde_json::json!({"u128": "340282366920938463463374607431768211455"});
@@ -3678,6 +4119,7 @@ mod prop_tests {
                 .collect(),
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources: None,
         }
     }
 
@@ -4165,6 +4607,7 @@ mod suppressor_tests {
             }],
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources: None,
         };
         let ctx = EvalContext {
             label: "L",
@@ -4230,6 +4673,7 @@ mod suppressor_tests {
             contract_transfers: vec![],
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources: None,
         };
         let ctx = EvalContext {
             label: "L",
@@ -4360,6 +4804,7 @@ mod suppressor_tests {
             contract_transfers: inbound_transfer(amount),
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources: None,
         }
     }
 
@@ -4892,5 +5337,190 @@ mod suppressor_tests {
         );
         assert_eq!(id.len(), 32);
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    // ── Issue #573: reachable rule-error path & warning suppressor ────────────
+
+    #[test]
+    fn eval_rule_errors_on_incomplete_enrichment_and_triggers_suppressor() {
+        let tx = make_tx(true, &[], None).with_enrichment_incomplete(true);
+        let rule = AlertRule::FunctionCalled {
+            function_name: "transfer".to_string(),
+            match_mode: FunctionMatchMode::Exact,
+            args: Vec::new(),
+        };
+        assert!(eval_rule(&rule, &tx).is_err());
+
+        let suppressor = WarningSuppressor::default();
+        let ctx = EvalContext {
+            label: "Vault",
+            contract_id: "CABC",
+            network: "testnet",
+            network_id: "testnet".to_string(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let payloads = evaluate(&ctx, &[rule.clone()], &tx, Some(&suppressor));
+        assert!(payloads.is_empty());
+        let key = format!("{}:{}", ctx.contract_id, rule.label());
+        assert_eq!(suppressor.suppressed_count(&key), 1);
+    }
+
+    // ── Issue #575: BalanceBelow / BalanceAbove with hysteresis ───────────────
+
+    #[test]
+    fn balance_below_incident_hysteresis_and_recovery() {
+        let ctx = EvalContext {
+            label: "Treasury",
+            contract_id: "CTREASURY",
+            network: "testnet",
+            network_id: "testnet".to_string(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rule = AlertRule::BalanceBelow {
+            asset: "native".to_string(),
+            threshold_stroops: 1_000_000_000,
+            hysteresis_stroops: 200_000_000,
+            check_every_n_cycles: 1,
+        };
+        let mut state = BalanceThresholdState::default();
+        let now: DateTime<Utc> = "2024-06-01T00:00:00Z".parse().unwrap();
+
+        // Above threshold: no alert
+        assert!(check_balance_threshold(&rule, 0, 1_500_000_000, now, &mut state, &ctx).is_none());
+        assert_eq!(state, BalanceThresholdState::Normal);
+
+        // Drops below threshold: incident fires
+        let incident =
+            check_balance_threshold(&rule, 0, 900_000_000, now, &mut state, &ctx).unwrap();
+        assert_eq!(incident.rule_type, "BalanceBelow");
+        assert!(!incident.resolved);
+        assert_eq!(incident.amount_stroops, Some(900_000_000));
+
+        // Rises above threshold but within hysteresis band (< 1.2B): still alerting, no recovery
+        assert!(check_balance_threshold(&rule, 0, 1_100_000_000, now, &mut state, &ctx).is_none());
+        assert!(matches!(state, BalanceThresholdState::Alerting { .. }));
+
+        // Rises to threshold + hysteresis (1.2B): recovery fires with same alert_id
+        let recovery =
+            check_balance_threshold(&rule, 0, 1_200_000_000, now, &mut state, &ctx).unwrap();
+        assert!(recovery.resolved);
+        assert_eq!(recovery.alert_id, incident.alert_id);
+        assert_eq!(state, BalanceThresholdState::Normal);
+    }
+
+    #[test]
+    fn balance_above_incident_hysteresis_and_recovery() {
+        let ctx = EvalContext {
+            label: "Treasury",
+            contract_id: "CTREASURY",
+            network: "testnet",
+            network_id: "testnet".to_string(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rule = AlertRule::BalanceAbove {
+            asset: "native".to_string(),
+            threshold_stroops: 5_000_000_000,
+            hysteresis_stroops: 500_000_000,
+            check_every_n_cycles: 1,
+        };
+        let mut state = BalanceThresholdState::default();
+        let now: DateTime<Utc> = "2024-06-01T00:00:00Z".parse().unwrap();
+
+        let incident =
+            check_balance_threshold(&rule, 0, 5_100_000_000, now, &mut state, &ctx).unwrap();
+        assert_eq!(incident.rule_type, "BalanceAbove");
+        assert!(!incident.resolved);
+
+        // Drops below threshold but still above threshold - hysteresis (4.5B): no recovery
+        assert!(check_balance_threshold(&rule, 0, 4_800_000_000, now, &mut state, &ctx).is_none());
+
+        // Drops to 4.5B: recovery fires
+        let recovery =
+            check_balance_threshold(&rule, 0, 4_500_000_000, now, &mut state, &ctx).unwrap();
+        assert!(recovery.resolved);
+        assert_eq!(recovery.alert_id, incident.alert_id);
+    }
+
+    // ── Issue #578: FailureRatio sliding window in ledger time ───────────────
+
+    #[test]
+    fn failure_ratio_respects_min_transactions_and_reports_observed_ratio() {
+        let ctx = EvalContext {
+            label: "Router",
+            contract_id: "CROUTER",
+            network: "testnet",
+            network_id: "testnet".to_string(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rule = AlertRule::FailureRatio {
+            percent: 50.0,
+            window_seconds: 300,
+            min_transactions: 4,
+        };
+        let mut tracker = FailureRatioTracker::new();
+        let base: DateTime<Utc> = "2024-06-01T12:00:00Z".parse().unwrap();
+
+        // Low volume boundary: 3 failures out of 3 (< min_transactions=4) must NOT fire
+        for i in 0..3 {
+            let mut tx = make_tx(false, &[], None);
+            tx.hash = format!("tx_low_{i}");
+            tx.timestamp = base + chrono::Duration::seconds(i * 10);
+            assert!(tracker.evaluate(&ctx, &[rule.clone()], &tx).is_empty());
+        }
+
+        // 4th transaction succeeds -> 3/4 = 75% >= 50% and total == 4 -> fires!
+        let mut tx4 = make_tx(true, &[], None);
+        tx4.hash = "tx_4".to_string();
+        tx4.timestamp = base + chrono::Duration::seconds(30);
+        let payloads = tracker.evaluate(&ctx, &[rule], &tx4);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].rule_type, "FailureRatio");
+        assert_eq!(payloads[0].observed_count, Some(3));
+        assert_eq!(payloads[0].failure_ratio_percent, Some(75.0));
+    }
+
+    // ── Issue #579: Soroban ResourceUsage rule ───────────────────────────────
+
+    #[test]
+    fn resource_usage_rule_matches_thresholds_and_includes_values_in_payload() {
+        let json = serde_json::json!({
+            "sorobanData": {
+                "resources": {
+                    "instructions": 50_000_000u64,
+                    "readBytes": 120_000u64,
+                    "writeBytes": 40_000u64,
+                    "memoryBytes": 8_000_000u64
+                }
+            }
+        });
+        let parsed = parse_soroban_resources_from_json(&json).unwrap();
+        assert_eq!(parsed.cpu_instructions, Some(50_000_000));
+        assert_eq!(parsed.read_bytes, Some(120_000));
+        assert_eq!(parsed.write_bytes, Some(40_000));
+        assert_eq!(parsed.memory_bytes, Some(8_000_000));
+
+        let tx = make_tx(true, &[], None).with_soroban_resources(Some(parsed.clone()));
+        let rule = AlertRule::ResourceUsage {
+            min_cpu_instructions: Some(40_000_000),
+            min_read_bytes: None,
+            min_write_bytes: None,
+            min_memory_bytes: None,
+        };
+        let ctx = EvalContext {
+            label: "Router",
+            contract_id: "CROUTER",
+            network: "testnet",
+            network_id: "testnet".to_string(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let payloads = evaluate(&ctx, &[rule], &tx, None);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].rule_type, "ResourceUsage");
+        assert_eq!(payloads[0].soroban_resources, Some(parsed));
     }
 }

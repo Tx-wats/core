@@ -594,6 +594,65 @@ pub enum AlertRule {
         #[serde(default)]
         prefix: Option<String>,
     },
+    /// Fires once when the watched contract's balance for `asset` falls below
+    /// `threshold_stroops`, and again (with `resolved = true`) when it recovers
+    /// to or above `threshold_stroops + hysteresis_stroops` (issue #575).
+    #[serde(rename = "BalanceBelow", alias = "balance_below")]
+    BalanceBelow {
+        /// `"native"` (XLM) or a Soroban token contract ID (`C…`).
+        #[serde(default = "default_balance_asset")]
+        #[schemars(default)]
+        asset: String,
+        threshold_stroops: u64,
+        /// Hysteresis buffer in stroops to avoid flapping on recovery.
+        #[serde(default)]
+        hysteresis_stroops: u64,
+        /// Check the balance every N poll cycles (default 1 = every cycle).
+        #[serde(default = "default_check_every_n_cycles")]
+        #[schemars(default)]
+        check_every_n_cycles: u32,
+    },
+    /// Fires once when the watched contract's balance for `asset` rises above
+    /// `threshold_stroops`, and again (with `resolved = true`) when it falls
+    /// to or below `threshold_stroops - hysteresis_stroops` (issue #575).
+    #[serde(rename = "BalanceAbove", alias = "balance_above")]
+    BalanceAbove {
+        /// `"native"` (XLM) or a Soroban token contract ID (`C…`).
+        #[serde(default = "default_balance_asset")]
+        #[schemars(default)]
+        asset: String,
+        threshold_stroops: u64,
+        /// Hysteresis buffer in stroops to avoid flapping on recovery.
+        #[serde(default)]
+        hysteresis_stroops: u64,
+        /// Check the balance every N poll cycles (default 1 = every cycle).
+        #[serde(default = "default_check_every_n_cycles")]
+        #[schemars(default)]
+        check_every_n_cycles: u32,
+    },
+    /// Fires when the percentage of failed transactions in a sliding
+    /// `window_seconds` ledger-time window reaches or exceeds `percent`,
+    /// provided at least `min_transactions` total transactions occurred
+    /// (issue #578).
+    #[serde(rename = "FailureRatio", alias = "failure_ratio")]
+    FailureRatio {
+        percent: f64,
+        window_seconds: u64,
+        min_transactions: u64,
+    },
+    /// Fires when a Soroban transaction's resource usage meets or exceeds any
+    /// configured threshold (issue #579).
+    #[serde(rename = "ResourceUsage", alias = "resource_usage")]
+    ResourceUsage {
+        #[serde(default)]
+        min_cpu_instructions: Option<u64>,
+        #[serde(default)]
+        min_read_bytes: Option<u64>,
+        #[serde(default)]
+        min_write_bytes: Option<u64>,
+        #[serde(default)]
+        min_memory_bytes: Option<u64>,
+    },
 }
 
 /// A rule entry with optional per-rule overrides.
@@ -704,6 +763,43 @@ enum AlertRuleRepr {
         equals: Option<String>,
         #[serde(default)]
         prefix: Option<String>,
+    },
+    #[serde(rename = "BalanceBelow", alias = "balance_below")]
+    BalanceBelow {
+        #[serde(default = "default_balance_asset")]
+        asset: String,
+        threshold_stroops: u64,
+        #[serde(default)]
+        hysteresis_stroops: u64,
+        #[serde(default = "default_check_every_n_cycles")]
+        check_every_n_cycles: u32,
+    },
+    #[serde(rename = "BalanceAbove", alias = "balance_above")]
+    BalanceAbove {
+        #[serde(default = "default_balance_asset")]
+        asset: String,
+        threshold_stroops: u64,
+        #[serde(default)]
+        hysteresis_stroops: u64,
+        #[serde(default = "default_check_every_n_cycles")]
+        check_every_n_cycles: u32,
+    },
+    #[serde(rename = "FailureRatio", alias = "failure_ratio")]
+    FailureRatio {
+        percent: f64,
+        window_seconds: u64,
+        min_transactions: u64,
+    },
+    #[serde(rename = "ResourceUsage", alias = "resource_usage")]
+    ResourceUsage {
+        #[serde(default)]
+        min_cpu_instructions: Option<u64>,
+        #[serde(default)]
+        min_read_bytes: Option<u64>,
+        #[serde(default)]
+        min_write_bytes: Option<u64>,
+        #[serde(default)]
+        min_memory_bytes: Option<u64>,
     },
 }
 
@@ -819,6 +915,48 @@ impl<'de> Deserialize<'de> for AlertRule {
                 memo_type,
                 equals,
                 prefix,
+            },
+            AlertRuleRepr::BalanceBelow {
+                asset,
+                threshold_stroops,
+                hysteresis_stroops,
+                check_every_n_cycles,
+            } => AlertRule::BalanceBelow {
+                asset,
+                threshold_stroops,
+                hysteresis_stroops,
+                check_every_n_cycles,
+            },
+            AlertRuleRepr::BalanceAbove {
+                asset,
+                threshold_stroops,
+                hysteresis_stroops,
+                check_every_n_cycles,
+            } => AlertRule::BalanceAbove {
+                asset,
+                threshold_stroops,
+                hysteresis_stroops,
+                check_every_n_cycles,
+            },
+            AlertRuleRepr::FailureRatio {
+                percent,
+                window_seconds,
+                min_transactions,
+            } => AlertRule::FailureRatio {
+                percent,
+                window_seconds,
+                min_transactions,
+            },
+            AlertRuleRepr::ResourceUsage {
+                min_cpu_instructions,
+                min_read_bytes,
+                min_write_bytes,
+                min_memory_bytes,
+            } => AlertRule::ResourceUsage {
+                min_cpu_instructions,
+                min_read_bytes,
+                min_write_bytes,
+                min_memory_bytes,
             },
         })
     }
@@ -1200,6 +1338,78 @@ impl AlertRule {
                     }
                 }
             }
+            AlertRule::BalanceBelow {
+                asset,
+                check_every_n_cycles,
+                ..
+            }
+            | AlertRule::BalanceAbove {
+                asset,
+                check_every_n_cycles,
+                ..
+            } => {
+                if asset.trim().is_empty() {
+                    bail!(
+                        "contract '{}': Balance threshold asset must not be empty",
+                        contract_label
+                    );
+                }
+                if *check_every_n_cycles == 0 {
+                    bail!(
+                        "contract '{}': Balance threshold check_every_n_cycles must be >= 1",
+                        contract_label
+                    );
+                }
+            }
+            AlertRule::FailureRatio {
+                percent,
+                window_seconds,
+                min_transactions,
+            } => {
+                if !percent.is_finite() || *percent <= 0.0 || *percent > 100.0 {
+                    bail!(
+                        "contract '{}': FailureRatio percent must be in (0, 100]",
+                        contract_label
+                    );
+                }
+                if *window_seconds == 0 {
+                    bail!(
+                        "contract '{}': FailureRatio window_seconds must be > 0",
+                        contract_label
+                    );
+                }
+                if *window_seconds > MAX_RATE_WINDOW_SECONDS {
+                    bail!(
+                        "contract '{}': FailureRatio window_seconds must be <= {}",
+                        contract_label,
+                        MAX_RATE_WINDOW_SECONDS
+                    );
+                }
+                if *min_transactions == 0 {
+                    bail!(
+                        "contract '{}': FailureRatio min_transactions must be >= 1",
+                        contract_label
+                    );
+                }
+            }
+            AlertRule::ResourceUsage {
+                min_cpu_instructions,
+                min_read_bytes,
+                min_write_bytes,
+                min_memory_bytes,
+            } => {
+                if min_cpu_instructions.is_none()
+                    && min_read_bytes.is_none()
+                    && min_write_bytes.is_none()
+                    && min_memory_bytes.is_none()
+                {
+                    bail!(
+                        "contract '{}': ResourceUsage requires at least one threshold \
+                         (min_cpu_instructions, min_read_bytes, min_write_bytes, or min_memory_bytes)",
+                        contract_label
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -1357,6 +1567,45 @@ impl AlertRule {
                     format!("Memo({})", kind)
                 }
             }
+            AlertRule::BalanceBelow {
+                asset,
+                threshold_stroops,
+                ..
+            } => format!("BalanceBelow({}<{})", asset, threshold_stroops),
+            AlertRule::BalanceAbove {
+                asset,
+                threshold_stroops,
+                ..
+            } => format!("BalanceAbove({}>{})", asset, threshold_stroops),
+            AlertRule::FailureRatio {
+                percent,
+                window_seconds,
+                min_transactions,
+            } => format!(
+                "FailureRatio(>={}%/{}s,min={})",
+                percent, window_seconds, min_transactions
+            ),
+            AlertRule::ResourceUsage {
+                min_cpu_instructions,
+                min_read_bytes,
+                min_write_bytes,
+                min_memory_bytes,
+            } => {
+                let mut parts = Vec::new();
+                if let Some(v) = min_cpu_instructions {
+                    parts.push(format!("cpu>={}", v));
+                }
+                if let Some(v) = min_read_bytes {
+                    parts.push(format!("read>={}", v));
+                }
+                if let Some(v) = min_write_bytes {
+                    parts.push(format!("write>={}", v));
+                }
+                if let Some(v) = min_memory_bytes {
+                    parts.push(format!("mem>={}", v));
+                }
+                format!("ResourceUsage({})", parts.join(","))
+            }
         }
     }
 
@@ -1379,12 +1628,24 @@ impl AlertRule {
             AlertRule::ContractUpgraded => "ContractUpgraded",
             AlertRule::Rate { .. } => "Rate",
             AlertRule::Memo { .. } => "Memo",
+            AlertRule::BalanceBelow { .. } => "BalanceBelow",
+            AlertRule::BalanceAbove { .. } => "BalanceAbove",
+            AlertRule::FailureRatio { .. } => "FailureRatio",
+            AlertRule::ResourceUsage { .. } => "ResourceUsage",
         }
     }
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_balance_asset() -> String {
+    "native".to_string()
+}
+
+fn default_check_every_n_cycles() -> u32 {
+    1
 }
 
 impl RuleEntry {

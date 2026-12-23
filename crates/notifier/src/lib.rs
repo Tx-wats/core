@@ -1265,6 +1265,8 @@ mod tests {
             old_wasm_hash: None,
             new_wasm_hash: None,
             enrichment_incomplete: false,
+            failure_ratio_percent: None,
+            soroban_resources: None,
         }
     }
 
