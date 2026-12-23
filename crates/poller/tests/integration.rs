@@ -2796,3 +2796,75 @@ async fn no_activity_incident_survives_a_crash() {
 
     let _ = std::fs::remove_file(&state_file);
 }
+
+/// Issue #556: a `NoActivity` rule with `enabled = false` must not fire.
+/// Without the fix, the incident fires on the first poll cycle (because
+/// `last_seen = None` means "no transactions ever seen" = infinite quiet,
+/// well above any threshold).
+#[tokio::test]
+async fn disabled_no_activity_rule_does_not_fire() {
+    use txwatch_config::RuleConfig;
+
+    let horizon = MockServer::start().await;
+    let receiver = MockServer::start().await;
+
+    // Horizon always returns an empty page — the contract is quiet.
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    // No webhook should ever arrive.
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&receiver)
+        .await;
+
+    let mut contract = helpers::contract(&format!("{}/hook", receiver.uri()), vec![]);
+    contract.rules = vec![RuleConfig {
+        enabled: false,
+        rule: AlertRule::NoActivity { minutes: 1 },
+        webhook_url: None,
+        webhook_secret: None,
+        severity: None,
+        cooldown_seconds: None,
+        cooldown_summary: false,
+    }];
+    contract.horizon_base_url_override = Some(horizon.uri());
+
+    let cfg = AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![contract],
+        cursor_file: None,
+        state_file: None,
+        http_pool_max_idle_per_host: 10,
+        http_tcp_keepalive_secs: 30,
+        http_connection_verbose: None,
+        max_contracts: None,
+        max_pages_per_cycle: None,
+        readiness_policy: Default::default(),
+        ..Default::default()
+    };
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let handle = tokio::spawn(txwatch_poller::run_with_shutdown(cfg, false, shutdown_rx));
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), handle)
+        .await
+        .expect("poller must stop cleanly")
+        .unwrap()
+        .unwrap();
+
+    let webhooks = receiver.received_requests().await.unwrap();
+    assert!(
+        webhooks.is_empty(),
+        "disabled NoActivity rule must not fire, got {} webhook(s)",
+        webhooks.len()
+    );
+}
