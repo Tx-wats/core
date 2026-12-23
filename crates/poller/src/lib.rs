@@ -978,6 +978,10 @@ pub async fn run_once_with_concurrency(
 ) -> Result<CycleReport> {
     let client = build_poll_client(&cfg)?;
     let _state_lock = acquire_state_lock(cfg.state_path())?;
+    // Issue #281 / #547: load cursors, cooldowns and NoActivity states via
+    // `load_start_state` so `watch --once` migrates legacy cursor keys just
+    // like `run_with_reload`.
+    let loaded = load_start_state(&cfg);
     let loaded = load_state(&cfg);
     let mut cursors = loaded.cursors;
     let max_pages = cfg.effective_max_pages_per_cycle();
