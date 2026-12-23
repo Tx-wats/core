@@ -15,9 +15,14 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use futures::future::BoxFuture;
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, span, warn, Level};
 use txwatch_config::{WebhookDestination, WebhookHeaders};
@@ -28,6 +33,170 @@ pub mod kyc_auth;
 pub use kyc_auth::verify_kyc_webhook;
 
 const MAX_ATTEMPTS: u32 = 3;
+static DESTINATION_RATE_LIMITS: std::sync::OnceLock<Mutex<HashMap<String, std::time::Instant>>> =
+    std::sync::OnceLock::new();
+
+async fn throttle_destination(destination: &WebhookDestination) {
+    let Some(rate) = destination.max_per_second.filter(|rate| *rate > 0) else { return };
+    let interval = Duration::from_secs_f64(1.0 / rate as f64);
+    let limits = DESTINATION_RATE_LIMITS.get_or_init(|| Mutex::new(HashMap::new()));
+    let wait = {
+        let mut guard = limits.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = std::time::Instant::now();
+        let next = guard.get(&destination.url).copied().unwrap_or(now);
+        let wait = next.saturating_duration_since(now);
+        guard.insert(destination.url.clone(), next.max(now) + interval);
+        wait
+    };
+    if !wait.is_zero() { tokio::time::sleep(wait).await; }
+}
+
+const ALERT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Clone)]
+struct AlertLog {
+    path: PathBuf,
+    lock: Arc<Mutex<()>>,
+}
+
+#[derive(Serialize)]
+struct AlertLogEntry<'a> {
+    #[serde(flatten)]
+    payload: &'a AlertPayload,
+    destination_index: usize,
+    format: &'a str,
+    delivered: bool,
+    error: Option<String>,
+}
+
+impl AlertLog {
+    fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into(), lock: Arc::new(Mutex::new(())) }
+    }
+
+    fn append(&self, payload: &AlertPayload, destination_index: usize, format: &str, result: &Result<DeliveryResult>) {
+        let Ok(_guard) = self.lock.lock() else { return };
+        let entry = AlertLogEntry {
+            payload,
+            destination_index,
+            format,
+            delivered: result.is_ok(),
+            error: result.as_ref().err().map(|error| {
+                let rendered = error.to_string();
+                payload
+                    .effective_webhook_secret
+                    .as_deref()
+                    .filter(|secret| !secret.is_empty())
+                    .map_or(rendered.clone(), |secret| rendered.replace(secret, "[REDACTED]"))
+            }),
+        };
+        let Ok(mut line) = serde_json::to_vec(&entry) else { return };
+        line.push(b'\n');
+        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if size.saturating_add(line.len() as u64) > ALERT_LOG_MAX_BYTES {
+            let rotated = self.path.with_extension("jsonl.1");
+            let _ = std::fs::rename(&self.path, rotated);
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
+            let _ = file.write_all(&line);
+        }
+    }
+}
+
+static ALERT_LOG: OnceLock<Mutex<Option<AlertLog>>> = OnceLock::new();
+
+/// Configure the local JSON-lines alert log. The file is opened per record so
+/// rotation and SIGHUP/reload naturally reopen it without retaining stale file
+/// descriptors.
+pub fn configure_alert_log(path: Option<&str>) {
+    let slot = ALERT_LOG.get_or_init(|| Mutex::new(None));
+    if let Ok(mut current) = slot.lock() {
+        *current = path.filter(|p| !p.trim().is_empty()).map(AlertLog::new);
+    }
+}
+
+pub fn record_alert_delivery(
+    payload: &AlertPayload,
+    destination_index: usize,
+    format: &str,
+    result: &Result<DeliveryResult>,
+) {
+    let Some(slot) = ALERT_LOG.get() else { return };
+    let Ok(current) = slot.lock() else { return };
+    if let Some(log) = current.as_ref() {
+        log.append(payload, destination_index, format, result);
+    }
+}
+
+const DEFAULT_CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
+const DEFAULT_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Default)]
+struct CircuitState {
+    consecutive_failures: u32,
+    opened_until: Option<Instant>,
+    skipped: u64,
+}
+
+static CIRCUITS: OnceLock<Mutex<HashMap<String, CircuitState>>> = OnceLock::new();
+
+fn circuit_threshold() -> u32 {
+    std::env::var("TXWATCH_CIRCUIT_FAILURE_THRESHOLD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_CIRCUIT_FAILURE_THRESHOLD)
+}
+
+fn circuit_cooldown() -> Duration {
+    std::env::var("TXWATCH_CIRCUIT_COOLDOWN_SECONDS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .filter(|v| !v.is_zero())
+        .unwrap_or(DEFAULT_CIRCUIT_COOLDOWN)
+}
+
+fn circuit_open(url: &str) -> bool {
+    let circuits = CIRCUITS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut circuits) = circuits.lock() else { return false };
+    let state = circuits.entry(url.to_owned()).or_default();
+    if let Some(until) = state.opened_until {
+        if until > Instant::now() {
+            state.skipped += 1;
+            return true;
+        }
+        // Probe once after the cooldown. A successful probe closes the
+        // circuit; a failed one re-opens it through circuit_failure.
+        state.opened_until = None;
+    }
+    false
+}
+
+fn circuit_success(url: &str) {
+    if let Some(circuits) = CIRCUITS.get() {
+        if let Ok(mut circuits) = circuits.lock() {
+            if let Some(state) = circuits.get_mut(url) {
+                state.consecutive_failures = 0;
+                state.opened_until = None;
+            }
+        }
+    }
+}
+
+fn circuit_failure(url: &str) {
+    let circuits = CIRCUITS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut circuits) = circuits.lock() else { return };
+    let state = circuits.entry(url.to_owned()).or_default();
+    state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+    if state.consecutive_failures >= circuit_threshold() {
+        state.opened_until = Some(Instant::now() + circuit_cooldown());
+        warn!(url, skipped = state.skipped, "destination circuit opened");
+    }
+}
 
 /// Default `Content-Type` for webhook bodies.
 pub const DEFAULT_CONTENT_TYPE: &str = "application/json";
@@ -39,6 +208,68 @@ pub struct DeliveryResult {
     pub attempts: u32,
     /// HTTP status code of the successful response.
     pub final_status: u16,
+}
+
+/// A durable alert destination. Webhooks implement the same contract as
+/// queue-backed sinks, allowing callers to select delivery without changing
+/// alert production.
+pub trait Sink: Send + Sync {
+    fn send<'a>(&'a self, payload: &'a AlertPayload) -> BoxFuture<'a, Result<DeliveryResult>>;
+}
+
+/// Sink adapter around the existing HTTP webhook delivery path.
+#[derive(Clone)]
+pub struct WebhookSink {
+    client: Client,
+    destination: WebhookDestination,
+}
+
+impl WebhookSink {
+    pub fn new(client: Client, destination: WebhookDestination) -> Self {
+        Self { client, destination }
+    }
+}
+
+impl Sink for WebhookSink {
+    fn send<'a>(&'a self, payload: &'a AlertPayload) -> BoxFuture<'a, Result<DeliveryResult>> {
+        Box::pin(send_to_destination_simple(&self.client, &self.destination, payload))
+    }
+}
+
+/// NATS JetStream sink using the server's HTTP gateway. `Nats-Msg-Id` is set
+/// to `alert_id`, allowing JetStream's duplicate window to deduplicate retries.
+#[cfg(feature = "nats")]
+#[derive(Clone)]
+pub struct NatsJetStreamSink {
+    client: Client,
+    publish_url: String,
+}
+
+#[cfg(feature = "nats")]
+impl NatsJetStreamSink {
+    pub fn new(client: Client, publish_url: impl Into<String>) -> Self {
+        Self { client, publish_url: publish_url.into() }
+    }
+}
+
+#[cfg(feature = "nats")]
+impl Sink for NatsJetStreamSink {
+    fn send<'a>(&'a self, payload: &'a AlertPayload) -> BoxFuture<'a, Result<DeliveryResult>> {
+        Box::pin(async move {
+            let response = self.client
+                .post(&self.publish_url)
+                .header("Nats-Msg-Id", &payload.alert_id)
+                .json(payload)
+                .send()
+                .await
+                .map_err(|e| anyhow!("NATS publish failed: {}", e))?;
+            let status = response.status().as_u16();
+            if !response.status().is_success() {
+                return Err(anyhow!("NATS publish failed with HTTP status {}", status));
+            }
+            Ok(DeliveryResult { attempts: 1, final_status: status })
+        })
+    }
 }
 
 /// Build a shared HTTP client with sensible defaults.
@@ -131,6 +362,14 @@ fn destination_client_with_reader(
         return Ok(client.clone());
     }
     let mut builder = Client::builder().timeout(Duration::from_secs(15));
+    if let Some(proxy) = &destination.proxy {
+        let mut configured = reqwest::Proxy::all(proxy)
+            .map_err(|e| anyhow!("invalid destination proxy: {}", e))?;
+        if let Some(no_proxy) = &destination.no_proxy {
+            configured = configured.no_proxy(no_proxy);
+        }
+        builder = builder.proxy(configured);
+    }
     if let (Some(cert), Some(key)) = (&destination.client_cert, &destination.client_key) {
         let mut pem = read(cert)?;
         pem.push(b'\n');
@@ -294,6 +533,7 @@ pub async fn send_to_destination_with_client_named(
     payload: &AlertPayload,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
+    throttle_destination(destination).await;
     let destination_label = destination_metric_label(destination, name);
     let span = span!(
         Level::INFO,
@@ -379,6 +619,10 @@ pub async fn send_to_destination_cached_named(
         destination.content_type.as_deref(),
         Some(cache),
     )?;
+    let mut headers = destination.headers.clone();
+    if let Some(key) = &destination.api_key {
+        headers.0.insert("Authorization".to_owned(), format!("GenieKey {}", key));
+    }
     let client = destination_client(client, destination)?;
     deliver(
         &client,
@@ -386,7 +630,7 @@ pub async fn send_to_destination_cached_named(
         rendered.body,
         &rendered.content_type,
         destination.secret.as_deref(),
-        &destination.headers,
+        &headers,
         payload,
         shutdown,
     )
@@ -630,11 +874,19 @@ pub async fn deliver_payload(
     let mut shutdown = Some(shutdown);
     let mut first_err: Option<anyhow::Error> = None;
     for destination in accepted {
+        if circuit_open(&destination.url) {
+            warn!(
+                url = %destination.url,
+                "destination circuit open; skipping alert"
+            );
+            continue;
+        }
         let rx = match shutdown.take() {
             Some(rx) => rx,
             None => oneshot::channel().1,
         };
         if let Err(e) = send_to_destination(client, destination, payload, rx).await {
+            circuit_failure(&destination.url);
             warn!(
                 contract = %payload.label,
                 rule     = %payload.rule_triggered,
@@ -645,6 +897,8 @@ pub async fn deliver_payload(
             if first_err.is_none() {
                 first_err = Some(e);
             }
+        } else {
+            circuit_success(&destination.url);
         }
     }
     match first_err {

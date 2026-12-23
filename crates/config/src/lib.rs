@@ -1582,8 +1582,16 @@ pub enum WebhookFormat {
     Pagerduty,
     /// Microsoft Teams Incoming Webhook / Workflows message with an Adaptive Card.
     Teams,
+    /// Opsgenie Alert API v2.
+    Opsgenie,
     /// User-defined body rendered from `template` or `template_file`.
     Template,
+    /// Email envelope rendered as plain text and HTML.
+    Email,
+    /// Prometheus Alertmanager `/api/v2/alerts` payload.
+    Alertmanager,
+    /// CloudEvents 1.0 JSON envelope.
+    Cloudevents,
 }
 
 impl WebhookFormat {
@@ -1594,7 +1602,11 @@ impl WebhookFormat {
             WebhookFormat::Discord => "discord",
             WebhookFormat::Pagerduty => "pagerduty",
             WebhookFormat::Teams => "teams",
+            WebhookFormat::Opsgenie => "opsgenie",
             WebhookFormat::Template => "template",
+            WebhookFormat::Email => "email",
+            WebhookFormat::Alertmanager => "alertmanager",
+            WebhookFormat::Cloudevents => "cloudevents",
         }
     }
 
@@ -1606,7 +1618,11 @@ impl WebhookFormat {
         WebhookFormat::Discord,
         WebhookFormat::Pagerduty,
         WebhookFormat::Teams,
+        WebhookFormat::Opsgenie,
         WebhookFormat::Template,
+        WebhookFormat::Email,
+        WebhookFormat::Alertmanager,
+        WebhookFormat::Cloudevents,
     ];
 
     /// `txwatch, slack, discord, pagerduty, teams, template` — the accepted
@@ -1736,7 +1752,8 @@ fn is_header_value(value: &str) -> bool {
 #[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WebhookDestination {
-    /// http(s) URL the alert is POSTed to.
+    /// http(s) URL the alert is POSTed to. Email destinations may leave this
+    /// empty and provide `smtp_host` instead.
     pub url: String,
     /// Optional secret: sent as `X-TxWatch-Secret` and used for the
     /// `X-TxWatch-Signature` HMAC. Supports `${ENV_VAR}` interpolation.
@@ -1745,6 +1762,18 @@ pub struct WebhookDestination {
     /// Body shape: `txwatch` (default), `slack`, `discord`, `pagerduty` or `template`.
     #[serde(default)]
     pub format: WebhookFormat,
+    /// Maximum delivery rate for this destination, in requests per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_second: Option<u32>,
+    /// Explicit HTTP proxy for this destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Comma-separated hosts that bypass `proxy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proxy: Option<String>,
+    /// Optional body compression. Currently supported: `gzip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression: Option<String>,
     /// Extra HTTP headers. Values support `${ENV_VAR}` interpolation.
     #[serde(default, skip_serializing_if = "WebhookHeaders::is_empty")]
     pub headers: WebhookHeaders,
@@ -1752,6 +1781,9 @@ pub struct WebhookDestination {
     /// Supports `${ENV_VAR}` interpolation.
     #[serde(default)]
     pub routing_key: Option<String>,
+    /// Opsgenie integration API key. Supports `${ENV_VAR}` interpolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
     /// Body template for `format = "template"` (minijinja syntax; values are
     /// JSON-escaped). Mutually exclusive with `template_file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1784,6 +1816,27 @@ pub struct WebhookDestination {
     /// Empty (default) delivers every rule type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_types: Vec<String>,
+    /// SMTP server and optional credentials used by email integrations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_password_file: Option<String>,
+    #[serde(default)]
+    pub smtp_tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_subject: Option<String>,
+    #[serde(default)]
+    pub email_digest: bool,
 }
 
 /// Reads and parses a PEM file, returning a short description of the problem
@@ -1842,6 +1895,16 @@ impl fmt::Debug for WebhookDestination {
             .field("ca_cert", &self.ca_cert)
             .field("min_severity", &self.min_severity)
             .field("rule_types", &self.rule_types)
+            .field("smtp_host", &self.smtp_host)
+            .field("smtp_port", &self.smtp_port)
+            .field("smtp_username", &self.smtp_username.as_ref().map(|_| REDACTED))
+            .field("smtp_password", &self.smtp_password.as_ref().map(|_| REDACTED))
+            .field("smtp_password_file", &self.smtp_password_file)
+            .field("smtp_tls", &self.smtp_tls)
+            .field("email_to", &self.email_to)
+            .field("email_from", &self.email_from)
+            .field("email_subject", &self.email_subject)
+            .field("email_digest", &self.email_digest)
             .finish()
     }
 }
@@ -1891,8 +1954,13 @@ impl WebhookDestination {
     /// secrets never appear in the messages.
     fn problems(&self, field: &dyn Fn(&str) -> String) -> Vec<String> {
         let mut problems = Vec::new();
-        if let Some(problem) = check_http_url(&self.url) {
+        if self.format != WebhookFormat::Email {
+            if let Some(problem) = check_http_url(&self.url) {
             problems.push(format!("{} {}", field("url"), problem));
+            }
+        } else if self.smtp_host.as_deref().is_none_or(str::is_empty) {
+            problems.push(format!("{} is required when format is \"email\"", field("smtp_host")));
+        }
         }
         for (name, value) in self.headers.iter() {
             if !is_header_name(name) {
@@ -1946,6 +2014,12 @@ impl WebhookDestination {
                 "{} is only used when format is \"pagerduty\"",
                 field("routing_key")
             )),
+            _ => {}
+        }
+        let has_api_key = self.api_key.as_deref().is_some_and(|k| !k.trim().is_empty());
+        match (self.format, has_api_key) {
+            (WebhookFormat::Opsgenie, false) => problems.push(format!("{} is required when format is \"opsgenie\"", field("api_key"))),
+            (format, true) if format != WebhookFormat::Opsgenie => problems.push(format!("{} is only used when format is \"opsgenie\"", field("api_key"))),
             _ => {}
         }
         match (self.format, &self.template) {
@@ -2020,6 +2094,14 @@ impl WebhookDestination {
                 "{} may not contain empty entries",
                 field("rule_types")
             ));
+        }
+        if self.max_per_second == Some(0) {
+            problems.push(format!("{} must be greater than zero", field("max_per_second")));
+        }
+        if let Some(compression) = &self.compression {
+            if !compression.eq_ignore_ascii_case("gzip") {
+                problems.push(format!("{} must be \"gzip\" when set", field("compression")));
+            }
         }
         problems
     }
@@ -2570,6 +2652,10 @@ pub struct AppConfig {
     /// against the directory of the config file.
     #[serde(default)]
     pub cursor_file: Option<String>,
+    /// Optional JSON Lines file receiving one record for each alert delivery.
+    /// Relative paths resolve against the directory of the config file.
+    #[serde(default)]
+    pub alert_log: Option<String>,
     /// Maximum number of idle connections per host in the HTTP connection pool.
     /// Lower values reduce memory usage; higher values improve throughput for many contracts.
     /// Must be 1–100. Default: 10.
@@ -2585,6 +2671,12 @@ pub struct AppConfig {
     /// Default: false.
     #[serde(default)]
     pub http_connection_verbose: Option<bool>,
+    /// Explicit proxy for Horizon and RPC requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Comma-separated hosts that bypass `proxy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_proxy: Option<String>,
     /// Maximum number of `[[contracts]]` entries (1–10000). Default: 100.
     /// Raise it only when the Horizon instance (typically your own) can take
     /// the extra polling load.
@@ -2657,9 +2749,12 @@ impl Default for AppConfig {
             poll_jitter_percent: default_poll_jitter_percent(),
             contracts: Vec::new(),
             cursor_file: None,
+            alert_log: None,
             http_pool_max_idle_per_host: DEFAULT_HTTP_POOL_MAX_IDLE_PER_HOST,
             http_tcp_keepalive_secs: DEFAULT_HTTP_TCP_KEEPALIVE_SECS,
             http_connection_verbose: None,
+            proxy: None,
+            no_proxy: None,
             max_contracts: None,
             max_pages_per_cycle: None,
             concurrency: None,
@@ -3092,6 +3187,10 @@ impl AppConfig {
                 );
             }
         }
+        if let Some(alert_log) = &mut self.alert_log {
+            resolve_field(alert_log, "alert_log")?;
+            resolve_relative_path(&root_dir, alert_log);
+        }
         for (i, contract) in self.contracts.iter_mut().enumerate() {
             let field = |name: &str| format!("contracts[{}].{}", i, name);
             // Issue #407: file paths resolve relative to the directory of the
@@ -3133,11 +3232,31 @@ impl AppConfig {
                     ("client_key", &mut destination.client_key),
                     ("ca_cert", &mut destination.ca_cert),
                     ("template_file", &mut destination.template_file),
+                    ("smtp_host", &mut destination.smtp_host),
+                    ("smtp_username", &mut destination.smtp_username),
+                    ("email_to", &mut destination.email_to),
+                    ("email_from", &mut destination.email_from),
+                    ("email_subject", &mut destination.email_subject),
                 ] {
                     if let Some(value) = value {
                         resolve_field(value, &field(name))?;
                         resolve_relative_path(base_dir, value);
                     }
+                }
+                if let Some(password) = &mut destination.smtp_password {
+                    resolve_field(password, &field("smtp_password"))?;
+                }
+                if let Some(path) = &mut destination.smtp_password_file {
+                    resolve_field(path, &field("smtp_password_file"))?;
+                    resolve_relative_path(base_dir, path);
+                    if destination.smtp_password.is_some() {
+                        bail!(
+                            "{} and {} are mutually exclusive",
+                            field("smtp_password"),
+                            field("smtp_password_file")
+                        );
+                    }
+                    destination.smtp_password = Some(read_secret_file(path, &field("smtp_password_file"))?);
                 }
                 if let Some(path) = &destination.template_file {
                     if destination.template.is_some() {

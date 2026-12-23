@@ -317,6 +317,23 @@ fn test_webhook_format_help_lists_teams_and_template() {
 }
 
 #[test]
+fn test_webhook_network_help_hides_internal_mainnet_alias() {
+    let output = txwatch_bin()
+        .args(["test-webhook", "--help"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert!(output.status.success(), "expected --help to succeed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("mainnet"), "expected mainnet in help: {stdout}");
+    assert!(stdout.contains("public"), "expected public alias in help: {stdout}");
+    assert!(
+        !stdout.contains("mainnet-alias"),
+        "internal alias leaked into help: {stdout}"
+    );
+}
+
+#[test]
 fn test_webhook_contract_miss_lists_configured_labels() {
     let dir = env::temp_dir();
     let cfg_path = dir.join("txwatch_test_webhook_contract_miss.toml");
