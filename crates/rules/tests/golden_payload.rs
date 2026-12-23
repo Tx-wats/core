@@ -71,6 +71,7 @@ fn golden_payload() -> AlertPayload {
         contributing_transactions: vec![],
         test: false,
         enrichment_incomplete: false,
+        ..AlertPayload::default()
     }
 }
 

@@ -862,16 +862,11 @@ async fn no_activity_flapping_respects_cooldown_on_incidents_only() {
         vec![],
     );
     contract.rules = vec![RuleConfig {
-        enabled: true,
-        rule: AlertRule::NoActivity {
+        cooldown_seconds: Some(300),
+        ..RuleConfig::from(AlertRule::NoActivity {
             threshold_minutes: 0,
             ..Default::default()
-        },
-        webhook_url: None,
-        webhook_secret: None,
-        severity: None,
-        cooldown_seconds: Some(300),
-        cooldown_summary: false,
+        })
     }];
     contract.horizon_base_url_override = Some(horizon.uri());
 
@@ -2826,12 +2821,7 @@ async fn disabled_no_activity_rule_does_not_fire() {
     let mut contract = helpers::contract(&format!("{}/hook", receiver.uri()), vec![]);
     contract.rules = vec![RuleConfig {
         enabled: false,
-        rule: AlertRule::NoActivity { minutes: 1 },
-        webhook_url: None,
-        webhook_secret: None,
-        severity: None,
-        cooldown_seconds: None,
-        cooldown_summary: false,
+        ..RuleConfig::from(AlertRule::NoActivity { minutes: 1 })
     }];
     contract.horizon_base_url_override = Some(horizon.uri());
 

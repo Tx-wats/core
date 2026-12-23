@@ -1265,6 +1265,7 @@ mod tests {
             old_wasm_hash: None,
             new_wasm_hash: None,
             enrichment_incomplete: false,
+            ..AlertPayload::default()
         }
     }
 

@@ -474,7 +474,7 @@ const MEMO_TYPES: &[&str] = &["none", "text", "id", "hash", "return"];
 
 /// Unknown keys in a rule table are rejected (e.g. `threshold_xml` on a
 /// `HighFee` rule, or `function_name` on an `AnyTransaction` rule).
-#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, JsonSchema)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum AlertRule {
     AnyTransaction,
@@ -717,18 +717,24 @@ impl<'de> Deserialize<'de> for AlertRule {
                 threshold_stroops,
                 direction,
             } => {
-                // #240: Accept either threshold_xlm or threshold_stroops
+                // #240, #572: Accept threshold_xlm, threshold_stroops, or both
+                // when they represent the exact same value; reject conflicts.
                 let (xlm, stroops) = match (threshold_xlm, threshold_stroops) {
-                    (Some(xlm), None) => (xlm, 0), // threshold_xlm provided, stroops filled in by validate
-                    (None, Some(stroops)) => (stroops / 10_000_000, stroops), // threshold_stroops provided
-                    (Some(_), Some(_)) => {
-                        return Err(serde::de::Error::custom(
-                            "LargeTransfer: must provide either threshold_xlm or threshold_stroops, not both"
-                        ))
+                    (Some(xlm), None) => (xlm, 0),
+                    (None, Some(stroops)) => (stroops / 10_000_000, stroops),
+                    (Some(xlm), Some(stroops)) => {
+                        if xlm.checked_mul(10_000_000) == Some(stroops) {
+                            (xlm, stroops)
+                        } else {
+                            return Err(serde::de::Error::custom(format!(
+                                "LargeTransfer: threshold_xlm ({}) and threshold_stroops ({}) do not match",
+                                xlm, stroops
+                            )));
+                        }
                     }
                     (None, None) => {
                         return Err(serde::de::Error::custom(
-                            "LargeTransfer: must provide either threshold_xlm or threshold_stroops"
+                            "LargeTransfer: must provide either threshold_xlm or threshold_stroops",
                         ))
                     }
                 };
@@ -824,6 +830,168 @@ impl<'de> Deserialize<'de> for AlertRule {
     }
 }
 
+/// Serialization mirror of [`AlertRule`] (issue #572): preserves sub-XLM
+/// `LargeTransfer` thresholds by emitting `threshold_stroops` when the stroops
+/// value is not a whole multiple of 1 XLM, and `threshold_xlm` otherwise.
+#[derive(Serialize)]
+#[serde(tag = "type")]
+enum AlertRuleSer<'a> {
+    AnyTransaction,
+    TransactionFailed,
+    LargeTransfer {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        threshold_xlm: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        threshold_stroops: Option<u64>,
+        direction: &'a str,
+    },
+    FunctionCalled {
+        function_name: &'a str,
+        match_mode: &'a FunctionMatchMode,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        args: &'a Vec<ArgMatcher>,
+    },
+    AdminFunctionCalled {
+        function_names: &'a [String],
+    },
+    HighFee {
+        threshold_stroops: u64,
+        threshold_xlm: Option<u64>,
+    },
+    SourceAccount {
+        mode: SourceAccountMode,
+        field: SourceAccountField,
+        accounts: &'a [String],
+        alert_unless: &'a [String],
+        allow: &'a [String],
+        deny: &'a [String],
+    },
+    All {
+        rules: &'a [RuleEntry],
+    },
+    Any {
+        rules: &'a [RuleEntry],
+    },
+    Not {
+        rule: &'a RuleEntry,
+    },
+    NoActivity {
+        minutes: u32,
+    },
+    EventEmitted {
+        topic: &'a str,
+        topics: &'a [String],
+        data: &'a [DataMatcher],
+    },
+    ContractUpgraded,
+    Rate {
+        rule: &'a RuleEntry,
+        count: u64,
+        window_seconds: u64,
+    },
+    Memo {
+        memo_type: &'a Option<String>,
+        equals: &'a Option<String>,
+        prefix: &'a Option<String>,
+    },
+}
+
+impl Serialize for AlertRule {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let repr = match self {
+            AlertRule::AnyTransaction => AlertRuleSer::AnyTransaction,
+            AlertRule::TransactionFailed => AlertRuleSer::TransactionFailed,
+            AlertRule::LargeTransfer {
+                threshold_xlm,
+                direction,
+                threshold_stroops,
+            } => {
+                if *threshold_stroops > 0 && *threshold_stroops % 10_000_000 != 0 {
+                    AlertRuleSer::LargeTransfer {
+                        threshold_xlm: None,
+                        threshold_stroops: Some(*threshold_stroops),
+                        direction,
+                    }
+                } else {
+                    AlertRuleSer::LargeTransfer {
+                        threshold_xlm: Some(*threshold_xlm),
+                        threshold_stroops: None,
+                        direction,
+                    }
+                }
+            }
+            AlertRule::FunctionCalled {
+                function_name,
+                match_mode,
+                args,
+            } => AlertRuleSer::FunctionCalled {
+                function_name,
+                match_mode,
+                args,
+            },
+            AlertRule::AdminFunctionCalled { function_names } => {
+                AlertRuleSer::AdminFunctionCalled { function_names }
+            }
+            AlertRule::HighFee {
+                threshold_stroops,
+                threshold_xlm,
+                computed_threshold_stroops: _,
+            } => AlertRuleSer::HighFee {
+                threshold_stroops: *threshold_stroops,
+                threshold_xlm: *threshold_xlm,
+            },
+            AlertRule::SourceAccount {
+                mode,
+                field,
+                accounts,
+                alert_unless,
+                allow,
+                deny,
+            } => AlertRuleSer::SourceAccount {
+                mode: *mode,
+                field: *field,
+                accounts,
+                alert_unless,
+                allow,
+                deny,
+            },
+            AlertRule::All { rules } => AlertRuleSer::All { rules },
+            AlertRule::Any { rules } => AlertRuleSer::Any { rules },
+            AlertRule::Not { rule } => AlertRuleSer::Not { rule },
+            AlertRule::NoActivity { minutes } => AlertRuleSer::NoActivity { minutes: *minutes },
+            AlertRule::EventEmitted {
+                topic,
+                topics,
+                data,
+            } => AlertRuleSer::EventEmitted {
+                topic,
+                topics,
+                data,
+            },
+            AlertRule::ContractUpgraded => AlertRuleSer::ContractUpgraded,
+            AlertRule::Rate {
+                rule,
+                count,
+                window_seconds,
+            } => AlertRuleSer::Rate {
+                rule,
+                count: *count,
+                window_seconds: *window_seconds,
+            },
+            AlertRule::Memo {
+                memo_type,
+                equals,
+                prefix,
+            } => AlertRuleSer::Memo {
+                memo_type,
+                equals,
+                prefix,
+            },
+        };
+        repr.serialize(serializer)
+    }
+}
+
 impl AlertRule {
     pub fn validate(&mut self, contract_label: &str) -> Result<()> {
         self.validate_at_depth(contract_label, 0)
@@ -850,13 +1018,15 @@ impl AlertRule {
                         direction
                     );
                 }
-                if *threshold_xlm == 0 {
+                if *threshold_xlm == 0 && *threshold_stroops == 0 {
                     bail!(
                         "contract '{}': LargeTransfer threshold_xlm must be > 0",
                         contract_label
                     );
                 }
-                if *threshold_xlm > MAX_LARGE_TRANSFER_THRESHOLD_XLM {
+                if *threshold_xlm > MAX_LARGE_TRANSFER_THRESHOLD_XLM
+                    || *threshold_stroops > MAX_LARGE_TRANSFER_THRESHOLD_XLM * 10_000_000
+                {
                     bail!(
                         "contract '{}': LargeTransfer threshold_xlm must be <= {}",
                         contract_label,
@@ -1429,6 +1599,186 @@ pub fn event_emitted_label(topic: &str, topics: &[String]) -> String {
     }
 }
 
+// ── Tag validation (issue #586) ───────────────────────────────────────────────
+
+/// Maximum number of custom tags allowed per contract, rule, or destination.
+pub const MAX_TAGS: usize = 32;
+/// Maximum byte length of a tag key.
+pub const MAX_TAG_KEY_LEN: usize = 64;
+/// Maximum byte length of a tag value.
+pub const MAX_TAG_VALUE_LEN: usize = 256;
+
+/// Validates a custom `tags` table, returning any violations.
+pub fn validate_tags(tags: &BTreeMap<String, String>, context: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    if tags.len() > MAX_TAGS {
+        errors.push(format!(
+            "{}: too many tags ({} > maximum {})",
+            context,
+            tags.len(),
+            MAX_TAGS
+        ));
+    }
+    for (k, v) in tags {
+        if k.is_empty() {
+            errors.push(format!("{}: tag key must not be empty", context));
+        } else if k.len() > MAX_TAG_KEY_LEN {
+            errors.push(format!(
+                "{}: tag key '{}' exceeds maximum length of {} bytes",
+                context,
+                k.chars().take(32).collect::<String>(),
+                MAX_TAG_KEY_LEN
+            ));
+        } else if k.chars().any(char::is_control) {
+            errors.push(format!(
+                "{}: tag key {:?} must not contain control characters",
+                context, k
+            ));
+        }
+        if v.len() > MAX_TAG_VALUE_LEN {
+            errors.push(format!(
+                "{}: tag '{}' value exceeds maximum length of {} bytes",
+                context, k, MAX_TAG_VALUE_LEN
+            ));
+        } else if v.chars().any(char::is_control) {
+            errors.push(format!(
+                "{}: tag '{}' value must not contain control characters",
+                context, k
+            ));
+        }
+    }
+    errors
+}
+
+// ── Escalation (issue #588) ───────────────────────────────────────────────────
+
+/// Default quiet period in seconds after which an alert's escalation counter
+/// resets (1 hour).
+pub const DEFAULT_ESCALATE_RESET_SECONDS: u64 = 3600;
+
+/// Threshold for escalating a repeating alert (issue #588): a firing count,
+/// a duration string (e.g. `"30m"`, `"2h"`, `"300s"`), or an explicit table
+/// `{ count = 5 }` / `{ duration_seconds = 1800 }`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum EscalateAfter {
+    /// Escalate once the rule has fired this many times without a quiet reset.
+    Count(u64),
+    /// Escalate once the rule has been firing for at least this duration
+    /// (e.g. `"30m"`, `"2h"`, `"300s"`).
+    Duration(String),
+    /// Explicit table form: `{ count = 5 }` or `{ duration_seconds = 3600 }`.
+    Spec {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_seconds: Option<u64>,
+    },
+}
+
+impl EscalateAfter {
+    /// Parses a duration string like `"300s"`, `"30m"`, `"2h"`, `"1d"`, or
+    /// plain seconds `"600"` into seconds.
+    pub fn parse_duration_str(raw: &str) -> Result<u64> {
+        let s = raw.trim();
+        if s.is_empty() {
+            bail!("duration must not be empty");
+        }
+        let (num_str, mult) = if let Some(n) = s.strip_suffix('s') {
+            (n, 1u64)
+        } else if let Some(n) = s.strip_suffix('m') {
+            (n, 60u64)
+        } else if let Some(n) = s.strip_suffix('h') {
+            (n, 3600u64)
+        } else if let Some(n) = s.strip_suffix('d') {
+            (n, 86400u64)
+        } else {
+            (s, 1u64)
+        };
+        let n: u64 = num_str
+            .trim()
+            .parse()
+            .map_err(|_| anyhow!("invalid duration '{}': expected e.g. '30m', '2h', '300s'", raw))?;
+        let secs = n
+            .checked_mul(mult)
+            .ok_or_else(|| anyhow!("duration '{}' overflows u64 seconds", raw))?;
+        if secs == 0 {
+            bail!("duration '{}' must be > 0", raw);
+        }
+        Ok(secs)
+    }
+
+    /// Returns the firing-count threshold, if configured as a count.
+    pub fn as_count(&self) -> Option<u64> {
+        match self {
+            EscalateAfter::Count(n) => Some(*n),
+            EscalateAfter::Spec { count: Some(n), .. } => Some(*n),
+            _ => None,
+        }
+    }
+
+    /// Returns the sustained-duration threshold in seconds, if configured as a
+    /// duration.
+    pub fn as_duration_seconds(&self) -> Option<u64> {
+        match self {
+            EscalateAfter::Duration(s) => Self::parse_duration_str(s).ok(),
+            EscalateAfter::Spec {
+                duration_seconds: Some(secs),
+                ..
+            } => Some(*secs),
+            _ => None,
+        }
+    }
+
+    pub fn validate(&self, contract_label: &str, rule_label: &str) -> Result<()> {
+        match self {
+            EscalateAfter::Count(0) => bail!(
+                "contract '{}': {} escalate_after count must be > 0",
+                contract_label,
+                rule_label
+            ),
+            EscalateAfter::Count(_) => Ok(()),
+            EscalateAfter::Duration(s) => {
+                Self::parse_duration_str(s).map_err(|e| {
+                    anyhow!(
+                        "contract '{}': {} escalate_after {}",
+                        contract_label,
+                        rule_label,
+                        e
+                    )
+                })?;
+                Ok(())
+            }
+            EscalateAfter::Spec {
+                count,
+                duration_seconds,
+            } => match (count, duration_seconds) {
+                (Some(0), _) => bail!(
+                    "contract '{}': {} escalate_after.count must be > 0",
+                    contract_label,
+                    rule_label
+                ),
+                (_, Some(0)) => bail!(
+                    "contract '{}': {} escalate_after.duration_seconds must be > 0",
+                    contract_label,
+                    rule_label
+                ),
+                (Some(_), Some(_)) => bail!(
+                    "contract '{}': {} escalate_after must set either count or duration_seconds, not both",
+                    contract_label,
+                    rule_label
+                ),
+                (None, None) => bail!(
+                    "contract '{}': {} escalate_after must set either count or duration_seconds",
+                    contract_label,
+                    rule_label
+                ),
+                _ => Ok(()),
+            },
+        }
+    }
+}
+
 // ── RuleConfig ────────────────────────────────────────────────────────────────
 
 /// One `[[contracts.rules]]` entry: the rule itself plus per-rule delivery
@@ -1458,6 +1808,21 @@ pub struct RuleConfig {
     /// Optional severity level included in the alert payload.
     #[serde(default)]
     pub severity: Option<Severity>,
+    /// Custom key-value tags merged on top of the contract's `tags` in the
+    /// alert payload (issue #586).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
+    /// Escalate this rule's severity when it keeps repeating (issue #588).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalate_after: Option<EscalateAfter>,
+    /// Target severity once `escalate_after` is reached (defaults to `critical`
+    /// when `escalate_after` is set; issue #588).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalate_to: Option<Severity>,
+    /// Quiet period in seconds after which the escalation counter resets
+    /// (defaults to [`DEFAULT_ESCALATE_RESET_SECONDS`]; issue #588).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalate_reset_seconds: Option<u64>,
 }
 
 impl RuleConfig {
@@ -1472,6 +1837,23 @@ impl RuleConfig {
                     MAX_COOLDOWN_SECONDS
                 );
             }
+        }
+        let tag_errors = validate_tags(
+            &self.tags,
+            &format!("contract '{}': {}", contract_label, self.rule.label()),
+        );
+        if let Some(first) = tag_errors.into_iter().next() {
+            bail!("{}", first);
+        }
+        if let Some(escalate_after) = &self.escalate_after {
+            escalate_after.validate(contract_label, &self.rule.label())?;
+        }
+        if let Some(0) = self.escalate_reset_seconds {
+            bail!(
+                "contract '{}': {} escalate_reset_seconds must be > 0",
+                contract_label,
+                self.rule.label()
+            );
         }
         Ok(())
     }
@@ -1491,6 +1873,10 @@ impl From<AlertRule> for RuleConfig {
             webhook_url: None,
             webhook_secret: None,
             severity: None,
+            tags: BTreeMap::new(),
+            escalate_after: None,
+            escalate_to: None,
+            escalate_reset_seconds: None,
         }
     }
 }
@@ -1816,6 +2202,10 @@ pub struct WebhookDestination {
     /// Empty (default) delivers every rule type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rule_types: Vec<String>,
+    /// Only deliver alerts whose merged `tags` contain every key-value pair
+    /// listed here (issue #586). Empty (default) accepts any tags.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
     /// SMTP server and optional credentials used by email integrations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smtp_host: Option<String>,
@@ -1895,6 +2285,7 @@ impl fmt::Debug for WebhookDestination {
             .field("ca_cert", &self.ca_cert)
             .field("min_severity", &self.min_severity)
             .field("rule_types", &self.rule_types)
+            .field("tags", &self.tags)
             .field("smtp_host", &self.smtp_host)
             .field("smtp_port", &self.smtp_port)
             .field("smtp_username", &self.smtp_username.as_ref().map(|_| REDACTED))
@@ -1920,6 +2311,23 @@ impl WebhookDestination {
             }
         }
         self.rule_types.is_empty() || self.rule_types.iter().any(|t| t == rule_type)
+    }
+
+    /// Whether an alert with this severity, rule type, and merged tags passes
+    /// the destination's `min_severity`, `rule_types`, and `tags` filters
+    /// (issue #586).
+    pub fn accepts_with_tags(
+        &self,
+        severity: Option<&Severity>,
+        rule_type: &str,
+        tags: &BTreeMap<String, String>,
+    ) -> bool {
+        if !self.accepts(severity, rule_type) {
+            return false;
+        }
+        self.tags
+            .iter()
+            .all(|(k, v)| tags.get(k).is_some_and(|actual| actual == v))
     }
 
     /// Whether this destination needs its own TLS client.
@@ -1962,6 +2370,7 @@ impl WebhookDestination {
             problems.push(format!("{} is required when format is \"email\"", field("smtp_host")));
         }
         }
+        problems.extend(validate_tags(&self.tags, &field("tags")));
         for (name, value) in self.headers.iter() {
             if !is_header_name(name) {
                 problems.push(format!(
@@ -2158,6 +2567,10 @@ pub struct WatchedContract {
     /// Default: false.
     #[serde(default)]
     pub batch_alerts: bool,
+    /// Custom key-value tags attached to every alert emitted for this contract
+    /// (issue #586). Per-rule `tags` override contract tags on key collision.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
     /// Override the Horizon base URL; never read from TOML — set programmatically in tests.
     #[serde(skip, default)]
     #[schemars(skip)]
@@ -2476,6 +2889,10 @@ impl WatchedContract {
             ));
         }
 
+        errors.extend(validate_tags(
+            &self.tags,
+            &format!("contract '{}'", self.label),
+        ));
         if let Some(interval) = self.poll_interval_seconds {
             if let Err(e) = validate_poll_interval(
                 interval,
@@ -3824,15 +4241,7 @@ mod tests {
     use super::*;
 
     fn rule(r: AlertRule) -> RuleConfig {
-        RuleConfig {
-            rule: r,
-            cooldown_seconds: None,
-            cooldown_summary: false,
-            enabled: true,
-            webhook_url: None,
-            webhook_secret: None,
-            severity: None,
-        }
+        RuleConfig::from(r)
     }
 
     fn valid_contract() -> WatchedContract {
@@ -3852,6 +4261,7 @@ mod tests {
             webhook_routing_key: None,
             webhooks: Vec::new(),
             batch_alerts: false,
+            tags: BTreeMap::new(),
         }
     }
 
@@ -5072,19 +5482,11 @@ mod tests {
     // ── Issue #50: EventEmitted ───────────────────────────────────────────────
 
     fn event_rule(topic: &str, topics: &[&str]) -> RuleConfig {
-        RuleConfig {
-            rule: AlertRule::EventEmitted {
-                topic: topic.into(),
-                topics: topics.iter().map(|t| t.to_string()).collect(),
-                data: Vec::new(),
-            },
-            cooldown_seconds: None,
-            cooldown_summary: false,
-            enabled: true,
-            webhook_url: None,
-            webhook_secret: None,
-            severity: None,
-        }
+        RuleConfig::from(AlertRule::EventEmitted {
+            topic: topic.into(),
+            topics: topics.iter().map(|t| t.to_string()).collect(),
+            data: Vec::new(),
+        })
     }
 
     #[test]
@@ -5212,13 +5614,8 @@ mod tests {
     fn cooldown_seconds_above_max_is_rejected() {
         let mut c = valid_contract();
         c.rules = vec![RuleConfig {
-            rule: AlertRule::AnyTransaction,
             cooldown_seconds: Some(MAX_COOLDOWN_SECONDS + 1),
-            cooldown_summary: false,
-            enabled: true,
-            webhook_url: None,
-            webhook_secret: None,
-            severity: None,
+            ..RuleConfig::from(AlertRule::AnyTransaction)
         }];
         let err = c.validate().unwrap_err().to_string();
         assert!(err.contains("cooldown_seconds"), "got: {}", err);
@@ -7198,5 +7595,120 @@ mod tests {
         assert!(err.contains("client.key"), "got: {}", err);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ── Issue #572: LargeTransfer sub-XLM serialization & round-trip ──────────
+
+    #[test]
+    fn large_transfer_sub_xlm_round_trip_preserves_stroops() {
+        let toml_src = r#"
+type = "LargeTransfer"
+threshold_stroops = 15000000
+"#;
+        let mut parsed: AlertRule = toml::from_str(toml_src).expect("parse sub-XLM rule");
+        parsed.validate("Escrow").expect("validate sub-XLM rule");
+
+        let json = serde_json::to_value(&parsed).expect("serialize to JSON");
+        assert_eq!(json["threshold_stroops"], 15_000_000);
+        assert!(json.get("threshold_xlm").is_none());
+
+        let round_tripped: AlertRule =
+            serde_json::from_value(json).expect("deserialize round-trip");
+        assert_eq!(round_tripped, parsed);
+    }
+
+    #[test]
+    fn large_transfer_whole_xlm_serializes_threshold_xlm() {
+        let mut rule = AlertRule::LargeTransfer {
+            threshold_xlm: 2,
+            direction: "any".into(),
+            threshold_stroops: 0,
+        };
+        rule.validate("Escrow").unwrap();
+        let json = serde_json::to_value(&rule).unwrap();
+        assert_eq!(json["threshold_xlm"], 2);
+        assert!(json.get("threshold_stroops").is_none());
+    }
+
+    #[test]
+    fn large_transfer_rejects_conflicting_xlm_and_stroops() {
+        let toml_src = r#"
+type = "LargeTransfer"
+threshold_xlm = 1
+threshold_stroops = 15000000
+"#;
+        let err = toml::from_str::<AlertRule>(toml_src).unwrap_err().to_string();
+        assert!(err.contains("do not match"), "got: {}", err);
+    }
+
+    #[test]
+    fn large_transfer_accepts_matching_xlm_and_stroops() {
+        let toml_src = r#"
+type = "LargeTransfer"
+threshold_xlm = 2
+threshold_stroops = 20000000
+"#;
+        let rule: AlertRule = toml::from_str(toml_src).expect("matching values accepted");
+        assert_eq!(
+            rule,
+            AlertRule::LargeTransfer {
+                threshold_xlm: 2,
+                direction: "any".into(),
+                threshold_stroops: 20_000_000,
+            }
+        );
+    }
+
+    // ── Issue #586: Custom tags and destination tag filters ───────────────────
+
+    #[test]
+    fn tags_validation_enforces_limits() {
+        let mut too_many = BTreeMap::new();
+        for i in 0..=MAX_TAGS {
+            too_many.insert(format!("k{}", i), "v".into());
+        }
+        assert!(!validate_tags(&too_many, "test").is_empty());
+
+        let mut long_key = BTreeMap::new();
+        long_key.insert("a".repeat(MAX_TAG_KEY_LEN + 1), "v".into());
+        assert!(!validate_tags(&long_key, "test").is_empty());
+
+        let mut long_val = BTreeMap::new();
+        long_val.insert("k".into(), "v".repeat(MAX_TAG_VALUE_LEN + 1));
+        assert!(!validate_tags(&long_val, "test").is_empty());
+    }
+
+    #[test]
+    fn destination_accepts_with_tags_filters_correctly() {
+        let mut dest = WebhookDestination::default();
+        dest.tags.insert("env".into(), "prod".into());
+        dest.tags.insert("team".into(), "payments".into());
+
+        let mut matching = BTreeMap::new();
+        matching.insert("env".into(), "prod".into());
+        matching.insert("team".into(), "payments".into());
+        matching.insert("extra".into(), "ok".into());
+        assert!(dest.accepts_with_tags(None, "AnyTransaction", &matching));
+
+        let mut wrong_val = matching.clone();
+        wrong_val.insert("env".into(), "staging".into());
+        assert!(!dest.accepts_with_tags(None, "AnyTransaction", &wrong_val));
+    }
+
+    // ── Issue #588: Escalation config parsing & validation ────────────────────
+
+    #[test]
+    fn escalate_after_parses_count_duration_and_table() {
+        assert_eq!(EscalateAfter::Count(5).as_count(), Some(5));
+        assert_eq!(
+            EscalateAfter::Duration("30m".into()).as_duration_seconds(),
+            Some(1800)
+        );
+        assert_eq!(
+            EscalateAfter::Duration("2h".into()).as_duration_seconds(),
+            Some(7200)
+        );
+        assert!(EscalateAfter::Count(0).validate("C", "R").is_err());
+        assert!(EscalateAfter::Duration("0m".into()).validate("C", "R").is_err());
     }
 }
