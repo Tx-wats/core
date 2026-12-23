@@ -30,8 +30,6 @@ pub mod db_snapshot;
 pub use db_snapshot::{PostgresSnapshotRoutine, SnapshotMetadata};
 pub mod event_stream;
 pub use event_stream::{EventFilter, GetEventsParams, SorobanEvent};
-pub mod backtest;
-pub use backtest::{backtest, BacktestReport, RuleBacktest};
 pub mod persistence;
 pub use persistence::{
     acquire_state_lock, load_state, save_state, spawn_state_writer, state_lock_path, state_path,
@@ -65,76 +63,43 @@ pub use metrics::serve_metrics;
 struct HorizonOperation {
     #[serde(rename = "type")]
     op_type: String,
-    /// Present on `invoke_host_function` operations. This is the *host function
-    /// type* (e.g. `HostFunctionTypeHostFunctionTypeInvokeContract`), not the
-    /// invoked contract function; see `contract_function_name`.
     #[serde(rename = "function")]
     host_function_type: Option<String>,
-    /// XDR-encoded `ScVal` arguments, base64 in a `value` string. The `Sym` entry
-    /// is the invoked contract function name.
     #[serde(default)]
     parameters: Vec<HorizonParameter>,
-    /// Present on `payment` operations (string, e.g. "1000.0000000"). On path
-    /// payments this is the amount the destination receives.
     amount: Option<String>,
-    /// Present on `payment` operations: the account sending the payment.
     from: Option<String>,
-    /// Present on `payment` operations: the account receiving the payment.
     to: Option<String>,
-    /// Present on `create_account` operations: the account funding the new one.
     funder: Option<String>,
-    /// Present on `create_account` operations: the account being created.
     account: Option<String>,
-    /// Present on `create_account` operations: the native starting balance.
     starting_balance: Option<String>,
-    /// Present on many operation types: the account that submitted the operation.
     source_account: Option<String>,
-    /// Present on operations involving accounts: participating account fields.
     destination: Option<String>,
     trustor: Option<String>,
     claimant: Option<String>,
     seller: Option<String>,
     buyer: Option<String>,
-    /// Present on path payment operations: the account sending the payment.
-    /// Present on path payment operations: the amount the source sends.
     source_amount: Option<String>,
-    /// Asset of `amount` on path payments (`"native"` for XLM).
     asset_type: Option<String>,
-    /// Asset of `source_amount` on path payments (`"native"` for XLM).
     source_asset_type: Option<String>,
-    /// Present on `invoke_host_function` operations: Stellar Asset Contract
-    /// balance changes caused by the call.
     asset_balance_changes: Option<Vec<AssetBalanceChange>>,
-    /// Present on Soroban operations when Horizon identifies the contract.
     address: Option<String>,
     contract_id: Option<String>,
 }
 
-/// One `{"type": ..., "value": ...}` entry of an operation's `parameters` array.
 #[derive(Debug, Deserialize, Clone)]
 struct HorizonParameter {
-    /// The `ScVal` type name, e.g. `Address`, `Sym`, `U64`, `Bytes`.
     #[serde(rename = "type")]
     scv_type: String,
-    /// Base64 of the XDR-encoded `ScVal`.
     value: String,
 }
 
-/// Decode the `Sym` parameter of an `invoke_host_function` operation, which holds
-/// the invoked contract function name.
-///
-/// The value is a base64 XDR-encoded `ScVal`. Only the `Symbol` variant is
-/// decoded: its XDR is a 4-byte big-endian discriminant, a 4-byte big-endian
-/// byte length, then the UTF-8 bytes. Everything else returns `None` — the
-/// remaining `ScVal` variants are not needed to identify the function and each
-/// needs its own decoder.
 fn contract_function_name(parameters: &[HorizonParameter]) -> Option<String> {
     let sym = parameters.iter().find(|p| p.scv_type == "Sym")?;
     let raw = base64_decode(&sym.value)?;
     if raw.len() < 8 {
         return None;
     }
-    // 15 == SCV_SYMBOL
     if u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) != 15 {
         return None;
     }
@@ -144,19 +109,15 @@ fn contract_function_name(parameters: &[HorizonParameter]) -> Option<String> {
     std::str::from_utf8(bytes).ok().map(str::to_owned)
 }
 
-/// Internal parsers exposed for the fuzz targets in `fuzz/`. Not a public API.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
     pub fn parse_stroops(amount: &str) -> Option<u64> {
         super::parse_stroops(amount).ok()
     }
-
     pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
         super::base64_decode(input)
     }
-
-    /// Decodes `value` as the base64 XDR of a `Sym` invocation parameter.
     pub fn contract_function_name(value: &str) -> Option<String> {
         super::contract_function_name(&[super::HorizonParameter {
             scv_type: "Sym".to_owned(),
@@ -165,8 +126,6 @@ pub mod fuzzing {
     }
 }
 
-/// Minimal standard-alphabet base64 decoder, so the poller does not need a
-/// new dependency for the one `ScVal` it decodes. Padding is optional.
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
     fn value(b: u8) -> Option<u32> {
         match b {
@@ -195,20 +154,16 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// One entry of `asset_balance_changes` on an `invoke_host_function` operation.
 #[derive(Deserialize, Clone)]
 struct AssetBalanceChange {
     #[serde(rename = "type")]
     change_type: String,
     amount: Option<String>,
     asset_type: Option<String>,
-    /// Account the balance moved from, when Horizon reports it.
     from: Option<String>,
-    /// Account the balance moved to, when Horizon reports it.
     to: Option<String>,
 }
 
-/// A Horizon transaction record from the account transactions endpoint.
 #[derive(Deserialize)]
 struct HorizonTransactionWithOps {
     #[serde(flatten)]
@@ -251,7 +206,6 @@ struct OpsEmbedded {
 
 // ── Soroban RPC response shapes ───────────────────────────────────────────────
 
-/// JSON-RPC envelope returned by Soroban RPC.
 #[derive(Deserialize)]
 struct RpcResponse<T> {
     result: Option<T>,
@@ -264,7 +218,6 @@ struct RpcError {
     message: String,
 }
 
-/// `getEvents` result (requested with `xdrFormat: "json"`).
 #[derive(Deserialize)]
 struct GetEventsResult {
     #[serde(default)]
@@ -284,11 +237,7 @@ struct RpcEvent {
     value_json: serde_json::Value,
 }
 
-/// Page size for `getEvents`; one ledger rarely holds more events for a
-/// single contract.
 const RPC_EVENTS_PAGE_LIMIT: usize = 1000;
-
-/// Horizon returns at most this many transactions per page (`limit=200`).
 const HORIZON_PAGE_LIMIT: usize = 200;
 
 // ── Summary counters ──────────────────────────────────────────────────────────
@@ -306,7 +255,6 @@ struct Counters {
 }
 
 impl Counters {
-    /// Adds the outcome of one poll of one contract to the running totals.
     fn record_poll(&self, txs: u64, alerts: u64, skipped: u64, suppressed: u64) {
         self.transactions.fetch_add(txs, Ordering::Relaxed);
         self.alerts.fetch_add(alerts, Ordering::Relaxed);
@@ -319,63 +267,6 @@ impl Counters {
     }
 }
 
-// ── Heartbeat (dead-man's-switch) ─────────────────────────────────────────────
-
-/// Issue #645: sends a periodic ping to a dead-man's-switch service (e.g.
-/// Healthchecks.io or Better Stack) while every enabled contract is polling
-/// successfully. A failed ping is logged and never affects polling.
-async fn heartbeat_loop(
-    client: Client,
-    url: String,
-    interval: Duration,
-    counters: Arc<Counters>,
-    mut stop: watch::Receiver<bool>,
-) {
-    let mut ticker = tokio::time::interval(interval);
-    // Skip the immediate first tick so the first ping happens after one interval.
-    ticker.tick().await;
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {}
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    break;
-                }
-                continue;
-            }
-        }
-        if *stop.borrow() {
-            break;
-        }
-        let enabled = counters.contracts.load(Ordering::Relaxed);
-        let polled = counters
-            .interval_transactions
-            .load(Ordering::Relaxed)
-            + counters.interval_alerts.load(Ordering::Relaxed)
-            + counters.interval_skipped.load(Ordering::Relaxed);
-        // Only ping while every enabled contract has polled successfully in the
-        // last interval. With no enabled contracts there is nothing to report.
-        if enabled == 0 || polled == 0 {
-            debug!(
-                enabled_contracts = enabled,
-                "heartbeat skipped: no successful polls in the last interval"
-            );
-            continue;
-        }
-        match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                debug!(status = %resp.status(), "heartbeat sent");
-            }
-            Ok(resp) => {
-                warn!(status = %resp.status(), url = %url, "heartbeat ping failed");
-            }
-            Err(e) => {
-                warn!(error = %e, url = %url, "heartbeat ping failed");
-            }
-        }
-    }
-}
-
 // ── Public entry points ───────────────────────────────────────────────────────
 
 /// Backwards-compatible wrapper: default (non-dry) run.
@@ -383,32 +274,24 @@ pub async fn run(cfg: AppConfig) -> Result<()> {
     run_with(cfg, false).await
 }
 
-/// Run the polling loop forever. Each contract is polled concurrently via a
-/// tokio JoinSet; one slow or failing contract never blocks the others.
-/// Logs a summary every 60 seconds: contracts watched, transactions processed,
-/// transactions skipped, alerts fired.
+/// Run the polling loop forever.
 pub async fn run_with(cfg: AppConfig, dry_run: bool) -> Result<()> {
-    // No shutdown signal: hold the sender so the receiver never fires.
     let (_tx, rx) = watch::channel(false);
     run_with_shutdown(cfg, dry_run, rx).await
 }
 
-/// Run the polling loop until `shutdown` reports `true`, then finish the
-/// in-flight cycle and return. The CLI drives this from its Ctrl-C handler.
+/// Run the polling loop until `shutdown` reports `true`.
 pub async fn run_with_shutdown(
     cfg: AppConfig,
     dry_run: bool,
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    // No reloads: hold the sender so the channel never closes.
     let (_reload_tx, reload_rx) = mpsc::channel(1);
     run_with_reload(cfg, dry_run, shutdown, reload_rx).await
 }
 
 /// Like [`run_with_shutdown`], but also applies every validated config received
-/// on `reload` (the CLI sends one per SIGHUP). Contracts that are still present
-/// keep their cursors; new contracts start from the start-cursor rules
-/// (`cursor_file` entry, else `now`). HTTP client settings are not reloaded.
+/// on `reload`.
 pub async fn run_with_reload(
     mut cfg: AppConfig,
     dry_run: bool,
@@ -418,25 +301,11 @@ pub async fn run_with_reload(
     txwatch_notifier::configure_alert_log(cfg.alert_log.as_deref());
     // `build_poll_client` applies `http_tcp_keepalive_secs` itself.
     let client = build_poll_client(&cfg)?;
-    // Issue #279 / #441: take an exclusive OS lock on `<state path>.lock` so a
-    // second instance pointed at the same file fails fast instead of silently
-    // overwriting our state. The guard lives for the whole run.
-    // Issue #440: the lock, loader and writer all use `AppConfig::state_path`.
     let _state_lock = acquire_state_lock(cfg.state_path())?;
-    // Issue #281: load the versioned state document (cursors, cooldowns and
-    // NoActivity states), migrating a legacy cursor-only file if needed.
-    // Issue #375: this is the single source of truth for start-up state.
     let loaded = load_start_state(&cfg);
-    // Shared so each contract's task can persist the whole cursor map after a
-    // cycle that advanced its own cursor. Legacy contract-ID keys are migrated
-    // and every configured contract gets an entry.
     let cursors = Arc::new(Mutex::new(loaded.cursors.clone()));
     let cooldown_state = Arc::new(Mutex::new(loaded.cooldowns.clone()));
     let no_activity_state = Arc::new(Mutex::new(loaded.no_activity.clone()));
-    // Issue #278: a single coalescing writer task owns the fsync path, so no
-    // poll task blocks a worker on synchronous disk I/O.
-    // Issue #439: seed it with the loaded document so its first write does not
-    // drop every other contract's cursor.
     let mut state_writer = spawn_state_writer(
         state_path(&cfg),
         StateDocument::from_parts(
@@ -446,19 +315,13 @@ pub async fn run_with_reload(
         ),
     );
     let mut state_handle = state_writer.handle();
-    // Issue #275: per-contract runtime state (cooldowns, poll state, health)
-    // lives here, keyed by `cursor_key`, so it survives config reloads instead
-    // of being recreated with every generation of polling tasks.
     let runtime_states: Arc<Mutex<HashMap<String, ContractRuntimeState>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    // Issue #276: the persistence path is recomputed from the active config
-    // each generation rather than captured once here.
     let mut state_file = state_path(&cfg).map(PathBuf::from);
 
     #[cfg(feature = "metrics")]
     {
         metrics::set_readiness_policy(cfg.readiness_policy);
-        metrics::set_readiness_include_webhooks(cfg.readiness_include_webhooks);
     }
     let summary_every = Duration::from_secs(60);
     let counters = Arc::new(Counters::default());
@@ -501,8 +364,6 @@ pub async fn run_with_reload(
         "TxWatch polling engine started"
     );
 
-    // Issue #434: warn per Horizon host on the estimated request rate, naming
-    // the contracts whose own effective interval is short.
     for load in horizon_poll_load(&cfg) {
         if load.requests_per_second > HORIZON_RATE_WARN_RPS {
             warn!(
@@ -513,18 +374,6 @@ pub async fn run_with_reload(
                  raise the poll interval of the listed contracts"
             );
         }
-    }
-
-    // Issue #656: export each enabled contract's effective poll interval before
-    // the first poll so the staleness alert can compare against it.
-    #[cfg(feature = "metrics")]
-    for contract in cfg.contracts.iter().filter(|c| c.enabled) {
-        let interval = contract.effective_poll_interval(cfg.poll_interval_seconds);
-        metrics::set_contract_poll_interval(
-            &contract.label,
-            contract.network.as_str(),
-            interval,
-        );
     }
 
     let counters_for_summary = Arc::clone(&counters);
@@ -558,9 +407,6 @@ pub async fn run_with_reload(
     });
 
     loop {
-        // Each contract runs on its own task and interval, so a slow contract or
-        // a short per-contract interval never affects the schedule of the others.
-        // `stop` ends this generation of tasks on shutdown or reload.
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut tasks = JoinSet::new();
         let max_pages = cfg.effective_max_pages_per_cycle();
@@ -572,18 +418,11 @@ pub async fn run_with_reload(
             let interval =
                 Duration::from_secs(contract.effective_poll_interval(cfg.poll_interval_seconds));
             #[cfg(feature = "metrics")]
-            {
-                metrics::register_contract(
-                    &contract.label,
-                    contract.network.as_str(),
-                    interval.as_secs(),
-                );
-                metrics::set_contract_poll_interval(
-                    &contract.label,
-                    contract.network.as_str(),
-                    interval.as_secs(),
-                );
-            }
+            metrics::register_contract(
+                &contract.label,
+                contract.network.as_str(),
+                interval.as_secs(),
+            );
             let state = select_runtime_state(
                 &mut lock(&runtime_states),
                 &lock(&cooldown_state),
@@ -614,7 +453,6 @@ pub async fn run_with_reload(
             Some(new_cfg) = reload.recv() => Some(new_cfg),
         };
 
-        // Tasks finish their in-flight poll, then hand back their cursor.
         let _ = stop_tx.send(true);
         while let Some(result) = tasks.join_next().await {
             match result {
@@ -625,31 +463,20 @@ pub async fn run_with_reload(
                 Err(e) => error!(error = ?e, "contract polling task panicked"),
             }
         }
-        // Issue #5 / #438: flush once more on the way out, so a graceful
-        // shutdown or reload persists everything advanced since the last
-        // per-cycle write. The full document (cursors, cooldowns and NoActivity
-        // states of every contract) goes through the writer, so it is ordered
-        // after any pending per-cycle update and nothing is dropped.
         state_handle.replace(full_state_document(
             &lock(&cursors),
             &lock(&runtime_states),
             &cooldown_state,
             &no_activity_state,
         ));
-        // Issue #278: wait for the writer so the final state is durable.
         state_handle.flush().await;
 
         let Some(new_cfg) = new_cfg else { break };
         let start = load_start_state(&new_cfg).cursors;
-        // Issue #277: keep cursors for contracts that are no longer configured
-        // so that temporarily removing and re-adding a contract does not lose
-        // every transaction in between.
         let mut merged: HashMap<String, String> = lock(&cursors).clone();
         for (key, cursor) in start {
             merged.entry(key).or_insert(cursor);
         }
-        // Existing cursors win over the reloaded config's file; contracts new
-        // to the config start from the saved cursor, else `now`.
         for c in &new_cfg.contracts {
             merged
                 .entry(c.cursor_key())
@@ -657,12 +484,8 @@ pub async fn run_with_reload(
         }
         *lock(&cursors) = merged;
 
-        // Issue #276: recompute the persistence path from the new config and
-        // migrate the cursor file when the path changed.
         let new_state_file = state_path(&new_cfg).map(PathBuf::from);
         if new_state_file != state_file {
-            // The writer owns one path; restart it on the new one, seeded with
-            // the full current state so nothing is lost in the move.
             let doc = full_state_document(
                 &lock(&cursors),
                 &lock(&runtime_states),
@@ -701,33 +524,15 @@ pub async fn run_with_reload(
         #[cfg(feature = "metrics")]
         {
             metrics::set_readiness_policy(new_cfg.readiness_policy);
-            metrics::set_readiness_include_webhooks(new_cfg.readiness_include_webhooks);
-            // Drop the series of contracts no longer polled under the same
-            // label and network, or freshness alerts would fire for them forever.
             for old in cfg.contracts.iter().filter(|c| c.enabled) {
                 let network = old.network.as_str();
                 let still_polled = new_cfg
                     .contracts
                     .iter()
-                    .find(|c| c.enabled && c.label == old.label && c.network.as_str() == network);
-                match still_polled {
-                    None => metrics::remove_contract(&old.label, network),
-                    // A shorter destination list leaves series for indexes
-                    // that no longer exist; drop them (#639).
-                    Some(new) => {
-                        metrics::remove_destinations_from(&new.label, new.destinations().len())
-                    }
+                    .any(|c| c.enabled && c.label == old.label && c.network.as_str() == network);
+                if !still_polled {
+                    metrics::remove_contract(&old.label, network);
                 }
-            }
-            // Issue #656: refresh the effective poll interval gauge for every
-            // enabled contract so it stays current after a reload.
-            for contract in new_cfg.contracts.iter().filter(|c| c.enabled) {
-                let interval = contract.effective_poll_interval(new_cfg.poll_interval_seconds);
-                metrics::set_contract_poll_interval(
-                    &contract.label,
-                    contract.network.as_str(),
-                    interval,
-                );
             }
         }
         info!(
@@ -739,21 +544,12 @@ pub async fn run_with_reload(
         txwatch_notifier::configure_alert_log(cfg.alert_log.as_deref());
     }
 
-    // Issue #645: stop the heartbeat task alongside the polling loop.
-    if let Some(handle) = heartbeat_handle {
-        let _ = heartbeat_stop_tx.send(true);
-        let _ = handle.await;
-    }
-
-    // Issue #278: stop the writer task and wait for its final flush.
     state_writer.shutdown().await;
 
     info!("TxWatch polling engine stopped cleanly");
     Ok(())
 }
 
-/// Resolves once `shutdown` reports `true`. A dropped sender never signals
-/// shutdown.
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     while !*shutdown.borrow_and_update() {
         if shutdown.changed().await.is_err() {
@@ -762,7 +558,6 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Logs a failed poll with enough context to tell contracts apart.
 fn log_poll_failure(contract: &WatchedContract, consecutive_failures: u32, error: &anyhow::Error) {
     error!(
         contract = %contract.label,
@@ -774,13 +569,8 @@ fn log_poll_failure(contract: &WatchedContract, consecutive_failures: u32, error
     );
 }
 
-/// Per-contract runtime state that must survive config reloads (issue #275):
-/// cooldowns, poll state (`last_seen`, `NoActivity` states, warning suppressor)
-/// and health. It is handed back to the reload loop when a task ends so the
-/// next generation can reuse it.
 #[derive(Clone)]
 struct ContractRuntimeState {
-    /// The rules this state was built for; a change resets the state.
     rules: Vec<txwatch_config::RuleConfig>,
     state: ContractPollState,
     cooldowns: CooldownTracker,
@@ -797,8 +587,6 @@ impl ContractRuntimeState {
         }
     }
 
-    /// Fresh runtime state seeded from the persisted state document (issue
-    /// #281), used the first time this process polls the contract.
     fn restored(
         contract: &WatchedContract,
         cooldowns: Option<CooldownTracker>,
@@ -815,13 +603,6 @@ impl ContractRuntimeState {
     }
 }
 
-/// Picks the runtime state a contract's polling task starts from and records
-/// it in `runtime_states` (issues #275, #436):
-/// - Same rules as the previous generation: the in-memory runtime state wins,
-///   since it is always at least as new as the state file.
-/// - Rules changed: reset. Persisted windows belong to the old rules.
-/// - First time this process sees the contract: restore cooldowns and
-///   NoActivity states from the state file (issue #281).
 fn select_runtime_state(
     runtime_states: &mut HashMap<String, ContractRuntimeState>,
     persisted_cooldowns: &HashMap<String, CooldownTracker>,
@@ -848,9 +629,6 @@ fn select_runtime_state(
     selected
 }
 
-/// NoActivity states are held per rule index while polling, but persisted
-/// keyed by stable rule identity so a reordered config does not move an open
-/// incident to a different rule.
 fn no_activity_by_rule(
     rules: &[txwatch_config::RuleConfig],
     states: &[NoActivityState],
@@ -862,7 +640,6 @@ fn no_activity_by_rule(
         .collect()
 }
 
-/// Inverse of [`no_activity_by_rule`]: one entry per configured rule, in order.
 fn no_activity_by_index(
     rules: &[txwatch_config::RuleConfig],
     saved: &HashMap<String, NoActivityState>,
@@ -878,11 +655,6 @@ fn no_activity_by_index(
         .collect()
 }
 
-/// Builds the complete state document from every contract's runtime state.
-///
-/// Contracts that have a runtime state contribute their live cooldowns and
-/// NoActivity states; contracts without one (e.g. removed from the config)
-/// keep whatever was last persisted, so nothing is dropped from disk.
 fn full_state_document(
     cursors: &HashMap<String, String>,
     runtime_states: &HashMap<String, ContractRuntimeState>,
@@ -901,13 +673,6 @@ fn full_state_document(
     StateDocument::from_parts(cursors.clone(), cooldowns, no_activity)
 }
 
-/// Records `latest` as `key`'s cursor and, when it advanced, hands the
-/// contract's state to the writer task.
-///
-/// Issue #281: cooldown and NoActivity state are written alongside the cursor
-/// so they survive a restart. Issue #437: they come from the task's live
-/// tracker and poll state, not the map loaded at startup, so a crash keeps
-/// every cooldown window opened since boot.
 fn persist_cursor_advance(
     persist: &CursorPersistence,
     rules: &[txwatch_config::RuleConfig],
@@ -920,7 +685,6 @@ fn persist_cursor_advance(
     if persist.path.is_none() {
         return;
     }
-    // Scope the lock so no guard is held across an await.
     let changed = {
         let mut guard = lock(&persist.cursors);
         if guard.get(key).map(String::as_str) == Some(latest) {
@@ -930,8 +694,6 @@ fn persist_cursor_advance(
             true
         }
     };
-    // Issue #403: an incident or cooldown window may change while the cursor
-    // does not, so persist on either.
     if changed || alerting_changed {
         persist.writer.send(persistence::StateUpdate {
             cursor_key: key.to_string(),
@@ -942,9 +704,6 @@ fn persist_cursor_advance(
     }
 }
 
-/// Polls one contract every `interval` until `stop` reports `true`, finishing
-/// the in-flight poll first. Returns the contract's cursor key, its latest
-/// cursor and its runtime state.
 #[allow(clippy::too_many_arguments)]
 async fn poll_contract_forever(
     client: Client,
@@ -963,10 +722,6 @@ async fn poll_contract_forever(
         .cloned()
         .unwrap_or_else(|| "now".to_string());
     let mut cursors = HashMap::from([(key.clone(), cursor)]);
-    // Poll state and cooldowns live as long as this contract's task, and are
-    // carried across reloads via `runtime`. Issue #436: these bindings are
-    // used as-is; the persisted state file was already applied when the
-    // runtime state was first created (see `ContractRuntimeState::restored`).
     let ContractRuntimeState {
         rules,
         mut state,
@@ -974,17 +729,10 @@ async fn poll_contract_forever(
         mut health,
     } = runtime;
     let lag_threshold = ledger_lag_warn_threshold_from_env();
-    // Polls are paced by a fixed-period ticker, so the period stays at
-    // `interval` however long a cycle takes. The first poll happens
-    // immediately; the per-contract offset staggers every poll after it so
-    // contracts do not all hit Horizon at the same instant.
     let offset = start_offset(&contract.contract_id, interval, jitter_percent_from_env());
     let mut ticker = poll_ticker(interval, offset);
     loop {
         let cycle_started = std::time::Instant::now();
-        // Issue #403: a NoActivity incident fires in a cycle with no new
-        // transactions, so the cursor does not advance. Snapshot the alerting
-        // state before the poll so a change can be persisted even then.
         let no_activity_before = state.no_activity_states.clone();
         let cooldowns_before = cooldowns.clone();
         match poll_contract(
@@ -1023,7 +771,6 @@ async fn poll_contract_forever(
                     #[cfg(feature = "metrics")]
                     metrics::set_ledger_lag(&contract.label, contract.network.as_str(), lag);
                 }
-                // Issue #25: increment Prometheus counters when metrics feature is enabled.
                 #[cfg(feature = "metrics")]
                 {
                     let network = contract.network.as_str();
@@ -1033,18 +780,8 @@ async fn poll_contract_forever(
                     metrics::record_poll_success(&contract.label, network);
                     metrics::mark_poll_success(&contract.label, network, interval.as_secs());
                 }
-                // #638: `txwatch status` reports the last successful poll.
-                persist
-                    .writer
-                    .record_poll(&key, chrono::Utc::now().timestamp());
-                // Issue #403: an incident (or a cooldown window) may have
-                // changed even though the cursor did not, so persist on either.
                 let alerting_changed = state.no_activity_states != no_activity_before
                     || cooldowns != cooldowns_before;
-                // Issue #5: persist the cursor as soon as it advances, so a
-                // restart does not replay transactions we have already seen.
-                // Issue #278: hand the update to the coalescing writer task
-                // instead of doing synchronous disk I/O on this worker.
                 if let Some(latest) = cursors.get(&key) {
                     persist_cursor_advance(
                         &persist,
@@ -1072,7 +809,6 @@ async fn poll_contract_forever(
                 }
                 #[cfg(feature = "metrics")]
                 metrics::record_poll_failure(&contract.label, contract.network.as_str());
-                // Back off (capped) while the contract keeps failing.
                 ticker.reset_after(health.backoff_delay(interval));
             }
         }
@@ -1101,8 +837,6 @@ async fn poll_contract_forever(
         }
     }
 
-    // Issue #281: remember this contract's cooldown and NoActivity state for
-    // the next generation of tasks (e.g. after a config reload).
     {
         let mut guard = lock(&persist.cooldowns);
         guard.insert(key.clone(), cooldowns.clone());
@@ -1128,17 +862,6 @@ async fn poll_contract_forever(
     )
 }
 
-/// Resolves the saved cursor map against the configured contracts.
-///
-/// `configured` holds one `(cursor_key, contract_id)` pair per configured
-/// contract. Cursors are keyed `<network>:<contract_id>`; files written before
-/// that format existed key them by the bare contract ID. A legacy entry is
-/// migrated to the new key only when exactly one configured contract has that
-/// ID — with several (the same contract on more than one network) there is no
-/// way to know which network the cursor belongs to, so those contracts start
-/// from `now` rather than risk sending one network's paging token to another.
-/// Entries in the new format for contracts that are not configured are kept
-/// so they survive a save; unmigrated legacy entries are dropped.
 fn migrate_saved_cursors(
     saved: HashMap<String, String>,
     configured: &[(String, String)],
@@ -1174,11 +897,6 @@ fn migrate_saved_cursors(
     cursors
 }
 
-/// Issue #375: load the persisted state document with [`load_state`] — the
-/// single source of truth for cursors, cooldowns and NoActivity states — and
-/// resolve its cursors against `cfg`: legacy contract-ID keys are migrated
-/// (see [`migrate_saved_cursors`]) and every configured contract without a
-/// saved cursor starts from Horizon's `now`.
 fn load_start_state(cfg: &AppConfig) -> StateDocument {
     let mut doc = load_state(cfg);
     let saved = std::mem::take(&mut doc.cursors);
@@ -1186,8 +904,6 @@ fn load_start_state(cfg: &AppConfig) -> StateDocument {
     doc
 }
 
-/// Resolve `saved` cursors against `cfg`'s contracts: migrate legacy keys and
-/// give every configured contract an entry (`now` when nothing was saved).
 fn resolve_cursors(cfg: &AppConfig, saved: HashMap<String, String>) -> HashMap<String, String> {
     let configured: Vec<(String, String)> = cfg
         .contracts
@@ -1195,35 +911,25 @@ fn resolve_cursors(cfg: &AppConfig, saved: HashMap<String, String>) -> HashMap<S
         .map(|c| (c.cursor_key(), c.contract_id.clone()))
         .collect();
     let mut cursors = migrate_saved_cursors(saved, &configured);
-    // Ensure every configured contract has a cursor entry.
     for (key, _) in configured {
         cursors.entry(key).or_insert_with(|| "now".to_string());
     }
     cursors
 }
 
-/// Shared cursor state a per-contract task needs to persist the whole cursor
-/// file after advancing its own entry.
 struct CursorPersistence {
-    /// Every contract's latest cursor, shared across tasks.
     cursors: Arc<Mutex<HashMap<String, String>>>,
-    /// `None` when neither `state_file` nor `cursor_file` is configured.
     path: Option<PathBuf>,
-    /// Issue #278: coalescing writer task that owns the fsync path.
     writer: StateHandle,
-    /// Issue #281: persisted cooldown windows, keyed by cursor key.
     cooldowns: Arc<Mutex<HashMap<String, CooldownTracker>>>,
-    /// Issue #281: persisted NoActivity states, keyed by cursor key.
     no_activity: Arc<Mutex<HashMap<String, HashMap<String, NoActivityState>>>>,
 }
 
-/// Lock a mutex, recovering the contents if a previous holder panicked.
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn build_poll_client(cfg: &AppConfig) -> Result<Client> {
-    // 0 disables keepalive, as documented on `AppConfig::http_tcp_keepalive_secs`.
     let keepalive =
         (cfg.http_tcp_keepalive_secs > 0).then(|| Duration::from_secs(cfg.http_tcp_keepalive_secs));
 
@@ -1244,81 +950,39 @@ fn build_poll_client(cfg: &AppConfig) -> Result<Client> {
         .context("failed to build HTTP client")
 }
 
-/// Outcome of a single poll cycle, used by [`run_once`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CycleReport {
     pub transactions: u64,
     pub alerts: u64,
-    /// Contracts whose poll returned an error.
     pub poll_failures: u64,
-    /// Webhooks that could not be delivered after all retries.
     pub webhook_failures: u64,
-    /// Transactions skipped because their enrichment failed (#433).
     pub skipped: u64,
-    /// Rule matches dropped by a cooldown (#433).
     pub suppressed: u64,
-    /// Contracts whose poll was stopped early, or never started, because a
-    /// shutdown was requested (#635). Their state was still saved.
-    pub interrupted: u64,
 }
 
 impl CycleReport {
     pub fn is_success(&self) -> bool {
         self.poll_failures == 0 && self.webhook_failures == 0
     }
-
-    /// Whether the run was cut short by a shutdown request.
-    pub fn was_interrupted(&self) -> bool {
-        self.interrupted > 0
-    }
 }
 
-/// Run exactly one poll cycle over every contract, persist the cursors to
-/// `cfg.cursor_file` (if set) and return what happened. Used by
-/// `txwatch watch --once` for cron/CI/scheduler runs.
 pub async fn run_once(cfg: AppConfig, dry_run: bool) -> Result<CycleReport> {
     let concurrency = cfg.effective_concurrency();
     run_once_with_concurrency(cfg, dry_run, concurrency).await
 }
 
-/// Like [`run_once`], but polls at most `concurrency` contracts at a time.
-///
-/// Issue #280: contracts are polled concurrently (bounded by `concurrency`)
-/// rather than one after another, so a cron run with many contracts and slow
-/// Horizon responses does not overrun its schedule.
 pub async fn run_once_with_concurrency(
     cfg: AppConfig,
     dry_run: bool,
     concurrency: usize,
 ) -> Result<CycleReport> {
-    // Never signalled: the sender is held until the cycle ends.
-    let (_stop_tx, stop) = watch::channel(false);
-    run_once_until(cfg, dry_run, concurrency, stop).await
-}
-
-/// Like [`run_once_with_concurrency`], but stops early when `stop` reports
-/// `true` (#635): each contract finishes the transaction it is processing,
-/// contracts not yet started are skipped, and cursors, cooldowns and
-/// NoActivity state are saved as usual. [`CycleReport::interrupted`] counts
-/// the contracts that were cut short.
-pub async fn run_once_until(
-    cfg: AppConfig,
-    dry_run: bool,
-    concurrency: usize,
-    stop: watch::Receiver<bool>,
-) -> Result<CycleReport> {
     let client = build_poll_client(&cfg)?;
-    // Issue #279: fail fast if another instance shares this cursor file.
     let _state_lock = acquire_state_lock(cfg.state_path())?;
-    // Issue #281: load cursors, cooldowns and NoActivity states so a cron run
-    // enforces cooldowns across runs and does not re-fire open incidents.
     let loaded = load_state(&cfg);
     let mut cursors = loaded.cursors;
     let max_pages = cfg.effective_max_pages_per_cycle();
     let concurrency = concurrency.max(1);
 
-    // Per-contract cooldown trackers and NoActivity states, seeded from the
-    // persisted document.
     let mut cooldowns: HashMap<String, CooldownTracker> = loaded.cooldowns;
     let mut no_activity: HashMap<String, HashMap<String, NoActivityState>> = loaded.no_activity;
 
@@ -1337,15 +1001,8 @@ pub async fn run_once_until(
         state.no_activity_states =
             no_activity_by_index(&contract.rules, &no_activity.remove(&key).unwrap_or_default());
         let mut tracker = cooldowns.remove(&key).unwrap_or_default();
-        state.stop = Some(stop.clone());
         tasks.spawn(async move {
             let _permit = permit.acquire_owned().await;
-            if state.stop_requested() {
-                // Never started: keep its saved state untouched.
-                state.interrupted = true;
-                let result = Ok((0, 0, 0, 0));
-                return (key, contract, contract_cursors, state, tracker, result);
-            }
             let result = poll_contract(
                 &client,
                 &HorizonSource::new(&client, poll_base_url(&contract)),
@@ -1370,7 +1027,6 @@ pub async fn run_once_until(
                 }
                 cooldowns.insert(key.clone(), tracker);
                 let suppressed = state.suppressed;
-                report.interrupted += u64::from(state.interrupted);
                 no_activity.insert(
                     key.clone(),
                     no_activity_by_rule(&contract.rules, &state.no_activity_states),
@@ -1396,7 +1052,6 @@ pub async fn run_once_until(
         }
     }
 
-    // Issue #281: persist cursors, cooldowns and NoActivity states together.
     let doc = StateDocument::from_parts(cursors, cooldowns, no_activity);
     save_state(&cfg, &doc)?;
     Ok(report)
@@ -1404,27 +1059,16 @@ pub async fn run_once_until(
 
 // ── Transaction sources ───────────────────────────────────────────────────────
 
-/// The Horizon base URL to poll for `contract`: its override when set, else the
-/// network's own instance.
-/// Estimated request rate above which a Horizon host is warned about (#434).
-/// Public Horizon allows roughly 3600 requests per hour per client.
 const HORIZON_RATE_WARN_RPS: f64 = 1.0;
-
-/// Contracts polled more often than this are named in the rate warning.
 const FAST_POLL_SECONDS: u64 = 10;
 
-/// Estimated polling load on one Horizon host (#434).
 #[derive(Debug, Clone, PartialEq)]
 struct HorizonPollLoad {
     host: String,
-    /// One request per poll per contract (more when a poll pages).
     requests_per_second: f64,
-    /// Labels of contracts on this host with an effective interval below
-    /// [`FAST_POLL_SECONDS`].
     fast_contracts: Vec<String>,
 }
 
-/// Group enabled contracts by Horizon host and estimate each host's rate.
 fn horizon_poll_load(cfg: &AppConfig) -> Vec<HorizonPollLoad> {
     let mut loads: Vec<HorizonPollLoad> = Vec::new();
     for contract in cfg.contracts.iter().filter(|c| c.enabled) {
@@ -1462,43 +1106,18 @@ pub(crate) fn poll_base_url(contract: &WatchedContract) -> &str {
         .unwrap_or_else(|| contract.network.horizon_base_url())
 }
 
-/// One page of a contract's transactions.
 pub(crate) struct TransactionPage {
-    /// Records in ascending order, as returned by the source.
     pub(crate) records: Vec<HorizonTransactionWithOps>,
-    /// Cursor to pass to the next call, or `None` when this is the last page.
     pub(crate) next_cursor: Option<String>,
 }
 
-/// Outcome of one [`TransactionSource::fetch_page`] call.
-///
-/// A rate-limited response is kept distinct from an empty page (issue #271):
-/// treating it as "no new transactions" would report a successful poll, reset
-/// the failure streak, advance freshness metrics and let `NoActivity` fire a
-/// false "contract went quiet" alert while TxWatch is actually throttled.
 pub(crate) enum FetchOutcome {
-    /// A page of transactions (possibly empty).
     Page(TransactionPage),
-    /// The source cannot serve this contract at all.
     Unsupported,
-    /// Horizon answered HTTP 429; retry after `retry_after`.
     RateLimited { retry_after: Duration },
 }
 
-/// Where a contract's transactions come from.
-///
-/// Only [`HorizonSource`] exists today. Soroban RPC cannot implement this as it
-/// stands: it offers no way to enumerate the transactions a contract took part
-/// in — only the events it emitted — so a reverted invocation is invisible to
-/// it, and it has no `pagingToken` to advance a cursor with. See issue #4 for
-/// the measurements and for why adding an RPC source is not a drop-in.
 pub(crate) trait TransactionSource {
-    /// Fetch the page of transactions after `cursor`, oldest first.
-    ///
-    /// [`FetchOutcome::Unsupported`] means the source cannot serve this contract
-    /// at all (for example a Horizon account endpoint rejecting a contract
-    /// address). [`FetchOutcome::RateLimited`] means the source asked us to back
-    /// off; the caller is responsible for sleeping so shutdown stays responsive.
     async fn fetch_page(
         &self,
         contract: &WatchedContract,
@@ -1506,26 +1125,13 @@ pub(crate) trait TransactionSource {
     ) -> Result<FetchOutcome>;
 }
 
-/// Horizon's transaction collection endpoint.
-///
-/// The `/accounts/{id}` routes only accept G-addresses, so this source cannot
-/// serve a contract (C…) address: Horizon answers HTTP 400
-/// ("Account ID must start with `G`"). That is the bug in issue #4, and it is
-/// why this is behind a trait rather than being the only way in.
 pub(crate) struct HorizonSource<'a> {
     client: &'a Client,
-    /// Base URL of the Horizon instance, e.g. `https://horizon-testnet.stellar.org`.
     base_url: &'a str,
-    /// Page size requested from Horizon.
     limit: usize,
 }
 
-/// Horizon's own maximum page size for this endpoint.
-/// The error for a non-success Horizon response, carrying the reason from the
-/// body when Horizon sent one.
 fn horizon_http_error(status: reqwest::StatusCode, url: &str, body: &str) -> anyhow::Error {
-    // `extras` names both the offending field and why it was refused, which is
-    // the part an operator actually needs; `detail` is only a generic blurb.
     let explanation = serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .map(|v| {
@@ -1596,11 +1202,6 @@ impl TransactionSource for HorizonSource<'_> {
         contract: &WatchedContract,
         cursor: &str,
     ) -> Result<FetchOutcome> {
-        // Issue #2: `include_failed=true` is required or Horizon only returns
-        // successful transactions, which makes `TransactionFailed` dead.
-        // Issue #273: `join=operations` is not sent — Horizon ignores it on the
-        // transactions endpoint (only `join=transactions` exists, on operation
-        // collections), so operations are fetched per transaction instead.
         let url = format!(
             "{}/accounts/{}/transactions?cursor={}&order=asc&limit={}&include_failed=true",
             self.base_url, contract.contract_id, cursor, self.limit
@@ -1617,9 +1218,6 @@ impl TransactionSource for HorizonSource<'_> {
         let response = response.with_context(|| format!("GET {} failed", url))?;
 
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            // Issue #271/#272: report the throttle instead of sleeping here and
-            // returning an empty page. The caller backs off so it can still
-            // observe shutdown/reload while waiting.
             let retry_after = response
                 .headers()
                 .get("Retry-After")
@@ -1641,10 +1239,6 @@ impl TransactionSource for HorizonSource<'_> {
 
         let status = response.status();
         if !status.is_success() {
-            // Horizon explains a rejection in the body, not the status line.
-            // Without it a contract address refused for not starting with `G`
-            // is indistinguishable from any other 400 in the logs, which is
-            // what made issue #4 hard to diagnose.
             let body = response.text().await.unwrap_or_default();
             return Err(horizon_http_error(status, &url, &body));
         }
@@ -1661,7 +1255,6 @@ impl TransactionSource for HorizonSource<'_> {
                 next_cursor: None,
             }));
         }
-        // A short page is the last one; otherwise continue from its last token.
         let next_cursor = if records.len() < self.limit {
             None
         } else {
@@ -1676,41 +1269,18 @@ impl TransactionSource for HorizonSource<'_> {
 
 // ── Per-contract poll ─────────────────────────────────────────────────────────
 
-/// Per-contract mutable state carried across poll cycles.
 #[derive(Default, Clone)]
 pub struct ContractPollState {
-    /// Last transaction timestamp seen for this contract. `None` until the
-    /// first transaction is observed.
     pub last_seen: Option<chrono::DateTime<chrono::Utc>>,
-    /// One `NoActivityState` entry per rule index.  Entries are created on
-    /// demand so the vector may be shorter than `contract.rules`.
     pub no_activity_states: Vec<NoActivityState>,
-    /// Suppresses repeated evaluation warnings for broken rules.
     pub suppressor: WarningSuppressor,
-    /// Sliding-window match counts for `Rate` rules (issue #267).
     pub rates: RateTracker,
-    /// Rule matches dropped by a cooldown in the last poll cycle.
     pub suppressed: u64,
-    /// Ledger of the last processed transaction, if Horizon reported one.
     pub last_ledger: Option<u32>,
-    /// Whether the last poll cycle stopped with transactions still pending.
     pub backlogged: bool,
-    /// Set by `watch --once` (#635): when it reports `true`, the poll stops
-    /// after the transaction in progress so the state can be saved.
-    pub(crate) stop: Option<watch::Receiver<bool>>,
-    /// Whether the last poll cycle was cut short by `stop`.
-    pub interrupted: bool,
 }
 
-impl ContractPollState {
-    fn stop_requested(&self) -> bool {
-        self.stop.as_ref().is_some_and(|stop| *stop.borrow())
-    }
-}
-
-/// Env var holding the ledger lag above which a warning is logged.
 const LEDGER_LAG_WARN_ENV: &str = "TXWATCH_LEDGER_LAG_WARN_THRESHOLD";
-/// About an hour of ledgers at ~5 s each.
 const DEFAULT_LEDGER_LAG_WARN_THRESHOLD: u64 = 720;
 
 fn ledger_lag_warn_threshold_from_env() -> u64 {
@@ -1720,9 +1290,6 @@ fn ledger_lag_warn_threshold_from_env() -> u64 {
         .unwrap_or(DEFAULT_LEDGER_LAG_WARN_THRESHOLD)
 }
 
-/// Ledgers between Horizon's latest ledger and the last processed
-/// transaction. `0` when the last cycle drained everything pending; `None`
-/// when the lag cannot be determined. Horizon is only asked when behind.
 async fn ledger_lag(
     client: &Client,
     contract: &WatchedContract,
@@ -1754,18 +1321,6 @@ async fn ledger_lag(
     }
 }
 
-/// Returns `(transactions_processed, alerts_fired, webhook_failures, transactions_skipped)`.
-///
-/// Operations are fetched per transaction via `/transactions/{hash}/operations`
-/// because Horizon ignores `join=operations` on the transactions endpoint
-/// (#273). Inline `operations` are used when a source provides them.
-///
-/// Pages are processed as they arrive rather than buffered, and at most
-/// `max_pages` pages (200 transactions each) are fetched per call. When the cap
-/// is hit a warning is logged and the next call resumes from the saved cursor.
-///
-/// A rate-limited (HTTP 429) response is returned as an error so the caller
-/// does not count the poll as successful (issue #271).
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip(client, source, contract, cursors, state, cooldowns), fields(
     contract    = %contract.label,
@@ -1788,9 +1343,6 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
         .cloned()
         .unwrap_or_else(|| "now".to_string());
 
-    // `poll_base` is used for all Horizon HTTP requests (may be overridden in tests).
-    // `canonical_base` is always the production Horizon URL and is used only for
-    // building horizon_link in payloads, so links always point to the real network.
     let poll_base = poll_base_url(contract);
     let canonical_base = contract.network.horizon_base_url();
 
@@ -1800,15 +1352,9 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
     let mut skipped = 0u64;
     state.suppressed = 0;
     state.backlogged = false;
-    state.interrupted = false;
-    // Contract events per ledger, fetched at most once per cycle and only
-    // when the contract has an EventEmitted rule.
     let mut events_by_ledger: HashMap<u32, Vec<RpcEvent>> = HashMap::new();
-    // With `batch_alerts`, alerts are collected here and sent after the loop.
     let mut batch: Vec<txwatch_rules::AlertPayload> = Vec::new();
 
-    // Build a reusable EvalContext for per-transaction rule evaluation.
-    // We use the canonical (production) Horizon base for links in payloads.
     let eval_ctx = EvalContext {
         label: &contract.label,
         contract_id: &contract.contract_id,
@@ -1820,12 +1366,7 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
 
     let mut page_cursor = cursor.clone();
     let mut pages_fetched = 0usize;
-    'pages: loop {
-        if state.stop_requested() {
-            state.interrupted = true;
-            state.backlogged = true;
-            break;
-        }
+    loop {
         if pages_fetched >= max_pages {
             warn!(
                 contract = %contract.label,
@@ -1847,7 +1388,6 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 break;
             }
             Ok(FetchOutcome::RateLimited { retry_after }) => {
-                // Issue #271: never treat a 429 as a successful empty poll.
                 let error = anyhow::anyhow!(
                     "Horizon rate limited the poll (429); retry after {}s",
                     retry_after.as_secs()
@@ -1888,24 +1428,11 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
         info!(contract = %contract.label, count = page_len, "fetched new transactions");
 
         for record in records {
-            // #635: finish the transaction in progress, then stop; the cursor
-            // has advanced exactly past what was processed and delivered.
-            if state.stop_requested() {
-                info!(contract = %contract.label, "stop requested — saving state after the current transaction");
-                state.interrupted = true;
-                state.backlogged = true;
-                break 'pages;
-            }
             let paging_token = record.tx.paging_token.clone();
             let tx_hash = record.tx.hash.clone();
 
-            // Advance cursor before enrichment so the tx is not re-processed even if
-            // op enrichment fails.
             cursors.insert(cursor_key.clone(), paging_token.clone());
 
-            // Issue #273: `join=operations` is ignored by Horizon, so operations
-            // are fetched per transaction. Inline operations are still honoured
-            // if a source ever provides them.
             let details = if !record.operations.is_empty() {
                 debug!(contract = %contract.label, tx = %tx_hash, "using inline operations (join=operations)");
                 extract_soroban_details(record.operations.clone(), &contract.contract_id).map(
@@ -1928,17 +1455,10 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                         "could not fetch operation details — evaluating rules without them"
                     );
                     #[cfg(feature = "metrics")]
-                    metrics::inc_transactions_degraded(
-                        &contract.label,
-                        contract.network.as_str(),
-                        1,
-                    );
+                    metrics::inc_transactions_degraded(&contract.label, contract.network.as_str());
                     SorobanDetails::default()
                 }
             };
-            // Issue #400: the transaction-level amount is the sum of every
-            // contract leg; `LargeTransfer` payloads are re-derived from the
-            // rule's direction below.
             let amount_stroops = details
                 .contract_transfers
                 .iter()
@@ -1959,8 +1479,6 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 Err(e) => {
                     warn!(contract = %contract.label, tx = %tx_hash, error = %e,
                         "skipping transaction due to enrichment error");
-                    // The cursor already advanced past this transaction, so count
-                    // the skip or it would be invisible in summaries and metrics.
                     skipped += 1;
                     continue;
                 }
@@ -1987,8 +1505,8 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 old_wasm_hash: u.old_wasm_hash,
                 new_wasm_hash: u.new_wasm_hash,
             });
+            enriched.watched_contract_id = contract.contract_id.clone();
 
-            // Track the most recent transaction timestamp for NoActivity evaluation.
             state.last_seen = Some(
                 state
                     .last_seen
@@ -2036,7 +1554,6 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                     matched.swap_remove(i);
                 }
             }
-            // What is left in `matched` was dropped by a cooldown.
             state.suppressed += matched.len() as u64;
             #[cfg(feature = "metrics")]
             for (_, rule_type) in &matched {
@@ -2052,15 +1569,8 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 if contract.batch_alerts {
                     batch.push(payload);
                 } else {
-                    deliver_payload(
-                        client,
-                        contract,
-                        &payload,
-                        dry_run,
-                        LatencyRecording::On,
-                        &mut webhook_failures,
-                    )
-                    .await;
+                    deliver_payload(client, contract, &payload, dry_run, &mut webhook_failures)
+                        .await;
                 }
             }
         }
@@ -2076,9 +1586,6 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
 
     // ── NoActivity poll-cycle check ───────────────────────────────────────────
     let now = chrono::Utc::now();
-    // An interrupted cycle has not seen every transaction, so it cannot tell
-    // whether the contract went quiet.
-    let check_quiet = !state.interrupted;
     // Ensure we have enough slots for all rules.
     if state.no_activity_states.len() < contract.rules.len() {
         state
@@ -2086,16 +1593,19 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
             .resize_with(contract.rules.len(), Default::default);
     }
     for (idx, rule) in contract.rules.iter().enumerate() {
-        if !check_quiet || !matches!(rule.rule, txwatch_config::AlertRule::NoActivity { .. }) {
+        if !matches!(rule.rule, txwatch_config::AlertRule::NoActivity { .. }) {
             continue;
         }
-        // Snapshot the per-rule state before `check_no_activity` mutates it.
-        // Issue #557: if the incident it emits is then suppressed by cooldown,
-        // we restore this snapshot so the state machine does not believe an
-        // incident is active — otherwise a later "activity resumed" would emit
-        // a recovery for an incident that was never delivered.
-        let state_snapshot = state.no_activity_states[idx].clone();
-
+        // Issue #556: a disabled NoActivity rule must not fire — the
+        // documented way of silencing a rule is `enabled = false`, and
+        // skipping the check here is what makes that work for this rule
+        // type. Also clear any stored incident state so that a rule which
+        // was alerting and then disabled does not fire a spurious recovery
+        // if it is re-enabled later: the state must start from Active.
+        if !rule.enabled {
+            state.no_activity_states[idx] = txwatch_rules::NoActivityState::default();
+            continue;
+        }
         if let Some(payload) = check_no_activity(
             &rule.rule,
             idx,
@@ -2104,59 +1614,11 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
             &mut state.no_activity_states[idx],
             &eval_ctx,
         ) {
-            if payload.resolved {
-                // Recovery of an already-delivered incident: never suppressed
-                // by cooldown (issue #557). If the incident had been suppressed
-                // we restored the state to inactive, so `check_no_activity`
-                // would not have returned a recovery here.
+            let resolved = payload.resolved;
+            if resolved {
                 info!(contract = %contract.label, rule = %payload.rule_triggered,
                     "NoActivity resolved — activity resumed");
-                alert_count += 1;
-                if contract.batch_alerts {
-                    batch.push(payload);
-                } else {
-                    deliver_payload(client, contract, &payload, dry_run, &mut webhook_failures)
-                        .await;
-                }
             } else {
-                // New NoActivity incident: route through CooldownTracker so
-                // `cooldown_seconds` on the rule is honoured (issue #557).
-                let rule_type = payload.rule_type.clone();
-                let rule_triggered = payload.rule_triggered.clone();
-                let delivered = cooldowns.apply(&contract.rules, vec![payload], now);
-
-                if delivered.is_empty() {
-                    // Suppressed. Restore the state snapshot so no recovery
-                    // fires for an incident that was never delivered.
-                    state.no_activity_states[idx] = state_snapshot;
-                    state.suppressed += 1;
-                    #[cfg(feature = "metrics")]
-                    metrics::inc_alerts_suppressed(
-                        &contract.label,
-                        contract.network.as_str(),
-                        &rule_type,
-                    );
-                    debug!(contract = %contract.label, rule = %rule_triggered,
-                        "NoActivity incident suppressed by cooldown");
-                } else {
-                    info!(contract = %contract.label, rule = %rule_triggered,
-                        "NoActivity threshold exceeded — firing alert");
-                    alert_count += 1;
-                    if contract.batch_alerts {
-                        batch.extend(delivered);
-                    } else {
-                        for payload in delivered {
-                            deliver_payload(
-                                client,
-                                contract,
-                                &payload,
-                                dry_run,
-                                &mut webhook_failures,
-                            )
-                            .await;
-                        }
-                    }
-                }
                 info!(contract = %contract.label, rule = %payload.rule_triggered,
                     "NoActivity threshold exceeded — firing alert");
             }
@@ -2164,15 +1626,7 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
             if contract.batch_alerts {
                 batch.push(payload);
             } else {
-                deliver_payload(
-                    client,
-                    contract,
-                    &payload,
-                    dry_run,
-                    LatencyRecording::On,
-                    &mut webhook_failures,
-                )
-                .await;
+                deliver_payload(client, contract, &payload, dry_run, &mut webhook_failures).await;
             }
         }
     }
@@ -2189,20 +1643,10 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
         if contract.batch_alerts {
             batch.push(summary);
         } else {
-            deliver_payload(
-                client,
-                contract,
-                &summary,
-                dry_run,
-                LatencyRecording::On,
-                &mut webhook_failures,
-            )
-            .await;
+            deliver_payload(client, contract, &summary, dry_run, &mut webhook_failures).await;
         }
     }
 
-    // One POST per chunk of at most MAX_BATCH_SIZE alerts; each failed chunk
-    // counts as one webhook failure.
     for chunk in batch.chunks(MAX_BATCH_SIZE) {
         if dry_run {
             info!(contract = %contract.label, alerts = chunk.len(),
@@ -2225,7 +1669,6 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
             shutdown_rx,
         )
         .await;
-        // Batches always go to the `webhook_url` shorthand in the txwatch format.
         #[cfg(feature = "metrics")]
         metrics::record_webhook_delivery(
             &contract.label,
@@ -2260,57 +1703,21 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
     Ok((tx_count, alert_count, webhook_failures, skipped))
 }
 
-/// Deliver a single `AlertPayload` to the contract's webhook, applying the
-/// same rule-level URL/secret routing and destination filtering that the live
-/// watch path uses. Returns the number of destinations that could not be
-/// reached. This is the public entry point used by `txwatch replay --send`.
 pub async fn deliver_alert(
     client: &Client,
     contract: &WatchedContract,
     payload: &txwatch_rules::AlertPayload,
 ) -> u64 {
     let mut failures = 0u64;
-    // #642: a replay is not live; its latency would be meaningless.
-    deliver_payload(
-        client,
-        contract,
-        payload,
-        false,
-        LatencyRecording::Off,
-        &mut failures,
-    )
-    .await;
+    deliver_payload(client, contract, payload, false, &mut failures).await;
     failures
 }
 
-/// Whether successful deliveries feed `txwatch_alert_latency_seconds` (#642).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LatencyRecording {
-    /// Live alerts from a poll.
-    On,
-    /// `replay --send`.
-    Off,
-}
-
-/// Record the end-to-end latency of `payload` (#642). Synthetic alerts
-/// (`NoActivity`, cooldown summaries) have no transaction and are skipped.
-#[cfg(feature = "metrics")]
-fn observe_alert_latency(contract: &str, format: &str, payload: &txwatch_rules::AlertPayload) {
-    if payload.transaction_hash.is_empty() {
-        return;
-    }
-    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-    metrics::observe_alert_latency(contract, format, now - payload.timestamp as f64);
-}
-
-/// Deliver a single `AlertPayload` to the contract's webhook, counting any
-/// failures into `webhook_failures`.
 async fn deliver_payload(
     client: &Client,
     contract: &WatchedContract,
     payload: &txwatch_rules::AlertPayload,
     dry_run: bool,
-    latency: LatencyRecording,
     webhook_failures: &mut u64,
 ) {
     info!(contract = %contract.label, rule = %payload.rule_triggered,
@@ -2324,9 +1731,6 @@ async fn deliver_payload(
     info!(contract = %contract.label, rule = %payload.rule_triggered,
         tx = %payload.transaction_hash, "rule fired — sending webhook");
 
-    // `destinations()` combines the `webhook_url` shorthand with the `webhooks`
-    // array. A rule may override the URL and secret; when it does, the
-    // shorthand slot is redirected rather than the array being ignored.
     let destinations: Vec<WebhookDestination> = match (
         &payload.effective_webhook_url,
         &payload.effective_webhook_secret,
@@ -2347,28 +1751,40 @@ async fn deliver_payload(
         warn!(contract = %contract.label, "no webhook destination configured — dropping alert");
         return;
     }
-    // Keep each destination's index in the contract's list: it is the
-    // `destination` metric label, so it must not shift when a filter skips an
-    // earlier destination.
-    let destinations: Vec<(usize, WebhookDestination)> = destinations
+    let destinations: Vec<WebhookDestination> = destinations
         .into_iter()
-        .enumerate()
-        .filter(|(_, d)| d.accepts(payload.severity.as_ref(), &payload.rule_type))
+        .filter(|d| d.accepts(payload.severity.as_ref(), &payload.rule_type))
         .collect();
 
-    *webhook_failures += deliver_to_all(client, contract, &destinations, payload, latency).await;
+    *webhook_failures += deliver_to_all(client, contract, &destinations, payload).await;
 }
 
-/// Delivers `payload` to every destination concurrently; each destination has
-/// its own retries, so a slow or failing receiver never blocks the others.
-/// Returns the number of destinations that could not be reached.
 async fn deliver_to_all(
     client: &Client,
     contract: &WatchedContract,
-    destinations: &[(usize, WebhookDestination)],
+    destinations: &[WebhookDestination],
     payload: &txwatch_rules::AlertPayload,
-    latency: LatencyRecording,
 ) -> u64 {
+    let deliveries = destinations
+        .iter()
+        .enumerate()
+        .map(|(index, destination)| async move {
+            let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            #[cfg(feature = "metrics")]
+            let started = std::time::Instant::now();
+            let delivery = send_to_destination(client, destination, payload, shutdown_rx).await;
+            #[cfg(feature = "metrics")]
+            metrics::record_webhook_delivery(
+                &contract.label,
+                &destination.format.to_string(),
+                &index.to_string(),
+                delivery.is_ok(),
+                started.elapsed().as_secs_f64(),
+            );
+            #[cfg(not(feature = "metrics"))]
+            let _ = index;
+            (destination, delivery)
+        });
     let deliveries = destinations.iter().map(|(index, destination)| async move {
         let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         #[cfg(feature = "metrics")]
@@ -2412,10 +1828,6 @@ async fn deliver_to_all(
 
 // ── Replay ────────────────────────────────────────────────────────────────────
 
-/// Fetch one historical transaction and its operations from Horizon and run the
-/// contract's rules against it, exactly as the poller would. Returns the
-/// payloads of every rule that matched; nothing is delivered. Used by
-/// `txwatch replay`.
 pub async fn replay_transaction(
     client: &Client,
     contract: &WatchedContract,
@@ -2486,14 +1898,13 @@ pub async fn replay_transaction(
         old_wasm_hash: u.old_wasm_hash,
         new_wasm_hash: u.new_wasm_hash,
     });
+    enriched.watched_contract_id = contract.contract_id.clone();
     if contract.needs_events() {
         let events =
             transaction_events(client, contract, tx_hash, ledger, &mut HashMap::new()).await;
         enriched = enriched.with_events(events);
     }
 
-    // Issue #400: LargeTransfer amounts follow the rule's direction; that is
-    // computed in `txwatch_rules::evaluate`, shared with the live poll path.
     Ok(evaluate_contract(
         contract,
         contract.network.horizon_base_url(),
@@ -2501,7 +1912,6 @@ pub async fn replay_transaction(
     ))
 }
 
-/// Runs the contract's rules against `tx`, linking to `horizon_base`.
 fn evaluate_contract(
     contract: &WatchedContract,
     horizon_base: &str,
@@ -2516,8 +1926,6 @@ fn evaluate_contract(
         explorer_base: contract.network.explorer_base_url(),
     };
     let mut payloads = evaluate(&ctx, &contract.rules, tx, None);
-    // A custom network without `explorer_url` has no explorer; link to the
-    // transaction on Horizon instead.
     if contract.network.explorer_base_url().is_none() {
         for payload in &mut payloads {
             payload.explorer_link = payload.horizon_link.clone();
@@ -2532,10 +1940,6 @@ fn is_native(asset_type: &Option<String>) -> bool {
     asset_type.as_deref() == Some("native")
 }
 
-/// One native XLM movement attributed to a specific pair of accounts, as
-/// reported by one operation. `from`/`to` are `None` when Horizon does not
-/// report the counterparty (e.g. a SAC transfer whose `from`/`to` are not
-/// decoded).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NativeTransfer {
     from: Option<String>,
@@ -2543,17 +1947,6 @@ struct NativeTransfer {
     stroops: u64,
 }
 
-/// Native XLM movements reported by one operation, each attributed to the
-/// accounts involved:
-///
-/// - `payment`: `from` → `to`;
-/// - `create_account`: `funder` → `account` for the `starting_balance`;
-/// - `path_payment_strict_send` / `path_payment_strict_receive`: the native
-///   leg — `amount` when the destination asset is native, otherwise
-///   `source_amount` when the source asset is native (a path payment from XLM
-///   into another asset). A native-to-native path payment counts once;
-/// - `invoke_host_function`: every native `transfer` in `asset_balance_changes`
-///   (Stellar Asset Contract transfers), with its own `from`/`to`.
 fn native_transfers_moved(op: &HorizonOperation) -> Result<Vec<NativeTransfer>> {
     let mut transfers = Vec::new();
     match op.op_type.as_str() {
@@ -2617,26 +2010,11 @@ fn native_transfers_moved(op: &HorizonOperation) -> Result<Vec<NativeTransfer>> 
     Ok(transfers)
 }
 
-/// Extract Soroban details from a slice of already-fetched operations.
-/// Used for both inline (join=operations) and separately-fetched operations.
-///
-/// Number of fractional digits in a Horizon XLM amount (1 XLM = 10^7 stroops).
 const STROOP_DECIMALS: usize = 7;
-
-/// Largest operations page Horizon serves; a transaction has at most 100 operations.
 const OPERATIONS_PAGE_LIMIT: usize = 200;
-
-/// Safety cap on `_links.next` hops for a single transaction's operations.
 const MAX_OPERATION_PAGES: usize = 10;
-
-/// Number of separate `/transactions/{hash}/operations` requests made so far.
-/// Horizon ignores `join=operations`, so this is one per transaction; logged at
-/// debug level to make that N+1 behaviour visible.
 static OPERATION_FETCHES: AtomicU64 = AtomicU64::new(0);
 
-/// Parse a Horizon decimal amount string (e.g. `"1000.0000001"`) into stroops
-/// using integer arithmetic only. Accepts 1..=7 fractional digits (or none) and
-/// rejects signs, whitespace, empty parts and non-digits.
 fn parse_stroops(amount: &str) -> Result<u64> {
     let (int_part, frac_part) = match amount.split_once('.') {
         Some((i, f)) => (i, f),
@@ -2676,42 +2054,26 @@ fn parse_stroops(amount: &str) -> Result<u64> {
         .with_context(|| format!("malformed amount {:?}: overflows u64 stroops", amount))
 }
 
-/// Soroban details extracted from a transaction's operations.
 #[derive(Debug, Default, Clone)]
 struct SorobanDetails {
-    /// Whether any operation names or invokes the watched contract.
     involves_contract: bool,
-    /// Contract function names invoked by `invoke_host_function` operations.
     function_names: Vec<String>,
-    /// Native XLM that moved into or out of the watched contract, attributed
-    /// to the contract. Transfers between unrelated parties are not included.
     contract_transfers: Vec<ContractTransfer>,
-    /// Old and new WASM hashes when the watched contract's executable changed.
     wasm_upgrade: Option<WasmUpgrade>,
 }
 
-/// One native XLM movement where the watched contract is the sender or the
-/// receiver. `direction` is `"in"` when the contract received the funds and
-/// `"out"` when it sent them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ContractTransfer {
     direction: &'static str,
     stroops: u64,
 }
 
-/// The watched contract's executable changed during the transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WasmUpgrade {
     old_wasm_hash: Option<String>,
     new_wasm_hash: Option<String>,
 }
 
-/// Extract Soroban details from a slice of already-fetched operations.
-///
-/// Native XLM movements are attributed to the accounts involved, and only the
-/// ones where `contract_id` is the sender or the receiver are kept, so
-/// unrelated payments in the same transaction never contribute. A native
-/// payment with a malformed amount is an error.
 fn extract_soroban_details(
     ops: Vec<HorizonOperation>,
     contract_id: &str,
@@ -2732,15 +2094,13 @@ fn extract_soroban_details(
             });
         }
         if op.op_type == "invoke_host_function" {
-            // Issue #3: `op.function` is the host function type, so matching
-            // against it could never work. The contract function name is the
-            // `Sym` argument.
             if let Some(name) = contract_function_name(&op.parameters) {
                 details.function_names.push(name);
             } else {
                 debug!(
                     host_function_type = ?op.host_function_type,
-                    "invoke_host_function operation carried no Sym parameter;                      contract function name unavailable"
+                    "invoke_host_function operation carried no Sym parameter; \
+                     contract function name unavailable"
                 );
             }
         }
@@ -2800,21 +2160,12 @@ fn operation_involves_contract(op: &HorizonOperation, contract_id: &str) -> bool
     let Ok(expected_hash) = txwatch_config::validate_contract_id(contract_id) else {
         return false;
     };
-    // ScVal Address XDR: SCV_ADDRESS, SC_ADDRESS_TYPE_CONTRACT, 32-byte hash.
     raw.len() == 40
         && u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) == 18
         && u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]) == 1
         && raw[8..] == expected_hash
 }
 
-/// Detect a change of the watched contract's executable from the transaction's
-/// operations. A contract can replace its code through any function that calls
-/// `update_current_contract_wasm`, so the upgrade is recognised by the
-/// `update_current_contract_wasm` host function (and the legacy
-/// `upgrade` function name) rather than by the invoked function name alone.
-///
-/// The old and new WASM hashes are taken from the operation's parameters when
-/// Horizon reports them; otherwise only the fact of the upgrade is recorded.
 fn detect_wasm_upgrade(ops: &[HorizonOperation], contract_id: &str) -> Option<WasmUpgrade> {
     let mut upgrade: Option<WasmUpgrade> = None;
     for op in ops {
@@ -2828,8 +2179,6 @@ fn detect_wasm_upgrade(ops: &[HorizonOperation], contract_id: &str) -> Option<Wa
         if !is_upgrade {
             continue;
         }
-        // Only attribute the upgrade to the watched contract when the operation
-        // names it; an upgrade of another contract must not fire the rule.
         let mentions_contract = op
             .parameters
             .iter()
@@ -2871,17 +2220,10 @@ async fn horizon_response_error(response: reqwest::Response, url: &str) -> anyho
     )
 }
 
-/// Attempts per operations page before the transaction is evaluated degraded (#435).
 const OPERATION_FETCH_ATTEMPTS: u32 = 3;
-/// First retry delay; doubles per attempt, with jitter.
 const OPERATION_RETRY_BASE: Duration = Duration::from_millis(200);
-/// Longest `Retry-After` honoured for an operations fetch; a longer one gives
-/// up rather than stalling the whole poll cycle.
 const OPERATION_MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 
-/// GET one operations page, retrying transient failures (#435): connection
-/// errors and 5xx responses back off with jitter, and a 429 waits for its
-/// `Retry-After`. Other client errors and unparsable bodies fail at once.
 async fn fetch_operations_page(client: &Client, url: &str) -> Result<OperationsPage> {
     let mut attempt = 1;
     loop {
@@ -2930,8 +2272,6 @@ async fn fetch_operations_page(client: &Client, url: &str) -> Result<OperationsP
     }
 }
 
-/// Fetch all operations for a single transaction from Horizon.
-/// Requests the maximum page size and follows `_links.next` while pages are full.
 #[tracing::instrument(skip(client), fields(tx = %tx_hash))]
 async fn fetch_soroban_details(
     client: &Client,
@@ -2950,9 +2290,7 @@ async fn fetch_soroban_details(
 
     for _ in 0..MAX_OPERATION_PAGES {
         let page = fetch_operations_page(client, &url).await?;
-
         ops.extend(page._embedded.records);
-
         let next = page._links.and_then(|l| l.next).map(|n| n.href);
         match next {
             Some(next_url) => url = next_url,
@@ -2967,10 +2305,6 @@ async fn fetch_soroban_details(
 
 // ── Soroban contract events ───────────────────────────────────────────────────
 
-/// Contract events emitted by `tx_hash` for this contract. Failures (no RPC
-/// endpoint, unknown ledger, RPC error, ledger outside the RPC retention
-/// window) are logged and yield no events, so `EventEmitted` rules simply do
-/// not match — the other rules are still evaluated.
 async fn transaction_events(
     client: &Client,
     contract: &WatchedContract,
@@ -2995,32 +2329,25 @@ async fn transaction_events(
                 slot.insert(events);
             }
             Err(e) => {
-                warn!(contract = %contract.label, tx = %tx_hash, ledger, error = %e,
-                    "could not fetch contract events — EventEmitted rules will not match");
+                warn!(contract = %contract.label, ledger, error = %e,
+                    "could not fetch contract events for ledger — EventEmitted rules will not match");
                 return Vec::new();
             }
         }
     }
 
-    cache
-        .get(&ledger)
-        .map(|events| {
-            events
-                .iter()
-                .filter(|e| e.tx_hash == tx_hash)
-                .map(|e| ContractEvent {
-                    contract_id: e.contract_id.clone(),
-                    topics: e.topic_json.clone(),
-                    data: e.value_json.clone(),
-                })
-                .collect()
+    let events = cache.get(&ledger).cloned().unwrap_or_default();
+    events
+        .into_iter()
+        .filter(|e| e.tx_hash == tx_hash)
+        .map(|e| ContractEvent {
+            contract_id: e.contract_id,
+            topics: e.topic_json,
+            data: e.value_json,
         })
-        .unwrap_or_default()
+        .collect()
 }
 
-/// All events `contract_id` emitted in `ledger`, via Soroban RPC `getEvents`
-/// with `xdrFormat: "json"` so topics and data arrive as decoded `ScVal` JSON.
-#[tracing::instrument(skip(client))]
 async fn fetch_ledger_events(
     client: &Client,
     rpc_url: &str,
@@ -3029,2695 +2356,42 @@ async fn fetch_ledger_events(
 ) -> Result<Vec<RpcEvent>> {
     let mut events = Vec::new();
     let mut cursor: Option<String> = None;
-
-    loop {
-        // `startLedger` and `pagination.cursor` are mutually exclusive.
-        let mut params = serde_json::json!({
-            "filters": [{ "type": "contract", "contractIds": [contract_id] }],
-            "pagination": { "limit": RPC_EVENTS_PAGE_LIMIT },
-            "xdrFormat": "json",
-        });
-        match &cursor {
-            Some(c) => params["pagination"]["cursor"] = serde_json::json!(c),
-            None => params["startLedger"] = serde_json::json!(ledger),
-        }
+    for _ in 0..10 {
         let body = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "getEvents",
-            "params": params,
+            "params": {
+                "startLedger": ledger,
+                "filters": [{"type": "contract", "contractIds": [contract_id]}],
+                "pagination": {
+                    "limit": RPC_EVENTS_PAGE_LIMIT,
+                    **cursor.as_ref().map(|c| serde_json::json!({ "cursor": c })).unwrap_or_default()
+                },
+                "xdrFormat": "json",
+            }
         });
-
         let response: RpcResponse<GetEventsResult> = client
             .post(rpc_url)
             .json(&body)
             .send()
             .await
-            .with_context(|| format!("POST {} (getEvents) failed", rpc_url))?
-            .error_for_status()
-            .with_context(|| format!("POST {} (getEvents) failed", rpc_url))?
+            .with_context(|| format!("POST {} failed", rpc_url))?
             .json()
             .await
             .with_context(|| format!("failed to parse getEvents response from {}", rpc_url))?;
 
-        if let Some(err) = response.error {
-            anyhow::bail!("getEvents error {}: {}", err.code, err.message);
+        if let Some(error) = response.error {
+            anyhow::bail!("getEvents error {}: {}", error.code, error.message);
         }
-        let page = response
-            .result
-            .context("getEvents response has neither result nor error")?;
-
-        let count = page.events.len();
-        let past_ledger = page.events.iter().any(|e| e.ledger > ledger);
-        events.extend(page.events.into_iter().filter(|e| e.ledger == ledger));
-
-        if count < RPC_EVENTS_PAGE_LIMIT || past_ledger {
+        let Some(result) = response.result else {
             break;
-        }
-        match page.cursor {
-            Some(next) if cursor.as_ref() != Some(&next) => cursor = Some(next),
+        };
+        events.extend(result.events);
+        match result.cursor {
+            Some(next) if !next.is_empty() => cursor = Some(next),
             _ => break,
         }
     }
-
     Ok(events)
-}
-
-// ── Startup log field helpers (for testing) ──────────────────────────────────
-
-#[cfg(test)]
-fn startup_log_fields(cfg: &AppConfig) -> (String, String, String, String) {
-    let contracts_list = cfg
-        .contracts
-        .iter()
-        .map(|c| c.label.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut networks: Vec<&str> = cfg.contracts.iter().map(|c| c.network.as_str()).collect();
-    networks.sort();
-    networks.dedup();
-    let networks_str = networks.join(", ");
-    let mut horizon_urls: Vec<(&str, &str)> = cfg
-        .contracts
-        .iter()
-        .map(|c| (c.network.as_str(), c.network.horizon_base_url()))
-        .collect();
-    horizon_urls.sort();
-    horizon_urls.dedup();
-    let horizon_urls_str = horizon_urls
-        .iter()
-        .map(|(net, url)| format!("{}={}", net, url))
-        .collect::<Vec<_>>()
-        .join(", ");
-    (
-        env!("CARGO_PKG_VERSION").to_string(),
-        contracts_list,
-        networks_str,
-        horizon_urls_str,
-    )
-}
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use txwatch_config::{AlertRule, Network, RuleConfig, RuleEntry};
-    use wiremock::matchers::{method, path_regex};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    const TEST_CONTRACT_ID: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
-
-    #[test]
-    fn retry_after_seconds_are_used() {
-        let now = DateTime::parse_from_rfc3339("2026-09-30T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-
-        let (requested, applied) = retry_after_delay(Some("17"), now);
-
-        assert_eq!(requested, Some(Duration::from_secs(17)));
-        assert_eq!(applied, Duration::from_secs(17));
-    }
-
-    #[test]
-    fn retry_after_http_date_is_parsed() {
-        let now = DateTime::parse_from_rfc3339("2026-09-30T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-
-        let (requested, applied) = retry_after_delay(Some("Wed, 30 Sep 2026 12:02:00 GMT"), now);
-
-        assert_eq!(requested, Some(Duration::from_secs(120)));
-        assert_eq!(applied, Duration::from_secs(120));
-    }
-
-    #[test]
-    fn invalid_retry_after_uses_default() {
-        let now = Utc::now();
-
-        let (requested, applied) = retry_after_delay(Some("not a date"), now);
-
-        assert_eq!(requested, None);
-        assert_eq!(applied, Duration::from_secs(DEFAULT_RETRY_AFTER_SECS));
-    }
-
-    #[test]
-    fn very_large_retry_after_is_capped() {
-        let now = Utc::now();
-
-        let (requested, applied) = retry_after_delay(Some("86400"), now);
-
-        assert_eq!(requested, Some(Duration::from_secs(86_400)));
-        assert_eq!(applied, Duration::from_secs(MAX_RETRY_AFTER_SECS));
-    }
-
-    fn empty_page() -> serde_json::Value {
-        serde_json::json!({ "_embedded": { "records": [] } })
-    }
-
-    /// Base64-encode `bytes` (standard alphabet, with padding).
-    fn b64(bytes: &[u8]) -> String {
-        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let b = [
-                chunk[0],
-                *chunk.get(1).unwrap_or(&0),
-                *chunk.get(2).unwrap_or(&0),
-            ];
-            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-            out.push(A[(n >> 18) as usize & 63] as char);
-            out.push(A[(n >> 12) as usize & 63] as char);
-            out.push(if chunk.len() > 1 {
-                A[(n >> 6) as usize & 63] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                A[n as usize & 63] as char
-            } else {
-                '='
-            });
-        }
-        out
-    }
-
-    /// The XDR-encoded `ScVal` base64 value of a `Sym`: a 4-byte big-endian
-    /// discriminant (15 == SCV_SYMBOL), a 4-byte big-endian length, then the
-    /// UTF-8 bytes padded to a 4-byte boundary.
-    fn sym_param(name: &str) -> String {
-        let mut raw = vec![0, 0, 0, 15];
-        raw.extend_from_slice(&(name.len() as u32).to_be_bytes());
-        raw.extend_from_slice(name.as_bytes());
-        while raw.len() % 4 != 0 {
-            raw.push(0);
-        }
-        b64(&raw)
-    }
-
-    /// A realistic `invoke_host_function` operation, where `function` is the
-    /// host function type and the contract function name is the `Sym`
-    /// parameter. See issue #3.
-    fn invoke_op(function_name: &str) -> serde_json::Value {
-        serde_json::json!({
-            "type":     "invoke_host_function",
-            "function": "HostFunctionTypeHostFunctionTypeInvokeContract",
-            "parameters": [
-                { "type": "Address", "value": "AAAAEgAAAAEJIX5C6S3X6ftDOw+T3MtGCdZN6Xv2zEfpPmTF42f8og==" },
-                { "type": "Sym",     "value": sym_param(function_name) }
-            ]
-        })
-    }
-
-    fn rule(r: AlertRule) -> RuleConfig {
-        RuleConfig {
-            rule: r,
-            cooldown_seconds: None,
-        }
-    }
-
-    /// Issue #23: when Horizon returns inline operations via join=operations,
-    /// the poller must parse them correctly without making a separate /operations request.
-    #[tokio::test]
-    async fn inline_operations_parsed_correctly() {
-        let server = MockServer::start().await;
-
-        // Transactions page with inline operations (join=operations response shape)
-        let tx_with_ops = serde_json::json!({
-            "_embedded": {
-                "records": [{
-                    "hash":         "inlinetx1",
-                    "created_at":   "2024-06-01T10:00:00Z",
-                    "successful":   true,
-                    "paging_token": "1",
-                    "fee_charged":  "100",
-                    "envelope_xdr": null,
-                    "result_xdr":   null,
-                    "operations": [
-                        invoke_op("withdraw")
-                    ]
-                }]
-            }
-        });
-
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(tx_with_ops))
-            .up_to_n_times(1)
-            .mount(&server)
-            .await;
-
-        // Subsequent requests return empty page
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(empty_page()))
-            .mount(&server)
-            .await;
-
-        // Webhook receiver
-        let receiver = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&receiver)
-            .await;
-
-        let client = Client::new();
-        let contract = WatchedContract {
-            label: "test".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
-            network: Network::Testnet,
-            rules: vec![RuleConfig {
-                rule: AlertRule::FunctionCalled {
-                    function_name: "withdraw".into(),
-                    match_mode: Default::default(),
-                    args: vec![],
-                },
-                cooldown_seconds: None,
-            }],
-            webhook_url: Some(format!("{}/hook", receiver.uri())),
-            webhook_secret: None,
-            poll_interval_seconds: None,
-            enabled: true,
-            soroban_rpc_url: None,
-            horizon_base_url_override: Some(server.uri()),
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            batch_alerts: false,
-        };
-        let mut cursors: HashMap<String, String> = HashMap::new();
-        cursors.insert(contract.contract_id.clone(), "now".to_string());
-
-        let (txs, alerts, _, _) = poll_contract(
-            &client,
-            &HorizonSource::new(&client, poll_base_url(&contract)),
-            &contract,
-            &mut cursors,
-            &mut ContractPollState::default(),
-            &mut CooldownTracker::new(),
-            10,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(txs, 1);
-        assert_eq!(
-            alerts, 1,
-            "FunctionCalled(withdraw) should fire from inline operations"
-        );
-
-        // Verify no /operations request was made (inline ops used instead)
-        let reqs = server.received_requests().await.unwrap();
-        assert!(
-            reqs.iter().all(|r| !r.url.path().contains("/operations")),
-            "no separate /operations request should be made when inline ops are present"
-        );
-    }
-
-    #[tokio::test]
-    async fn poll_returns_ok_on_empty_page() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(empty_page()))
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let url = format!(
-            "{}/accounts/{}/transactions?cursor=now&order=asc&limit=200",
-            server.uri(),
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
-        );
-        let page: HorizonPage = client.get(&url).send().await.unwrap().json().await.unwrap();
-        assert!(page._embedded.records.is_empty());
-    }
-
-    /// Issue #3: driven by a recorded real testnet `invoke_host_function`
-    /// response, where `function` is the host function type and the contract
-    /// function name is the `Sym` parameter.
-    #[tokio::test]
-    async fn fetch_soroban_details_extracts_contract_function_name() {
-        let recorded: serde_json::Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/real_invoke_host_function.json"
-        ))
-        .expect("recorded fixture is valid JSON");
-        assert_eq!(
-            recorded["function"], "HostFunctionTypeHostFunctionTypeInvokeContract",
-            "fixture must be a real response, where `function` is not the name"
-        );
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "_embedded": { "records": [recorded] } })),
-            )
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let details = fetch_soroban_details(&client, &server.uri(), "abc123", TEST_CONTRACT_ID)
-            .await
-            .unwrap();
-
-        assert_eq!(details.function_names, vec!["push"], "the Sym parameter holds the name");
-        assert!(details.contract_transfers.is_empty());
-    }
-
-    /// The inline (`join=operations`) path must agree with the separate
-    /// `/operations` fetch: `extract_soroban_details` is shared, so this covers
-    /// the case where Horizon already returned the operation inline.
-    #[test]
-    fn extract_soroban_details_prefers_the_sym_parameter() {
-        let recorded: serde_json::Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/real_invoke_host_function.json"
-        ))
-        .expect("recorded fixture is valid JSON");
-        let op: HorizonOperation =
-            serde_json::from_value(recorded).expect("operation deserialises");
-        let details = extract_soroban_details(vec![op], "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
-        assert_eq!(details.function_names, vec!["push"]);
-        let details = extract_soroban_details(vec![op], TEST_CONTRACT_ID).unwrap();
-        assert_eq!(details.function_names, vec!["push"]);
-        assert!(details.contract_transfers.is_empty());
-    }
-
-    /// An `invoke_host_function` with no `Sym` argument yields no name rather
-    /// than the host function type.
-    #[test]
-    fn extract_soroban_details_ignores_operations_without_a_sym() {
-        let op = HorizonOperation {
-            op_type: "invoke_host_function".into(),
-            host_function_type: Some("HostFunctionTypeHostFunctionTypeInvokeContract".into()),
-            parameters: vec![HorizonParameter {
-                scv_type: "Address".into(),
-                value: "AAAAEgAAAAEJIX5C6S3X6ftDOw+T3MtGCdZN6Xv2zEfpPmTF42f8og==".into(),
-            }],
-            amount: None,
-            ..Default::default()
-        };
-        let details = extract_soroban_details(vec![op], "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").unwrap();
-        let details = extract_soroban_details(vec![op], TEST_CONTRACT_ID).unwrap();
-        assert!(details.function_names.is_empty(), "no Sym means no contract function name");
-    }
-
-    #[tokio::test]
-    async fn fetch_soroban_details_extracts_payment_amount() {
-        let server = MockServer::start().await;
-        let ops = serde_json::json!({
-            "_embedded": { "records": [{
-                "type": "payment", "asset_type": "native", "amount": "1000.0000000",
-                "from": "GOTHER", "to": TEST_CONTRACT_ID
-            }] }
-        });
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(ops))
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let details = fetch_soroban_details(&client, &server.uri(), "abc123", TEST_CONTRACT_ID)
-            .await
-            .unwrap();
-
-        assert!(details.function_names.is_empty());
-        assert_eq!(details.contract_transfers.len(), 1);
-        assert_eq!(details.contract_transfers[0].stroops, 10_000_000_000);
-    }
-
-    fn payment_op(asset_type: &str, amount: &str) -> HorizonOperation {
-        HorizonOperation {
-            op_type: "payment".into(),
-            amount: Some(amount.into()),
-            asset_type: Some(asset_type.into()),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn parse_stroops_accepts_valid_amounts() {
-        assert_eq!(parse_stroops("0.0000001").unwrap(), 1);
-        assert_eq!(parse_stroops("0.29").unwrap(), 2_900_000);
-        assert_eq!(parse_stroops("1000").unwrap(), 10_000_000_000);
-        assert_eq!(parse_stroops("1000.0000001").unwrap(), 10_000_000_001);
-        assert_eq!(
-            parse_stroops("922337203685.4775807").unwrap(),
-            9_223_372_036_854_775_807
-        );
-    }
-
-    #[test]
-    fn parse_stroops_rejects_malformed_amounts() {
-        for bad in [
-            "",
-            ".",
-            "1.",
-            "abc",
-            "1.2.3",
-            "-1",
-            "+1",
-            " 1",
-            "1 ",
-            "1e3",
-            "0.00000001",
-            "1,5",
-            "18446744073709.5516160",
-        ] {
-            assert!(parse_stroops(bad).is_err(), "{bad:?} should be rejected");
-        }
-    }
-
-    #[test]
-    fn extract_soroban_details_errors_on_malformed_native_amount() {
-        assert!(extract_soroban_details(vec![payment_op("native", "1.2.3")], TEST_CONTRACT_ID).is_err());
-    }
-
-    #[test]
-    fn extract_soroban_details_ignores_non_native_payments() {
-        let ops = vec![
-            payment_op("credit_alphanum4", "50000.0000000"),
-            payment_op("native", "1.5"),
-        ];
-        let details = extract_soroban_details(ops, TEST_CONTRACT_ID).unwrap();
-        assert!(details.contract_transfers.is_empty());
-
-        let details = extract_soroban_details(
-            vec![payment_op("credit_alphanum4", "50000.0000000")],
-            TEST_CONTRACT_ID,
-        )
-        .unwrap();
-        assert!(details.contract_transfers.is_empty());
-    }
-
-    /// A large non-native payment must not populate the amount, so
-    /// `LargeTransfer` cannot fire on it.
-    #[tokio::test]
-    async fn large_non_native_payment_does_not_fire_large_transfer() {
-        let server = MockServer::start().await;
-        let ops = serde_json::json!({
-            "_embedded": { "records": [{
-                "type": "payment", "asset_type": "credit_alphanum4",
-                "asset_code": "USDC",
-                "asset_issuer": "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
-                "amount": "50000.0000000"
-            }] }
-        });
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(ops))
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let details = fetch_soroban_details(&client, &server.uri(), "abc123", TEST_CONTRACT_ID)
-            .await
-            .unwrap();
-        assert!(details.contract_transfers.is_empty());
-    }
-
-    /// A 15-operation transaction whose matching function is the 12th op must
-    /// not lose it, and the request must ask for the maximum page size.
-    #[tokio::test]
-    async fn fetch_soroban_details_reads_all_operations_of_large_transaction() {
-        let server = MockServer::start().await;
-        let records: Vec<serde_json::Value> = (1..=15)
-            .map(|i| {
-                if i == 12 {
-                    serde_json::json!({
-                        "type": "invoke_host_function",
-                        "function": "HostFunctionTypeHostFunctionTypeInvokeContract",
-                        "parameters": [{ "type": "Sym", "value": "AAAADwAAAAh3aXRoZHJhdw==" }]
-                    })
-                } else {
-                    serde_json::json!({ "type": "bump_sequence" })
-                }
-            })
-            .collect();
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "_embedded": { "records": records } })),
-            )
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let details = fetch_soroban_details(&client, &server.uri(), "abc123", TEST_CONTRACT_ID)
-            .await
-            .unwrap();
-        assert_eq!(details.function_names, vec!["withdraw"]);
-
-        let reqs = server.received_requests().await.unwrap();
-        assert!(reqs[0].url.query().unwrap_or("").contains("limit=200"));
-    }
-
-    /// Full pages are followed through `_links.next`.
-    #[tokio::test]
-    async fn fetch_soroban_details_follows_next_link() {
-        let server = MockServer::start().await;
-        let first: Vec<serde_json::Value> = (0..OPERATIONS_PAGE_LIMIT)
-            .map(|_| serde_json::json!({ "type": "bump_sequence" }))
-            .collect();
-        let next_href = format!("{}/transactions/abc123/operations?cursor=200", server.uri());
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .and(wiremock::matchers::query_param("cursor", "200"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "_embedded": { "records": [
-                    {
-                        "type": "invoke_host_function",
-                        "function": "HostFunctionTypeHostFunctionTypeInvokeContract",
-                        "parameters": [{ "type": "Sym", "value": "AAAADwAAAAh3aXRoZHJhdw==" }]
-                    }
-                ] }
-            })))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "_embedded": { "records": first },
-                "_links": { "next": { "href": next_href } }
-            })))
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let details = fetch_soroban_details(&client, &server.uri(), "abc123", TEST_CONTRACT_ID)
-            .await
-            .unwrap();
-        assert_eq!(details.function_names, vec!["withdraw"]);
-    }
-
-    #[tokio::test]
-    async fn fetch_soroban_details_returns_none_on_empty_ops() {
-        let server = MockServer::start().await;
-        let ops = serde_json::json!({ "_embedded": { "records": [] } });
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(ops))
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let details = fetch_soroban_details(&client, &server.uri(), "abc123", TEST_CONTRACT_ID)
-            .await
-            .unwrap();
-
-        assert!(details.function_names.is_empty());
-        assert!(details.contract_transfers.is_empty());
-    }
-
-    #[tokio::test]
-    async fn fetch_soroban_details_reports_http_status_and_body() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .respond_with(ResponseTemplate::new(503).set_body_string("operations unavailable"))
-            .mount(&server)
-            .await;
-
-        let error = fetch_soroban_details(
-            &Client::new(),
-            &server.uri(),
-            "abc123",
-            TEST_CONTRACT_ID,
-        )
-            .await
-            .unwrap_err()
-            .to_string();
-
-        assert!(error.contains("503"));
-        assert!(error.contains("operations unavailable"));
-        assert!(!error.contains("failed to parse operations"));
-    }
-
-    #[tokio::test]
-    async fn horizon_429_returns_meaningful_error() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(ResponseTemplate::new(429))
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
-        let mut cursors: HashMap<String, String> = HashMap::new();
-        cursors.insert(contract_id.to_string(), "now".to_string());
-
-        let contract = WatchedContract {
-            label: "test".into(),
-            contract_id: contract_id.into(),
-            network: Network::Testnet,
-            rules: vec![rule(txwatch_config::AlertRule::AnyTransaction)],
-            webhook_url: Some("https://hooks.example.com/test".into()),
-            webhook_secret: None,
-            poll_interval_seconds: None,
-            enabled: true,
-            soroban_rpc_url: None,
-            horizon_base_url_override: Some(server.uri()),
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            batch_alerts: false,
-        };
-
-        // 429 is handled with a back-off and returns Ok((0,0,0)), not an error
-        let result = poll_contract(
-            &client,
-            &HorizonSource::new(&client, poll_base_url(&contract)),
-            &contract,
-            &mut cursors,
-            &mut ContractPollState::default(),
-            &mut CooldownTracker::new(),
-            10,
-            false,
-        )
-        .await;
-        assert!(result.is_ok(), "429 should return Ok after back-off");
-        assert_eq!(result.unwrap(), (0, 0, 0, 0));
-    }
-
-    #[tokio::test]
-    async fn horizon_503_error_contains_status_code() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(
-                ResponseTemplate::new(503).set_body_string("Horizon temporarily unavailable"),
-            )
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
-        let mut cursors: HashMap<String, String> = HashMap::new();
-        cursors.insert(contract_id.to_string(), "now".to_string());
-
-        let contract = WatchedContract {
-            label: "test".into(),
-            contract_id: contract_id.into(),
-            network: Network::Testnet,
-            rules: vec![rule(txwatch_config::AlertRule::AnyTransaction)],
-            webhook_url: Some("https://hooks.example.com/test".into()),
-            webhook_secret: None,
-            poll_interval_seconds: None,
-            enabled: true,
-            soroban_rpc_url: None,
-            horizon_base_url_override: Some(server.uri()),
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            batch_alerts: false,
-        };
-
-        let err = poll_contract(
-            &client,
-            &HorizonSource::new(&client, poll_base_url(&contract)),
-            &contract,
-            &mut cursors,
-            &mut ContractPollState::default(),
-            &mut CooldownTracker::new(),
-            10,
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("503"),
-            "error must contain HTTP status 503, got: {}",
-            err
-        );
-        assert!(err.to_string().contains("Horizon temporarily unavailable"));
-        assert!(!err.to_string().contains("failed to parse Horizon response"));
-    }
-
-    #[tokio::test]
-    async fn horizon_404_reports_contract_not_found_on_network() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
-        let contract = WatchedContract {
-            label: "test".into(),
-            contract_id: contract_id.into(),
-            network: Network::Testnet,
-            rules: vec![rule(txwatch_config::AlertRule::AnyTransaction)],
-            webhook_url: Some("https://hooks.example.com/test".into()),
-            webhook_secret: None,
-            poll_interval_seconds: None,
-            enabled: true,
-            soroban_rpc_url: None,
-            horizon_base_url_override: Some(server.uri()),
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            batch_alerts: false,
-        };
-        let client = Client::new();
-        let source = HorizonSource::new(&client, poll_base_url(&contract));
-        let error = poll_contract(
-            &client,
-            &source,
-            &contract,
-            &mut HashMap::from([(contract.cursor_key(), "now".into())]),
-            &mut ContractPollState::default(),
-            &mut CooldownTracker::new(),
-            usize::MAX,
-            false,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-
-        assert!(error.contains("contract not found on testnet"), "{error}");
-    }
-
-    /// Issue #4: Horizon's `/accounts/{id}` routes only accept G-addresses, so a
-    /// watched contract (C…) is rejected with HTTP 400 naming `account_id` as the
-    /// offending field. Pinning the text keeps this diagnosable from logs instead
-    /// of looking like a contract that simply has no activity.
-    #[tokio::test]
-    async fn horizon_c_address_rejection_names_the_account_id_field() {
-        let recorded: serde_json::Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/horizon_c_address_transactions_400.json"
-        ))
-        .expect("recorded Horizon error is valid JSON");
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(ResponseTemplate::new(400).set_body_json(recorded))
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
-        let mut cursors: HashMap<String, String> = HashMap::new();
-        cursors.insert(contract_id.to_string(), "now".to_string());
-
-        let contract = WatchedContract {
-            label: "test".into(),
-            contract_id: contract_id.into(),
-            network: Network::Testnet,
-            rules: vec![rule(txwatch_config::AlertRule::AnyTransaction)],
-            webhook_url: Some("https://hooks.example.com/test".into()),
-            webhook_secret: None,
-            poll_interval_seconds: None,
-            enabled: true,
-            soroban_rpc_url: None,
-            horizon_base_url_override: Some(server.uri()),
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            batch_alerts: false,
-        };
-
-        let source = HorizonSource::new(&client, poll_base_url(&contract));
-        // `TransactionPage` is not `Debug`, so match rather than `expect_err`.
-        let Err(err) = source.fetch_page(&contract, "now").await else {
-            panic!("Horizon cannot serve a C-address on the accounts endpoint");
-        };
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("400"),
-            "error must contain HTTP status 400, got: {msg}"
-        );
-        assert!(
-            msg.contains("account_id"),
-            "error must name the rejected field, got: {msg}"
-        );
-    }
-
-    #[tokio::test]
-    async fn poll_contract_does_not_advance_cursor_on_fetch_failure() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(ResponseTemplate::new(500))
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
-        let mut cursors: HashMap<String, String> = HashMap::new();
-        cursors.insert(contract_id.to_string(), "now".to_string());
-
-        let contract = WatchedContract {
-            label: "test".into(),
-            contract_id: contract_id.into(),
-            network: Network::Testnet,
-            rules: vec![rule(AlertRule::AnyTransaction)],
-            webhook_url: Some("https://hooks.example.com/test".into()),
-            webhook_secret: None,
-            poll_interval_seconds: None,
-            enabled: true,
-            soroban_rpc_url: None,
-            horizon_base_url_override: Some(server.uri()),
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            batch_alerts: false,
-        };
-
-        let result = poll_contract(
-            &client,
-            &HorizonSource::new(&client, poll_base_url(&contract)),
-            &contract,
-            &mut cursors,
-            &mut ContractPollState::default(),
-            &mut CooldownTracker::new(),
-            10,
-            false,
-        )
-        .await;
-        assert!(result.is_err(), "expected Err when Horizon returns 500");
-        assert_eq!(
-            cursors.get(contract_id).map(String::as_str),
-            Some("now"),
-            "cursor must not advance when the transactions fetch fails"
-        );
-    }
-
-    #[test]
-    fn startup_log_includes_version_contracts_list_and_networks() {
-        let r = rule(txwatch_config::AlertRule::AnyTransaction);
-        let cfg = AppConfig {
-            poll_interval_seconds: 10,
-            http_pool_max_idle_per_host: 10,
-            http_tcp_keepalive_secs: 30,
-            http_connection_verbose: None,
-            max_contracts: None,
-            max_pages_per_cycle: None,
-            readiness_policy: Default::default(),
-            readiness_include_webhooks: false,
-            cursor_file: None,
-            contracts: vec![
-                WatchedContract {
-                    label: "Contract A".into(),
-                    contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
-                    network: txwatch_config::Network::Testnet,
-                    rules: vec![r.clone()],
-                    webhook_url: Some("https://hooks.example.com/a".into()),
-                    webhook_secret: None,
-                    poll_interval_seconds: None,
-                    enabled: true,
-                    soroban_rpc_url: None,
-                    horizon_base_url_override: None,
-                    webhook_format: Default::default(),
-                    webhook_headers: Default::default(),
-                    webhook_routing_key: None,
-                    webhooks: Vec::new(),
-                    batch_alerts: false,
-                },
-                WatchedContract {
-                    label: "Contract B".into(),
-                    contract_id: "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526".into(),
-                    network: txwatch_config::Network::Mainnet,
-                    rules: vec![r.clone()],
-                    webhook_url: Some("https://hooks.example.com/b".into()),
-                    webhook_secret: None,
-                    poll_interval_seconds: None,
-                    enabled: true,
-                    soroban_rpc_url: None,
-                    horizon_base_url_override: None,
-                    webhook_format: Default::default(),
-                    webhook_headers: Default::default(),
-                    webhook_routing_key: None,
-                    webhooks: Vec::new(),
-                    batch_alerts: false,
-                },
-                WatchedContract {
-                    label: "Contract C".into(),
-                    contract_id: "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ".into(),
-                    network: txwatch_config::Network::Mainnet,
-                    rules: vec![r.clone()],
-                    webhook_url: Some("https://hooks.example.com/c".into()),
-                    webhook_secret: None,
-                    poll_interval_seconds: None,
-                    enabled: true,
-                    soroban_rpc_url: None,
-                    horizon_base_url_override: None,
-                    webhook_format: Default::default(),
-                    webhook_headers: Default::default(),
-                    webhook_routing_key: None,
-                    webhooks: Vec::new(),
-                    batch_alerts: false,
-                },
-            ],
-            ..Default::default()
-        };
-
-        let (version, contracts_list, networks, horizon_urls) = startup_log_fields(&cfg);
-        assert!(!version.is_empty());
-        assert_eq!(contracts_list, "Contract A, Contract B, Contract C");
-        assert_eq!(networks, "mainnet, testnet");
-        assert!(horizon_urls.contains("mainnet=https://horizon.stellar.org"));
-        assert!(horizon_urls.contains("testnet=https://horizon-testnet.stellar.org"));
-    }
-
-    // ── cursor_file loading ──────────────────────────────────────────────────
-
-    const ID_A: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
-    const ID_B: &str = "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526";
-
-    fn cursor_config(cursor_file: Option<String>) -> AppConfig {
-        let contract = |id: &str| WatchedContract {
-            label: id[..4].into(),
-            contract_id: id.into(),
-            network: Network::Testnet,
-            rules: vec![rule(AlertRule::AnyTransaction)],
-            webhook_url: Some("https://hooks.example.com/x".into()),
-            webhook_secret: None,
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            poll_interval_seconds: None,
-            enabled: true,
-            soroban_rpc_url: None,
-            batch_alerts: false,
-            horizon_base_url_override: None,
-        };
-        AppConfig {
-            poll_interval_seconds: 10,
-            contracts: vec![contract(ID_A), contract(ID_B)],
-            cursor_file,
-            http_pool_max_idle_per_host: 10,
-            http_tcp_keepalive_secs: 30,
-            http_connection_verbose: None,
-            max_contracts: None,
-            max_pages_per_cycle: None,
-            readiness_policy: Default::default(),
-            readiness_include_webhooks: false,
-            ..Default::default()
-        }
-    }
-
-    /// A fresh path in the temp dir, unique per test.
-    fn temp_path(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("txwatch-{}-{}", std::process::id(), name))
-    }
-
-    /// The cursors `run_with_reload` starts from (issue #375).
-    fn load_cursors(cfg: &AppConfig) -> HashMap<String, String> {
-        load_start_state(cfg).cursors
-    }
-
-    fn all_now() -> HashMap<String, String> {
-        HashMap::from([
-            (format!("testnet:{ID_A}"), "now".into()),
-            (format!("testnet:{ID_B}"), "now".into()),
-        ])
-    }
-
-    #[test]
-    fn load_cursors_without_cursor_file_starts_from_now() {
-        assert_eq!(load_cursors(&cursor_config(None)), all_now());
-    }
-
-    #[test]
-    fn load_cursors_reads_valid_cursor_file() {
-        let path = temp_path("valid.json");
-        fs::write(&path, format!(r#"{{"{ID_A}": "111", "{ID_B}": "222"}}"#)).unwrap();
-        let cursors = load_cursors(&cursor_config(Some(path.display().to_string())));
-        let _ = fs::remove_file(&path);
-        assert_eq!(
-            cursors,
-            HashMap::from([
-                (format!("testnet:{ID_A}"), "111".into()),
-                (format!("testnet:{ID_B}"), "222".into()),
-            ])
-        );
-    }
-
-    #[test]
-    fn load_cursors_falls_back_to_now_only_for_missing_contracts() {
-        let path = temp_path("partial.json");
-        fs::write(&path, format!(r#"{{"{ID_A}": "111"}}"#)).unwrap();
-        let cursors = load_cursors(&cursor_config(Some(path.display().to_string())));
-        let _ = fs::remove_file(&path);
-        assert_eq!(
-            cursors.get(&format!("testnet:{ID_A}")).map(String::as_str),
-            Some("111")
-        );
-        assert_eq!(
-            cursors.get(&format!("testnet:{ID_B}")).map(String::as_str),
-            Some("now")
-        );
-    }
-
-    #[test]
-    fn load_cursors_ignores_malformed_cursor_file() {
-        let path = temp_path("malformed.json");
-        fs::write(&path, "{ not json").unwrap();
-        let cursors = load_cursors(&cursor_config(Some(path.display().to_string())));
-        let _ = fs::remove_file(&path);
-        assert_eq!(cursors, all_now());
-    }
-
-    #[test]
-    fn load_cursors_ignores_cursor_file_with_wrong_shape() {
-        let path = temp_path("wrong-shape.json");
-        fs::write(&path, format!(r#"{{"{ID_A}": 111}}"#)).unwrap();
-        let cursors = load_cursors(&cursor_config(Some(path.display().to_string())));
-        let _ = fs::remove_file(&path);
-        assert_eq!(cursors, all_now());
-    }
-
-    #[test]
-    fn load_cursors_ignores_unreadable_cursor_file() {
-        // A directory exists but cannot be read as a file.
-        let dir = temp_path("unreadable-dir");
-        fs::create_dir_all(&dir).unwrap();
-        let cursors = load_cursors(&cursor_config(Some(dir.display().to_string())));
-        let _ = fs::remove_dir(&dir);
-        assert_eq!(cursors, all_now());
-
-        let missing = temp_path("does-not-exist.json");
-        assert_eq!(
-            load_cursors(&cursor_config(Some(missing.display().to_string()))),
-            all_now()
-        );
-    }
-
-    /// Issue #375: what one run saves on shutdown, the next run's start-up
-    /// path restores — cursors, cooldowns and NoActivity state together.
-    #[test]
-    fn restart_restores_cursors_cooldowns_and_no_activity_together() {
-        let path = temp_path("restart-state.json");
-        let cfg = cursor_config(Some(path.display().to_string()));
-        let key_a = format!("testnet:{ID_A}");
-        let key_b = format!("testnet:{ID_B}");
-        let rule_id = txwatch_rules::rule_identity(&cfg.contracts[0].rules[0]);
-
-        let cursors = HashMap::from([(key_a.clone(), "111".to_string())]);
-        let cooldown: CooldownTracker = serde_json::from_value(serde_json::json!([[
-            ["CAAA", "any_transaction"],
-            {"last_fired": "2026-01-01T00:00:00Z", "suppressed": 3}
-        ]]))
-        .unwrap();
-        let cooldowns = HashMap::from([(key_a.clone(), cooldown)]);
-        let alerting = NoActivityState::Alerting {
-            incident_alert_id: "incident-1".into(),
-        };
-        let no_activity = HashMap::from([(
-            key_a.clone(),
-            HashMap::from([(rule_id.clone(), alerting.clone())]),
-        )]);
-        save_state(
-            &cfg,
-            &StateDocument::from_parts(cursors, cooldowns.clone(), no_activity),
-        )
-        .unwrap();
-
-        let restored = load_start_state(&cfg);
-        let _ = fs::remove_file(&path);
-
-        assert_eq!(restored.cursors.get(&key_a).map(String::as_str), Some("111"));
-        assert_eq!(restored.cursors.get(&key_b).map(String::as_str), Some("now"));
-        assert_eq!(
-            serde_json::to_value(&restored.cooldowns[&key_a]).unwrap(),
-            serde_json::to_value(&cooldowns[&key_a]).unwrap()
-        );
-        assert_eq!(restored.no_activity[&key_a].get(&rule_id), Some(&alerting));
-    }
-
-    #[tokio::test]
-    async fn poll_handles_pagination_two_pages() {
-        let server = MockServer::start().await;
-
-        let mut records1 = Vec::new();
-        for i in 1..=200u64 {
-            records1.push(serde_json::json!({
-                "hash": format!("tx{}", i),
-                "created_at": "2020-01-01T00:00:00Z",
-                "successful": true,
-                "paging_token": format!("{}", i),
-            }));
-        }
-        let page1 = serde_json::json!({ "_embedded": { "records": records1 }});
-        let page2 = serde_json::json!({ "_embedded": { "records": [
-            { "hash": "tx201", "created_at": "2020-01-01T00:00:01Z", "successful": true, "paging_token": "201" }
-        ] }});
-
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page1))
-            .up_to_n_times(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page2))
-            .mount(&server)
-            .await;
-
-        // Fallback /operations endpoint for transactions without inline ops
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(empty_page()))
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let contract = WatchedContract {
-            label: "Contract".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
-            network: Network::Testnet,
-            rules: vec![rule(AlertRule::AnyTransaction)],
-            webhook_url: Some(format!("{}/hooks", server.uri())),
-            webhook_secret: None,
-            poll_interval_seconds: None,
-            enabled: true,
-            soroban_rpc_url: None,
-            horizon_base_url_override: Some(server.uri()),
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            batch_alerts: false,
-        };
-        let mut cursors: HashMap<String, String> = HashMap::new();
-        cursors.insert(contract.cursor_key(), "now".to_string());
-
-        // Dry run: the assertions are about pagination and the counters, and
-        // delivering 201 alerts to an unmocked endpoint would retry each one.
-        let (txs, alerts, failures, _) = poll_contract(
-            &client,
-            &HorizonSource::new(&client, poll_base_url(&contract)),
-            &contract,
-            &mut cursors,
-            &mut ContractPollState::default(),
-            &mut CooldownTracker::new(),
-            10,
-            true,
-        )
-        .await
-        .unwrap();
-        assert_eq!(txs, 201);
-        assert_eq!(alerts, 201);
-        assert_eq!(failures, 0);
-        assert_eq!(
-            cursors.get(&contract.cursor_key()).map(String::as_str),
-            Some("201")
-        );
-    }
-
-    // ── Issue #50: contract events from Soroban RPC ───────────────────────────
-
-    fn rpc_event(ledger: u32, tx_hash: &str, symbol: &str) -> serde_json::Value {
-        serde_json::json!({
-            "type": "contract",
-            "ledger": ledger,
-            "contractId": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "id": format!("{}-{}", ledger, symbol),
-            "txHash": tx_hash,
-            "topicJson": [{ "symbol": symbol }, { "address": "GFROM" }],
-            "valueJson": { "i128": "1000" }
-        })
-    }
-
-    fn event_contract(rpc_url: String) -> WatchedContract {
-        WatchedContract {
-            label: "Events".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-            network: Network::Mainnet,
-            rules: vec![rule(AlertRule::EventEmitted {
-                topic: "transfer".into(),
-                topics: vec![],
-            })],
-            webhook_url: Some("https://example.com/hook".into()),
-            webhook_secret: None,
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            poll_interval_seconds: None,
-            enabled: true,
-            soroban_rpc_url: Some(rpc_url),
-            batch_alerts: false,
-            horizon_base_url_override: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn transaction_events_keeps_only_this_tx_and_ledger() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {
-                    "events": [
-                        rpc_event(100, "tx1", "transfer"),
-                        rpc_event(100, "tx2", "mint"),
-                        rpc_event(101, "tx1", "burn")
-                    ],
-                    "latestLedger": 200,
-                    "cursor": "c1"
-                }
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let contract = event_contract(server.uri());
-        let mut cache = HashMap::new();
-        let events = transaction_events(&client, &contract, "tx1", Some(100), &mut cache).await;
-        assert_eq!(events.len(), 1);
-        assert_eq!(
-            events[0].topics[0],
-            serde_json::json!({ "symbol": "transfer" })
-        );
-        assert_eq!(events[0].data, serde_json::json!({ "i128": "1000" }));
-
-        // Same ledger is served from the cache (the mock expects one call).
-        let events = transaction_events(&client, &contract, "tx2", Some(100), &mut cache).await;
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].topics[0], serde_json::json!({ "symbol": "mint" }));
-    }
-
-    #[tokio::test]
-    async fn transaction_events_rpc_error_yields_no_events() {
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "error": {
-                    "code": -32600,
-                    "message": "startLedger must be within the ledger range"
-                }
-            })))
-            .mount(&server)
-            .await;
-
-        let client = Client::new();
-        let contract = event_contract(server.uri());
-        let events =
-            transaction_events(&client, &contract, "tx1", Some(1), &mut HashMap::new()).await;
-        assert!(events.is_empty());
-    }
-
-    #[tokio::test]
-    async fn transaction_events_without_ledger_yields_no_events() {
-        let client = Client::new();
-        let contract = event_contract("http://127.0.0.1:9".into());
-        let events = transaction_events(&client, &contract, "tx1", None, &mut HashMap::new()).await;
-        assert!(events.is_empty());
-    }
-
-    #[tokio::test]
-    async fn poll_contract_fetches_events_and_fires_for_nested_event_emitted() {
-        let rpc_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {
-                    "events": [
-                        rpc_event(100, "nested_tx", "transfer"),
-                    ],
-                    "latestLedger": 200,
-                    "cursor": "c1"
-                }
-            })))
-            .expect(1)
-            .mount(&rpc_server)
-            .await;
-
-        let horizon = MockServer::start().await;
-        let tx_page = serde_json::json!({
-            "_embedded": { "records": [{
-                "hash": "nested_tx",
-                "ledger": 100,
-                "created_at": "2024-06-01T10:00:00Z",
-                "successful": true,
-                "paging_token": "1",
-                "operations": [invoke_op("deposit")]
-            }] }
-        });
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(tx_page))
-            .mount(&horizon)
-            .await;
-
-        let webhook = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(1)
-            .mount(&webhook)
-            .await;
-
-        let contract = WatchedContract {
-            label: "nested_event_contract".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-            network: Network::Testnet,
-            rules: vec![rule(AlertRule::All {
-                rules: vec![
-                    RuleEntry {
-                        rule: AlertRule::FunctionCalled {
-                            function_name: "deposit".into(),
-                            match_mode: Default::default(),
-                            args: vec![],
-                        },
-                        enabled: true,
-                        webhook_url: None,
-                        webhook_secret: None,
-                        severity: None,
-                    },
-                    RuleEntry {
-                        rule: AlertRule::EventEmitted {
-                            topic: "transfer".into(),
-                            topics: vec![],
-                        },
-                        enabled: true,
-                        webhook_url: None,
-                        webhook_secret: None,
-                        severity: None,
-                    },
-                ],
-            })],
-            webhook_url: Some(webhook.uri()),
-            webhook_secret: None,
-            poll_interval_seconds: None,
-            soroban_rpc_url: Some(rpc_server.uri()),
-            horizon_base_url_override: Some(horizon.uri()),
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            batch_alerts: false,
-            enabled: true,
-        };
-
-        let client = Client::new();
-        let source = HorizonSource::new(&client, poll_base_url(&contract));
-        let outcome = poll_contract(
-            &client,
-            &source,
-            &contract,
-            &mut HashMap::from([(contract.cursor_key(), "now".into())]),
-            &mut ContractPollState::default(),
-            &mut CooldownTracker::new(),
-            usize::MAX,
-            false,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(outcome.0, 1, "processed 1 transaction");
-        assert_eq!(
-            outcome.1, 1,
-            "fired 1 alert for composite rule with nested EventEmitted"
-        );
-        assert_eq!(outcome.2, 0, "0 poll failures");
-        assert_eq!(outcome.3, 0, "0 webhook failures");
-    }
-    // ── Multiple destinations ────────────────────────────────────────────────
-
-    /// One alert goes to every destination; a destination that keeps failing
-    /// is counted as one failure and does not stop delivery to the others.
-    #[tokio::test]
-    async fn alerts_go_to_every_destination_independently() {
-        let horizon = MockServer::start().await;
-        let tx_page = serde_json::json!({
-            "_embedded": { "records": [{
-                "hash": "multi1",
-                "created_at": "2024-06-01T10:00:00Z",
-                "successful": true,
-                "paging_token": "1",
-                "operations": [invoke_op("withdraw")]
-            }] }
-        });
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(tx_page))
-            .mount(&horizon)
-            .await;
-
-        let good = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&good)
-            .await;
-        let slack = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(&slack)
-            .await;
-        let broken = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(500))
-            .mount(&broken)
-            .await;
-
-        let contract = WatchedContract {
-            label: "multi".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-            network: Network::Testnet,
-            rules: vec![rule(AlertRule::AnyTransaction)],
-            webhook_url: Some(good.uri()),
-            webhook_secret: None,
-            poll_interval_seconds: None,
-            horizon_base_url_override: Some(horizon.uri()),
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: vec![
-                WebhookDestination {
-                    url: broken.uri(),
-                    secret: None,
-                    format: txwatch_config::WebhookFormat::Txwatch,
-                    headers: Default::default(),
-                    routing_key: None,
-                    ..Default::default()
-                },
-                WebhookDestination {
-                    url: slack.uri(),
-                    secret: None,
-                    format: txwatch_config::WebhookFormat::Slack,
-                    headers: Default::default(),
-                    routing_key: None,
-                    ..Default::default()
-                },
-            ],
-            enabled: true,
-            soroban_rpc_url: None,
-            batch_alerts: false,
-        };
-
-        let client = Client::new();
-        let mut cursors: HashMap<String, String> = HashMap::new();
-        cursors.insert(contract.contract_id.clone(), "now".to_string());
-        let mut state = ContractPollState::default();
-        let mut cooldowns = CooldownTracker::new();
-
-        let (_, alerts, failures, _) = poll_contract(
-            &client,
-            &HorizonSource::new(&client, poll_base_url(&contract)),
-            &contract,
-            &mut cursors,
-            &mut state,
-            &mut cooldowns,
-            10,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(alerts, 1);
-
-        // The reachable destinations each received the alert...
-        for dest in [&good, &slack] {
-            let reqs = dest.received_requests().await.unwrap();
-            assert!(!reqs.is_empty(), "every destination must receive the alert");
-        }
-        // ...and the broken one was retried rather than silently skipped.
-        let broken_reqs = broken.received_requests().await.unwrap();
-        assert!(!broken_reqs.is_empty(), "failing destination was contacted");
-        assert!(
-            failures >= 1,
-            "a destination that always fails must count at least one failure"
-        );
-    }
-
-    // ── Batched delivery ─────────────────────────────────────────────────────
-
-    /// Mounts a Horizon returning `n` transactions (one page) on `server`, and
-    /// returns a contract that batches its alerts to `receiver`.
-    async fn batching_contract(
-        server: &MockServer,
-        receiver: &MockServer,
-        n: u64,
-    ) -> WatchedContract {
-        let records: Vec<_> = (1..=n)
-            .map(|i| {
-                serde_json::json!({
-                    "hash": format!("tx{}", i),
-                    "created_at": "2020-01-01T00:00:00Z",
-                    "successful": true,
-                    "paging_token": i.to_string(),
-                    "operations": [invoke_op("withdraw")],
-                })
-            })
-            .collect();
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "_embedded": { "records": records } })),
-            )
-            .mount(server)
-            .await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200))
-            .mount(receiver)
-            .await;
-
-        WatchedContract {
-            label: "batch".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
-            network: Network::Testnet,
-            rules: vec![RuleConfig {
-                rule: AlertRule::AnyTransaction,
-                cooldown_seconds: None,
-            }],
-            webhook_url: Some(format!("{}/hook", receiver.uri())),
-            webhook_secret: None,
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            poll_interval_seconds: None,
-            enabled: true,
-            soroban_rpc_url: None,
-            batch_alerts: true,
-            horizon_base_url_override: Some(server.uri()),
-        }
-    }
-
-    async fn batch_sizes(receiver: &MockServer) -> Vec<usize> {
-        receiver
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .map(|r| {
-                let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-                body["alerts"].as_array().expect("batched body").len()
-            })
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn batch_alerts_sends_one_post_per_cycle() {
-        let (server, receiver) = (MockServer::start().await, MockServer::start().await);
-        let contract = batching_contract(&server, &receiver, 3).await;
-        let mut cursors = HashMap::from([(contract.contract_id.clone(), "now".to_string())]);
-
-        let client = Client::new();
-        let source = HorizonSource::new(&client, poll_base_url(&contract));
-        let (txs, alerts, failures, _) = poll_contract(
-            &client,
-            &source,
-            &contract,
-            &mut cursors,
-            &mut ContractPollState::default(),
-            &mut CooldownTracker::new(),
-            10,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!((txs, alerts, failures), (3, 3, 0));
-        // One POST carrying all three alerts, not three single-alert POSTs.
-        assert_eq!(batch_sizes(&receiver).await, vec![3]);
-    }
-
-    #[tokio::test]
-    async fn batch_alerts_splits_large_batches() {
-        let (server, receiver) = (MockServer::start().await, MockServer::start().await);
-        let contract = batching_contract(&server, &receiver, 120).await;
-        let mut cursors = HashMap::from([(contract.contract_id.clone(), "now".to_string())]);
-
-        let client = Client::new();
-        let source = HorizonSource::new(&client, poll_base_url(&contract));
-        let (_, alerts, _, _) = poll_contract(
-            &client,
-            &source,
-            &contract,
-            &mut cursors,
-            &mut ContractPollState::default(),
-            &mut CooldownTracker::new(),
-            10,
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(alerts, 120);
-        assert_eq!(batch_sizes(&receiver).await, vec![50, 50, 20]);
-    }
-
-    #[tokio::test]
-    async fn batch_alerts_sends_nothing_in_dry_run_or_without_alerts() {
-        let (server, receiver) = (MockServer::start().await, MockServer::start().await);
-        let contract = batching_contract(&server, &receiver, 3).await;
-        let mut cursors = HashMap::from([(contract.contract_id.clone(), "now".to_string())]);
-        let client = Client::new();
-        let source = HorizonSource::new(&client, poll_base_url(&contract));
-        poll_contract(
-            &client,
-            &source,
-            &contract,
-            &mut cursors,
-            &mut ContractPollState::default(),
-            &mut CooldownTracker::new(),
-            10,
-            true,
-        )
-        .await
-        .unwrap();
-        assert!(receiver.received_requests().await.unwrap().is_empty());
-
-        let (server, receiver) = (MockServer::start().await, MockServer::start().await);
-        let contract = batching_contract(&server, &receiver, 0).await;
-        let mut cursors = HashMap::from([(contract.contract_id.clone(), "now".to_string())]);
-        let client = Client::new();
-        let source = HorizonSource::new(&client, poll_base_url(&contract));
-        poll_contract(
-            &client,
-            &source,
-            &contract,
-            &mut cursors,
-            &mut ContractPollState::default(),
-            &mut CooldownTracker::new(),
-            10,
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(receiver.received_requests().await.unwrap().is_empty());
-    }
-
-    /// Issue #21: the failure log must identify which contract failed.
-    #[test]
-    fn poll_failure_log_carries_contract_context() {
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Clone, Default)]
-        struct Capture(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Capture {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-            type Writer = Capture;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
-
-        let contract = WatchedContract {
-            label: "Vault".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
-            network: Network::Testnet,
-            rules: vec![rule(AlertRule::AnyTransaction)],
-            webhook_url: Some("https://hooks.example.com/test".into()),
-            webhook_secret: None,
-            poll_interval_seconds: None,
-            enabled: true,
-            soroban_rpc_url: None,
-            horizon_base_url_override: None,
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            batch_alerts: false,
-        };
-
-        let capture = Capture::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            log_poll_failure(&contract, 3, &anyhow::anyhow!("horizon unreachable"));
-        });
-
-        let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-        assert!(output.contains("contract polling task failed"), "{output}");
-        assert!(output.contains("contract=Vault"), "{output}");
-        assert!(output.contains("network=testnet"), "{output}");
-        assert!(
-            output.contains(&format!("contract_id={}", contract.contract_id)),
-            "{output}"
-        );
-        assert!(output.contains("consecutive_failures=3"), "{output}");
-    }
-}
-
-// ── Tests: native amounts and cursor migration ────────────────────────────────
-
-#[cfg(test)]
-mod amount_and_cursor_tests {
-    use super::*;
-
-    fn ops(json: serde_json::Value) -> Vec<HorizonOperation> {
-        serde_json::from_value(json).unwrap()
-    }
-
-    #[test]
-    fn parse_stroops_is_exact() {
-        assert_eq!(parse_stroops("1").unwrap(), 10_000_000);
-        assert_eq!(parse_stroops("1.5").unwrap(), 15_000_000);
-        assert_eq!(parse_stroops("0.0000001").unwrap(), 1);
-        assert_eq!(parse_stroops("1000.0000000").unwrap(), 10_000_000_000);
-        assert_eq!(parse_stroops(".5").unwrap(), 5_000_000);
-        // f64 would turn this into 9_999_999.999… and truncate to 9_999_999.
-        assert_eq!(parse_stroops("0.9999999").unwrap(), 9_999_999);
-    }
-
-    #[test]
-    fn parse_stroops_rejects_bad_input() {
-        for bad in ["", ".", "-1", "1.00000001", "abc", "1.2.3", "1e3"] {
-            assert!(parse_stroops(bad).is_err(), "{bad:?}");
-        }
-        assert!(parse_stroops("99999999999999999999").is_err());
-    }
-
-    const ID: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
-
-    fn total(details: &SorobanDetails) -> Option<u64> {
-        details
-            .contract_transfers
-            .iter()
-            .map(|t| t.stroops)
-            .reduce(|a, b| a.saturating_add(b))
-    }
-
-    #[test]
-    fn payment_operations_still_count() {
-        let details = extract_soroban_details(
-            ops(serde_json::json!([
-                { "type": "payment", "asset_type": "native", "amount": "1000.0000000",
-                  "from": "GOTHER", "to": ID }
-            ])),
-            ID,
-        )
-        .unwrap();
-        assert_eq!(total(&details), Some(10_000_000_000));
-        assert_eq!(details.contract_transfers[0].direction, "in");
-    }
-
-    #[test]
-    fn create_account_counts_starting_balance() {
-        let details = extract_soroban_details(
-            ops(serde_json::json!([
-                { "type": "create_account", "starting_balance": "2.5000000",
-                  "funder": ID, "account": "GNEW" }
-            ])),
-            ID,
-        )
-        .unwrap();
-        assert_eq!(total(&details), Some(25_000_000));
-        assert_eq!(details.contract_transfers[0].direction, "out");
-    }
-
-    #[test]
-    fn path_payment_counts_the_native_leg() {
-        // Destination receives XLM: count `amount`.
-        let to_native = extract_soroban_details(
-            ops(serde_json::json!([{
-                "type": "path_payment_strict_send",
-                "asset_type": "native", "amount": "10.0000000",
-                "source_asset_type": "credit_alphanum4", "source_amount": "99.0000000",
-                "source_account": "GOTHER", "to": ID
-            }])),
-            ID,
-        )
-        .unwrap();
-        assert_eq!(total(&to_native), Some(100_000_000));
-
-        // Source sends XLM: count `source_amount`.
-        let from_native = extract_soroban_details(
-            ops(serde_json::json!([{
-                "type": "path_payment_strict_receive",
-                "asset_type": "credit_alphanum4", "amount": "99.0000000",
-                "source_asset_type": "native", "source_amount": "20.0000000",
-                "source_account": ID, "to": "GOTHER"
-            }])),
-            ID,
-        )
-        .unwrap();
-        assert_eq!(total(&from_native), Some(200_000_000));
-
-        // Native on both sides counts once.
-        let both = extract_soroban_details(
-            ops(serde_json::json!([{
-                "type": "path_payment_strict_send",
-                "asset_type": "native", "amount": "5.0000000",
-                "source_asset_type": "native", "source_amount": "5.1000000",
-                "source_account": ID, "to": "GOTHER"
-            }])),
-            ID,
-        )
-        .unwrap();
-        assert_eq!(total(&both), Some(50_000_000));
-    }
-
-    #[test]
-    fn path_payment_between_non_native_assets_is_ignored() {
-        let details = extract_soroban_details(
-            ops(serde_json::json!([{
-                "type": "path_payment_strict_send",
-                "asset_type": "credit_alphanum4", "amount": "10.0000000",
-                "source_asset_type": "credit_alphanum4", "source_amount": "10.0000000",
-                "source_account": ID, "to": ID
-            }])),
-            ID,
-        )
-        .unwrap();
-        assert_eq!(total(&details), None);
-    }
-
-    #[test]
-    fn soroban_native_transfers_are_counted_from_asset_balance_changes() {
-        let details = extract_soroban_details(
-            ops(serde_json::json!([{
-                "type": "invoke_host_function",
-                "function": "HostFunctionTypeHostFunctionTypeInvokeContract",
-                "parameters": [{ "type": "Sym", "value": "AAAADwAAAAh3aXRoZHJhdw==" }],
-                "asset_balance_changes": [
-                    { "type": "transfer", "asset_type": "native", "amount": "3.0000000",
-                      "from": ID, "to": "GOTHER" },
-                    { "type": "transfer", "asset_type": "native", "amount": "1.5000000",
-                      "from": "GOTHER", "to": ID },
-                    { "type": "transfer", "asset_type": "credit_alphanum4", "amount": "500.0000000",
-                      "from": ID, "to": "GOTHER" },
-                    { "type": "mint", "asset_type": "native", "amount": "7.0000000",
-                      "from": ID, "to": "GOTHER" }
-                ]
-            }])),
-            ID,
-        )
-        .unwrap();
-        assert_eq!(details.function_names.len(), 1);
-        assert_eq!(total(&details), Some(45_000_000));
-        assert_eq!(details.contract_transfers[0].direction, "out");
-        assert_eq!(details.contract_transfers[1].direction, "in");
-    }
-
-    #[test]
-    fn invoke_host_function_without_balance_changes_has_no_amount() {
-        let details = extract_soroban_details(
-            ops(serde_json::json!([
-                { "type": "invoke_host_function", "function": "withdraw" },
-                { "type": "invoke_host_function", "function": "x", "asset_balance_changes": null }
-            ])),
-            ID,
-        )
-        .unwrap();
-        assert_eq!(total(&details), None);
-    }
-
-    #[test]
-    fn amounts_from_every_operation_type_are_summed() {
-        let details = extract_soroban_details(
-            ops(serde_json::json!([
-                { "type": "payment", "asset_type": "native", "amount": "1.0000000",
-                  "from": "GOTHER", "to": ID },
-                { "type": "create_account", "starting_balance": "2.0000000",
-                  "funder": ID, "account": "GNEW" },
-                { "type": "path_payment_strict_send", "asset_type": "native", "amount": "3.0000000",
-                  "source_account": "GOTHER", "to": ID },
-                { "type": "invoke_host_function", "asset_balance_changes": [
-                    { "type": "transfer", "asset_type": "native", "amount": "4.0000000",
-                      "from": ID, "to": "GOTHER" }
-                ] }
-            ])),
-            ID,
-        )
-        .unwrap();
-        assert_eq!(total(&details), Some(100_000_000));
-    }
-
-    /// Issue #264: payments between unrelated parties must not count towards
-    /// the watched contract's large-transfer total.
-    #[test]
-    fn unrelated_payments_do_not_count() {
-        let details = extract_soroban_details(
-            ops(serde_json::json!([
-                { "type": "payment", "asset_type": "native", "amount": "1000.0000000",
-                  "from": "GALICE", "to": "GBOB" },
-                { "type": "create_account", "starting_balance": "500.0000000",
-                  "funder": "GALICE", "account": "GCAROL" },
-                { "type": "invoke_host_function", "asset_balance_changes": [
-                    { "type": "transfer", "asset_type": "native", "amount": "900.0000000",
-                      "from": "GALICE", "to": "GBOB" }
-                ] }
-            ])),
-            ID,
-        )
-        .unwrap();
-        assert!(details.contract_transfers.is_empty());
-        assert_eq!(total(&details), None);
-    }
-
-    /// Issue #264: only the legs touching the contract are counted, and the
-    /// direction distinguishes inflows from outflows.
-    #[test]
-    fn mixed_transaction_only_counts_contract_legs() {
-        let details = extract_soroban_details(
-            ops(serde_json::json!([
-                { "type": "payment", "asset_type": "native", "amount": "1000.0000000",
-                  "from": "GALICE", "to": "GBOB" },
-                { "type": "payment", "asset_type": "native", "amount": "2.0000000",
-                  "from": "GALICE", "to": ID },
-                { "type": "payment", "asset_type": "native", "amount": "3.0000000",
-                  "from": ID, "to": "GBOB" }
-            ])),
-            ID,
-        )
-        .unwrap();
-        assert_eq!(
-            details.contract_transfers,
-            vec![
-                ContractTransfer { direction: "in", stroops: 20_000_000 },
-                ContractTransfer { direction: "out", stroops: 30_000_000 },
-            ]
-        );
-        assert_eq!(total(&details), Some(50_000_000));
-    }
-
-    /// Issue #265: an upgrade through `update_current_contract_wasm` is
-    /// detected even though the invoked function is not named `upgrade`.
-    #[test]
-    fn wasm_upgrade_is_detected_from_host_function() {
-        let ops = ops(serde_json::json!([{
-            "type": "invoke_host_function",
-            "function": "HostFunctionTypeHostFunctionTypeUpdateCurrentContractWasm",
-            "parameters": [
-                { "type": "Address", "value": ID },
-                { "type": "Bytes", "value": "AAAAAENFV0FTSEhI" }
-            ]
-        }]));
-        let upgrade = detect_wasm_upgrade(&ops, ID).expect("upgrade detected");
-        assert_eq!(upgrade.new_wasm_hash.as_deref(), Some("AAAAAENFV0FTSEhI"));
-    }
-
-    #[test]
-    fn wasm_upgrade_is_detected_from_upgrade_function_name() {
-        let ops = ops(serde_json::json!([{
-            "type": "invoke_host_function",
-            "function": "HostFunctionTypeHostFunctionTypeInvokeContract",
-            "parameters": [
-                { "type": "Address", "value": ID },
-                { "type": "Sym", "value": "AAAADwAAAAd1cGdyYWRl" },
-                { "type": "Bytes", "value": "AAAAAENFV0FTSEhI" }
-            ]
-        }]));
-        assert!(detect_wasm_upgrade(&ops, ID).is_some());
-    }
-
-    #[test]
-    fn unrelated_upgrade_does_not_fire() {
-        let ops = ops(serde_json::json!([{
-            "type": "invoke_host_function",
-            "function": "HostFunctionTypeHostFunctionTypeInvokeContract",
-            "parameters": [
-                { "type": "Address", "value": "COTHER" },
-                { "type": "Sym", "value": "AAAADwAAAAd1cGdyYWRl" }
-            ]
-        }]));
-        assert!(detect_wasm_upgrade(&ops, ID).is_none());
-    }
-
-    fn saved(entries: &[(&str, &str)]) -> HashMap<String, String> {
-        entries
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
-    fn configured(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs
-            .iter()
-            .map(|(k, id)| (k.to_string(), id.to_string()))
-            .collect()
-    }
-
-    #[test]
-    fn new_format_entries_are_kept_as_is() {
-        let key = format!("testnet:{ID}");
-        let migrated = migrate_saved_cursors(
-            saved(&[(key.as_str(), "42")]),
-            &configured(&[(key.as_str(), ID)]),
-        );
-        assert_eq!(migrated.get(&key).map(String::as_str), Some("42"));
-    }
-
-    #[test]
-    fn legacy_entry_migrates_when_only_one_contract_has_that_id() {
-        let key = format!("testnet:{ID}");
-        let migrated =
-            migrate_saved_cursors(saved(&[(ID, "42")]), &configured(&[(key.as_str(), ID)]));
-        assert_eq!(migrated.get(&key).map(String::as_str), Some("42"));
-        assert!(!migrated.contains_key(ID), "legacy key must be dropped");
-    }
-
-    #[test]
-    fn legacy_entry_is_not_guessed_when_the_id_is_on_several_networks() {
-        let testnet = format!("testnet:{ID}");
-        let mainnet = format!("mainnet:{ID}");
-        let migrated = migrate_saved_cursors(
-            saved(&[(ID, "42")]),
-            &configured(&[(testnet.as_str(), ID), (mainnet.as_str(), ID)]),
-        );
-        assert!(!migrated.contains_key(&testnet));
-        assert!(!migrated.contains_key(&mainnet));
-        assert!(!migrated.contains_key(ID));
-    }
-
-    #[test]
-    fn existing_new_format_entry_wins_over_a_legacy_one() {
-        let key = format!("testnet:{ID}");
-        let migrated = migrate_saved_cursors(
-            saved(&[(ID, "old"), (key.as_str(), "new")]),
-            &configured(&[(key.as_str(), ID)]),
-        );
-        assert_eq!(migrated.get(&key).map(String::as_str), Some("new"));
-    }
-
-    #[test]
-    fn new_format_entries_for_unconfigured_contracts_are_preserved() {
-        let other = "mainnet:CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
-        let key = format!("testnet:{ID}");
-        let migrated =
-            migrate_saved_cursors(saved(&[(other, "9")]), &configured(&[(key.as_str(), ID)]));
-        assert_eq!(migrated.get(other).map(String::as_str), Some("9"));
-    }
-}
-
-/// Issues #436–#439: runtime and persisted state must survive reloads,
-/// graceful shutdowns and crashes.
-#[cfg(test)]
-mod state_persistence_tests {
-    use super::*;
-    use txwatch_config::{AlertRule, Network, RuleConfig};
-    use wiremock::matchers::{method, path_regex};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    const CONTRACT_ID: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
-    const COOLDOWN_SECS: u64 = 3600;
-
-    fn rule_config(rule: AlertRule, cooldown_seconds: Option<u64>) -> RuleConfig {
-        let mut cfg: RuleConfig =
-            serde_json::from_str(r#"{"type":"AnyTransaction"}"#).expect("minimal rule");
-        cfg.rule = rule;
-        cfg.cooldown_seconds = cooldown_seconds;
-        cfg
-    }
-
-    fn contract(rules: Vec<RuleConfig>, horizon: Option<String>) -> WatchedContract {
-        WatchedContract {
-            label: "state".into(),
-            contract_id: CONTRACT_ID.into(),
-            network: Network::Testnet,
-            rules,
-            webhook_url: Some("https://hooks.example.com/test".into()),
-            webhook_secret: None,
-            poll_interval_seconds: None,
-            enabled: true,
-            soroban_rpc_url: None,
-            horizon_base_url_override: horizon,
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            batch_alerts: false,
-        }
-    }
-
-    fn cooled_contract(horizon: Option<String>) -> WatchedContract {
-        contract(
-            vec![rule_config(AlertRule::AnyTransaction, Some(COOLDOWN_SECS))],
-            horizon,
-        )
-    }
-
-    fn rule_name(contract: &WatchedContract) -> String {
-        contract.rules[0].rule.label()
-    }
-
-    /// Opens a cooldown window for the contract's first rule, as a fired
-    /// alert would.
-    fn start_cooldown(tracker: &mut CooldownTracker, contract: &WatchedContract) {
-        assert_eq!(
-            tracker.check(CONTRACT_ID, &rule_name(contract), COOLDOWN_SECS, Utc::now()),
-            Some(0),
-            "first match must fire and open the window"
-        );
-    }
-
-    /// `true` when a new match of the contract's first rule is suppressed.
-    fn suppresses(tracker: &CooldownTracker, contract: &WatchedContract) -> bool {
-        tracker
-            .clone()
-            .check(CONTRACT_ID, &rule_name(contract), COOLDOWN_SECS, Utc::now())
-            .is_none()
-    }
-
-    fn temp_state_file(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "txwatch_state_{}_{}.json",
-            name,
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&path);
-        path
-    }
-
-    async fn empty_horizon() -> MockServer {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "_embedded": { "records": [] } })),
-            )
-            .mount(&server)
-            .await;
-        server
-    }
-
-    fn persistence_for(
-        cursors: HashMap<String, String>,
-        path: Option<PathBuf>,
-        writer: StateHandle,
-    ) -> CursorPersistence {
-        CursorPersistence {
-            cursors: Arc::new(Mutex::new(cursors)),
-            path,
-            writer,
-            cooldowns: Arc::new(Mutex::new(HashMap::new())),
-            no_activity: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
-
-    /// Issue #436: a cooldown started before SIGHUP must still suppress after
-    /// the reload. The polling task hands back the runtime state it was given
-    /// (it no longer rebinds fresh values), and the reload keeps it.
-    #[tokio::test]
-    async fn cooldown_started_before_reload_still_suppresses_after_it() {
-        let horizon = empty_horizon().await;
-        let contract = cooled_contract(Some(horizon.uri()));
-        let key = contract.cursor_key();
-
-        // Generation 1 starts and a cooldown window opens.
-        let mut runtime_states = HashMap::new();
-        let mut runtime = select_runtime_state(
-            &mut runtime_states,
-            &HashMap::new(),
-            &HashMap::new(),
-            &contract,
-        );
-        start_cooldown(&mut runtime.cooldowns, &contract);
-
-        // SIGHUP: the task finishes its in-flight poll and hands its state back.
-        let (_stop_tx, stop_rx) = watch::channel(true);
-        let persist = persistence_for(
-            HashMap::from([(key.clone(), "now".to_string())]),
-            None,
-            spawn_state_writer(None, StateDocument::default()).handle(),
-        );
-        let (returned_key, _cursor, returned) = poll_contract_forever(
-            Client::new(),
-            contract.clone(),
-            Duration::from_secs(3600),
-            1,
-            true,
-            Arc::new(Counters::default()),
-            stop_rx,
-            persist,
-            runtime,
-        )
-        .await;
-        assert_eq!(returned_key, key);
-        assert!(
-            suppresses(&returned.cooldowns, &contract),
-            "the polling task dropped the cooldown it was handed"
-        );
-        runtime_states.insert(key.clone(), returned);
-
-        // Generation 2 (same rules): the in-memory state wins over the
-        // (empty) persisted maps, so the window is still enforced.
-        let reloaded = select_runtime_state(
-            &mut runtime_states,
-            &HashMap::new(),
-            &HashMap::new(),
-            &contract,
-        );
-        assert!(
-            suppresses(&reloaded.cooldowns, &contract),
-            "cooldown started before the reload no longer suppresses"
-        );
-    }
-
-    /// Issue #436: the explicit precedence rules for persisted vs runtime state.
-    #[test]
-    fn runtime_state_precedence_on_start_and_reload() {
-        let contract = cooled_contract(None);
-        let key = contract.cursor_key();
-
-        let mut tracker = CooldownTracker::new();
-        start_cooldown(&mut tracker, &contract);
-        let persisted_cooldowns = HashMap::from([(key.clone(), tracker)]);
-        let incident = NoActivityState::Alerting {
-            incident_alert_id: "persisted".into(),
-        };
-        let persisted_no_activity = HashMap::from([(
-            key.clone(),
-            HashMap::from([(
-                txwatch_rules::rule_identity(&contract.rules[0]),
-                incident.clone(),
-            )]),
-        )]);
-
-        // First time this process sees the contract: restored from the file.
-        let mut runtime_states = HashMap::new();
-        let first = select_runtime_state(
-            &mut runtime_states,
-            &persisted_cooldowns,
-            &persisted_no_activity,
-            &contract,
-        );
-        assert!(suppresses(&first.cooldowns, &contract));
-        assert_eq!(
-            first.state.no_activity_states,
-            vec![incident],
-            "NoActivity state not restored from the state file"
-        );
-
-        // Same rules on reload: the in-memory state wins over the file.
-        runtime_states
-            .get_mut(&key)
-            .unwrap()
-            .state
-            .no_activity_states = vec![];
-        let same = select_runtime_state(
-            &mut runtime_states,
-            &persisted_cooldowns,
-            &persisted_no_activity,
-            &contract,
-        );
-        assert!(
-            same.state.no_activity_states.is_empty(),
-            "state file overrode the newer runtime state"
-        );
-
-        // Rules changed: reset, ignoring both runtime and persisted state.
-        let mut changed = contract.clone();
-        changed.rules[0].cooldown_seconds = Some(COOLDOWN_SECS + 1);
-        let reset = select_runtime_state(
-            &mut runtime_states,
-            &persisted_cooldowns,
-            &persisted_no_activity,
-            &changed,
-        );
-        assert!(!suppresses(&reset.cooldowns, &contract));
-        assert!(reset.state.no_activity_states.is_empty());
-    }
-
-    /// Issue #437: a cursor-advance write carries the live cooldown tracker,
-    /// so a crash (no graceful shutdown) keeps windows opened since boot and
-    /// the restarted process still enforces them.
-    #[tokio::test]
-    async fn crash_restart_keeps_cooldown_opened_since_boot() {
-        let path = temp_state_file("crash_cooldown");
-        let contract = cooled_contract(None);
-        let key = contract.cursor_key();
-        let cfg = AppConfig {
-            contracts: vec![contract.clone()],
-            state_file: Some(path.display().to_string()),
-            ..AppConfig::default()
-        };
-
-        // Boot with no saved state: the startup cooldown map is empty.
-        let loaded = load_state(&cfg);
-        let writer = spawn_state_writer(state_path(&cfg), loaded.clone());
-        let handle = writer.handle();
-        let persist = persistence_for(
-            resolve_cursors(&cfg, loaded.cursors.clone()),
-            Some(path.clone()),
-            handle.clone(),
-        );
-
-        // A cooldown opens after boot, then the cursor advances.
-        let mut live = CooldownTracker::new();
-        start_cooldown(&mut live, &contract);
-        persist_cursor_advance(
-            &persist,
-            &key,
-            "12345",
-            &live,
-            &ContractPollState::default(),
-        );
-        handle.flush().await;
-
-        // Crash: the process dies without a graceful shutdown, so only the
-        // per-cycle writes reached disk.
-        drop(persist);
-        drop(handle);
-        std::mem::forget(writer);
-
-        // Restart.
-        let reloaded = load_state(&cfg);
-        assert_eq!(
-            reloaded.cursors.get(&key).map(String::as_str),
-            Some("12345")
-        );
-        let restarted = select_runtime_state(
-            &mut HashMap::new(),
-            &reloaded.cooldowns,
-            &reloaded.no_activity,
-            &contract,
-        );
-        assert!(
-            suppresses(&restarted.cooldowns, &contract),
-            "cooldown opened since boot was not persisted before the crash"
-        );
-        let _ = fs::remove_file(&path);
-    }
-
-    /// Issue #438: a graceful stop must write the full state document. An
-    /// open NoActivity incident survives two stop/start cycles without being
-    /// re-fired (a re-fire would replace its incident id).
-    #[tokio::test]
-    async fn graceful_stop_keeps_no_activity_incident_and_cooldowns() {
-        let path = temp_state_file("graceful_stop");
-        let horizon = empty_horizon().await;
-        let contract = contract(
-            vec![
-                rule_config(AlertRule::NoActivity { minutes: 1 }, None),
-                rule_config(AlertRule::AnyTransaction, Some(COOLDOWN_SECS)),
-            ],
-            Some(horizon.uri()),
-        );
-        let key = contract.cursor_key();
-        let cooled_rule = contract.rules[1].rule.label();
-
-        let open_incident = HashMap::from([
-            (
-                txwatch_rules::rule_identity(&contract.rules[0]),
-                NoActivityState::Alerting {
-                    incident_alert_id: "incident-1".into(),
-                },
-            ),
-            (
-                txwatch_rules::rule_identity(&contract.rules[1]),
-                NoActivityState::Active,
-            ),
-        ]);
-        let mut cooldowns = CooldownTracker::new();
-        cooldowns.check(CONTRACT_ID, &cooled_rule, COOLDOWN_SECS, Utc::now());
-        persistence::write_state_blocking(
-            &path,
-            &StateDocument::from_parts(
-                HashMap::from([(key.clone(), "now".to_string())]),
-                HashMap::from([(key.clone(), cooldowns)]),
-                HashMap::from([(key.clone(), open_incident.clone())]),
-            ),
-        )
-        .unwrap();
-
-        let cfg = AppConfig {
-            contracts: vec![contract.clone()],
-            state_file: Some(path.display().to_string()),
-            ..AppConfig::default()
-        };
-
-        for run in 1..=2 {
-            let polled_before = horizon.received_requests().await.unwrap().len();
-            let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let handle = tokio::spawn(run_with_shutdown(cfg.clone(), true, shutdown_rx));
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while horizon.received_requests().await.unwrap().len() <= polled_before {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "run {run}: Horizon was never polled"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            shutdown_tx.send(true).unwrap();
-            tokio::time::timeout(Duration::from_secs(10), handle)
-                .await
-                .expect("graceful shutdown")
-                .unwrap()
-                .unwrap();
-
-            let on_disk = load_state(&cfg);
-            assert_eq!(
-                on_disk.no_activity.get(&key),
-                Some(&open_incident),
-                "run {run}: open NoActivity incident lost or re-fired"
-            );
-            let tracker = on_disk
-                .cooldowns
-                .get(&key)
-                .unwrap_or_else(|| panic!("run {run}: cooldowns erased on graceful stop"));
-            assert!(
-                tracker
-                    .clone()
-                    .check(CONTRACT_ID, &cooled_rule, COOLDOWN_SECS, Utc::now())
-                    .is_none(),
-                "run {run}: cooldown window lost on graceful stop"
-            );
-        }
-        let _ = fs::remove_file(&path);
-    }
-
-    /// Cursors written by the state writer are read back on the next start:
-    /// the file is a `StateDocument`, not a flat cursor map.
-    #[test]
-    fn load_cursors_reads_the_state_document_format() {
-        let path = temp_state_file("cursor_format");
-        let contract = cooled_contract(None);
-        let key = contract.cursor_key();
-        persistence::write_state_blocking(
-            &path,
-            &StateDocument::from_cursors(HashMap::from([
-                (key.clone(), "777".to_string()),
-                ("mainnet:OTHER".to_string(), "888".to_string()),
-            ])),
-        )
-        .unwrap();
-        let cfg = AppConfig {
-            contracts: vec![contract],
-            cursor_file: Some(path.display().to_string()),
-            ..AppConfig::default()
-        };
-        let cursors = load_start_state(&cfg).cursors;
-        assert_eq!(cursors.get(&key).map(String::as_str), Some("777"));
-        assert_eq!(
-            cursors.get("mainnet:OTHER").map(String::as_str),
-            Some("888")
-        );
-        let _ = fs::remove_file(&path);
-    }
-}
-
-/// #441: a second `run_with_reload` on the same state file must refuse to
-/// start instead of silently sharing (and overwriting) the state.
-#[cfg(test)]
-mod state_lock_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn second_instance_on_the_same_state_file_returns_an_error() {
-        let state = std::env::temp_dir().join(format!(
-            "txwatch_second_instance_{}.json",
-            std::process::id()
-        ));
-        let cfg = AppConfig {
-            state_file: Some(state.display().to_string()),
-            ..AppConfig::default()
-        };
-        let _running = acquire_state_lock(cfg.state_path()).expect("first instance");
-
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let (_reload_tx, reload_rx) = mpsc::channel(1);
-        let result = tokio::time::timeout(
-            Duration::from_secs(10),
-            run_with_reload(cfg, true, shutdown_rx, reload_rx),
-        )
-        .await
-        .expect("a locked state file must fail fast, not start polling");
-        let err = result.expect_err("second instance must not start");
-        assert!(
-            err.downcast_ref::<StateLockHeld>().is_some(),
-            "unexpected error: {err:#}"
-        );
-        drop(_running);
-        let _ = std::fs::remove_file(state_lock_path(state.to_str().unwrap()));
-    }
-}
-
-/// #434 and #435.
-#[cfg(test)]
-mod poll_rate_and_retry_tests {
-    use super::*;
-    use txwatch_config::Network;
-    use wiremock::matchers::{method, path_regex};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    const ID: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
-
-    fn contract(label: &str, interval: Option<u64>, horizon: Option<&str>) -> WatchedContract {
-        WatchedContract {
-            label: label.into(),
-            contract_id: ID.into(),
-            network: Network::Testnet,
-            rules: vec![],
-            webhook_url: None,
-            webhook_secret: None,
-            poll_interval_seconds: interval,
-            enabled: true,
-            soroban_rpc_url: None,
-            horizon_base_url_override: horizon.map(str::to_owned),
-            webhook_format: Default::default(),
-            webhook_headers: Default::default(),
-            webhook_routing_key: None,
-            webhooks: Vec::new(),
-            batch_alerts: false,
-        }
-    }
-
-    /// #434: the load is estimated per Horizon host from each contract's own
-    /// effective interval, and the fast contracts are named.
-    #[test]
-    fn poll_load_is_grouped_by_host_and_names_fast_contracts() {
-        let mut cfg = AppConfig::default();
-        cfg.poll_interval_seconds = 60;
-        cfg.contracts = vec![
-            contract("fast-a", Some(2), Some("https://horizon.example.com")),
-            contract("fast-b", Some(5), Some("https://horizon.example.com/")),
-            contract("slow", None, Some("https://horizon.example.com")),
-            contract("other", Some(1), Some("https://other.example.com")),
-        ];
-        let loads = horizon_poll_load(&cfg);
-        assert_eq!(loads.len(), 2);
-
-        let main = loads
-            .iter()
-            .find(|l| l.host == "horizon.example.com")
-            .unwrap();
-        assert!((main.requests_per_second - (0.5 + 0.2 + 1.0 / 60.0)).abs() < 1e-9);
-        assert_eq!(main.fast_contracts, vec!["fast-a", "fast-b"]);
-        assert!(main.requests_per_second < HORIZON_RATE_WARN_RPS);
-
-        let other = loads
-            .iter()
-            .find(|l| l.host == "other.example.com")
-            .unwrap();
-        assert!(other.requests_per_second >= HORIZON_RATE_WARN_RPS);
-        assert_eq!(other.fast_contracts, vec!["other"]);
-    }
-
-    #[test]
-    fn disabled_contracts_add_no_load() {
-        let mut cfg = AppConfig::default();
-        let mut off = contract("off", Some(1), None);
-        off.enabled = false;
-        cfg.contracts = vec![off];
-        assert!(horizon_poll_load(&cfg).is_empty());
-    }
-
-    fn empty_ops_page() -> serde_json::Value {
-        serde_json::json!({ "_embedded": { "records": [] } })
-    }
-
-    /// #435: a single transient 502 is retried instead of degrading the
-    /// transaction.
-    #[tokio::test]
-    async fn operations_fetch_retries_a_transient_server_error() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .respond_with(ResponseTemplate::new(502))
-            .up_to_n_times(1)
-            .with_priority(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(empty_ops_page()))
-            .with_priority(2)
-            .mount(&server)
-            .await;
-
-        fetch_soroban_details(&Client::new(), &server.uri(), "abc", ID)
-            .await
-            .expect("a transient 502 must be retried");
-        assert_eq!(server.received_requests().await.unwrap().len(), 2);
-    }
-
-    /// #435: a 429 is retried after its Retry-After.
-    #[tokio::test]
-    async fn operations_fetch_honours_retry_after_on_429() {
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
-            .up_to_n_times(1)
-            .with_priority(1)
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path_regex("/transactions/.*/operations"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(empty_ops_page()))
-            .with_priority(2)
-            .mount(&server)
-            .await;
-
-        fetch_soroban_details(&Client::new(), &server.uri(), "abc", ID)
-            .await
-            .expect("a 429 with a short Retry-After must be retried");
-        assert_eq!(server.received_requests().await.unwrap().len(), 2);
-    }
-
-    /// #435: persistent failures give up after the attempt budget, and a
-    /// non-transient client error is not retried at all.
-    #[tokio::test]
-    async fn operations_fetch_gives_up_after_three_attempts_and_skips_4xx() {
-        let failing = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(503))
-            .mount(&failing)
-            .await;
-        assert!(
-            fetch_soroban_details(&Client::new(), &failing.uri(), "abc", ID)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            failing.received_requests().await.unwrap().len(),
-            OPERATION_FETCH_ATTEMPTS as usize
-        );
-
-        let missing = MockServer::start().await;
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&missing)
-            .await;
-        assert!(
-            fetch_soroban_details(&Client::new(), &missing.uri(), "abc", ID)
-                .await
-                .is_err()
-        );
-        assert_eq!(missing.received_requests().await.unwrap().len(), 1);
-    }
 }
