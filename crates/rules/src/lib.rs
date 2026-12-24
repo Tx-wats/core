@@ -12,9 +12,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use txwatch_config::{
+    AlertRule, FunctionMatchMode, RuleConfig, Severity, DEFAULT_ESCALATE_RESET_SECONDS,
+    EVENT_TOPIC_WILDCARD,
     AlertRule, FunctionMatchMode, RateGroupBy, RuleConfig, Severity, EVENT_TOPIC_WILDCARD,
 };
 
@@ -833,6 +835,251 @@ impl EnrichedTransaction {
     }
 }
 
+// ── SEP-41 Token Event Decoding (issue #587) ─────────────────────────────────
+
+/// Cached metadata for a SEP-41 token contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenMetadata {
+    /// Token symbol (e.g. `"USDC"`, `"XLM"`).
+    pub symbol: String,
+    /// Number of decimal places (e.g. `7`).
+    pub decimals: u32,
+}
+
+/// Decoded SEP-41 token event (`transfer`, `mint`, `burn`, `approve`) with
+/// human-readable amount formatting (issue #587).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenTransfer {
+    /// Event kind: `"transfer"`, `"mint"`, `"burn"`, or `"approve"`.
+    pub event_type: String,
+    /// Token contract ID (C-address) that emitted the event.
+    pub token_contract_id: String,
+    /// Token symbol (e.g. `"USDC"`), if resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// Token decimal places (e.g. `7`), if resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<u32>,
+    /// Source address (`from`), present on `transfer`, `burn`, and `approve`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Destination / spender address (`to` or `spender`), present on
+    /// `transfer`, `mint`, and `approve`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Raw unscaled `i128` amount as a decimal string.
+    pub amount_raw: String,
+    /// Formatted human-readable amount (e.g. `"1,250.00"`), when `decimals`
+    /// is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_formatted: Option<String>,
+    /// Full human-readable summary, e.g. `"1,250.00 USDC from G... to G..."`.
+    pub summary: String,
+}
+
+impl TokenTransfer {
+    /// Enriches this decoded event with resolved token metadata (`symbol` and
+    /// `decimals`), recomputing `amount_formatted` and `summary`.
+    pub fn apply_metadata(&mut self, meta: &TokenMetadata) {
+        self.symbol = Some(meta.symbol.clone());
+        self.decimals = Some(meta.decimals);
+        if let Ok(raw) = self.amount_raw.parse::<i128>() {
+            self.amount_formatted = Some(format_token_amount(raw, meta.decimals));
+        }
+        self.summary = build_token_summary(
+            &self.event_type,
+            self.amount_formatted.as_deref().unwrap_or(&self.amount_raw),
+            self.symbol.as_deref(),
+            self.from.as_deref(),
+            self.to.as_deref(),
+        );
+    }
+}
+
+/// Formats an unscaled `i128` token amount with `decimals` decimal places and
+/// comma thousands separators (e.g. `12_500_000_000` with 7 decimals -> `"1,250.00"`).
+pub fn format_token_amount(raw: i128, decimals: u32) -> String {
+    let negative = raw < 0;
+    let abs = raw.unsigned_abs();
+    let sign = if negative { "-" } else { "" };
+
+    if decimals == 0 {
+        return format!("{}{}", sign, format_with_commas(abs));
+    }
+
+    let scale = 10u128.saturating_pow(decimals);
+    let whole = abs / scale;
+    let frac = abs % scale;
+    let whole_str = format_with_commas(whole);
+
+    let padded = format!("{:0width$}", frac, width = decimals as usize);
+    let trimmed = padded.trim_end_matches('0');
+    let frac_str = if decimals >= 2 && trimmed.len() < 2 {
+        &padded[..2]
+    } else if trimmed.is_empty() {
+        "0"
+    } else {
+        trimmed
+    };
+
+    format!("{}{}.{}", sign, whole_str, frac_str)
+}
+
+fn format_with_commas(n: u128) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn build_token_summary(
+    event_type: &str,
+    amount: &str,
+    symbol: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> String {
+    let amt = match symbol {
+        Some(sym) if !sym.is_empty() => format!("{} {}", amount, sym),
+        _ => amount.to_owned(),
+    };
+    match event_type {
+        "transfer" => match (from, to) {
+            (Some(f), Some(t)) => format!("{} from {} to {}", amt, f, t),
+            (Some(f), None) => format!("{} from {}", amt, f),
+            (None, Some(t)) => format!("{} to {}", amt, t),
+            (None, None) => format!("{} transferred", amt),
+        },
+        "mint" => match to {
+            Some(t) => format!("{} minted to {}", amt, t),
+            None => format!("{} minted", amt),
+        },
+        "burn" => match from {
+            Some(f) => format!("{} burned from {}", amt, f),
+            None => format!("{} burned", amt),
+        },
+        "approve" => match (from, to) {
+            (Some(f), Some(s)) => format!("{} approved by {} for {}", amt, f, s),
+            (Some(f), None) => format!("{} approved by {}", amt, f),
+            _ => format!("{} approved", amt),
+        },
+        other => format!("{} ({})", amt, other),
+    }
+}
+
+fn extract_i128_from_scval(value: &Value) -> Option<i128> {
+    match value {
+        Value::Object(map) => {
+            if let Some(inner) = map.get("i128") {
+                return match inner {
+                    Value::String(s) => s.parse::<i128>().ok(),
+                    Value::Number(n) => n.as_i64().map(i128::from),
+                    Value::Object(parts) => {
+                        let hi = parts
+                            .get("hi")
+                            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?;
+                        let lo = parts
+                            .get("lo")
+                            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?;
+                        Some(((hi as i128) << 64) | (lo as i128))
+                    }
+                    _ => None,
+                };
+            }
+            if let Some(Value::Array(entries)) = map.get("map") {
+                for entry in entries {
+                    let key_matches = entry
+                        .get("key")
+                        .is_some_and(|k| decode_scval(k) == "amount");
+                    if key_matches {
+                        if let Some(val) = entry.get("val") {
+                            return extract_i128_from_scval(val);
+                        }
+                    }
+                }
+            }
+            if let Some(Value::Array(elems)) = map.get("vec") {
+                return elems.first().and_then(extract_i128_from_scval);
+            }
+            None
+        }
+        Value::String(s) => s.parse::<i128>().ok(),
+        Value::Number(n) => n.as_i64().map(i128::from),
+        _ => None,
+    }
+}
+
+/// Recognises standard SEP-41 `transfer`, `mint`, `burn`, and `approve`
+/// contract events and decodes them into a [`TokenTransfer`] (issue #587).
+pub fn decode_sep41_event(
+    event: &ContractEvent,
+    metadata: Option<&TokenMetadata>,
+) -> Option<TokenTransfer> {
+    let event_type = decode_scval(event.topics.first()?);
+    let (from, to) = match event_type.as_str() {
+        "transfer" => {
+            let from = event.topics.get(1).map(decode_scval);
+            let to = event.topics.get(2).map(decode_scval);
+            (from, to)
+        }
+        "mint" => {
+            // SEP-41 mint topics: [symbol("mint"), admin, to] or [symbol("mint"), to]
+            let to = if event.topics.len() >= 3 {
+                event.topics.get(2).map(decode_scval)
+            } else {
+                event.topics.get(1).map(decode_scval)
+            };
+            (None, to)
+        }
+        "burn" => {
+            let from = event.topics.get(1).map(decode_scval);
+            (from, None)
+        }
+        "approve" => {
+            let from = event.topics.get(1).map(decode_scval);
+            let spender = event.topics.get(2).map(decode_scval);
+            (from, spender)
+        }
+        _ => return None,
+    };
+
+    let amount = extract_i128_from_scval(&event.data)?;
+    let amount_raw = amount.to_string();
+    let (symbol, decimals, amount_formatted) = match metadata {
+        Some(meta) => (
+            Some(meta.symbol.clone()),
+            Some(meta.decimals),
+            Some(format_token_amount(amount, meta.decimals)),
+        ),
+        None => (None, None, None),
+    };
+    let summary = build_token_summary(
+        &event_type,
+        amount_formatted.as_deref().unwrap_or(&amount_raw),
+        symbol.as_deref(),
+        from.as_deref(),
+        to.as_deref(),
+    );
+
+    Some(TokenTransfer {
+        event_type,
+        token_contract_id: event.contract_id.clone(),
+        symbol,
+        decimals,
+        from,
+        to,
+        amount_raw,
+        amount_formatted,
+        summary,
+    })
+}
+
 // ── AlertPayload ──────────────────────────────────────────────────────────────
 
 /// The JSON body POSTed to the webhook URL when a rule fires.
@@ -910,6 +1157,25 @@ pub struct AlertPayload {
     pub new_wasm_hash: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enrichment_incomplete: bool,
+    /// Merged custom tags from the contract and rule (`rule.tags` overrides
+    /// `contract.tags` on duplicate keys; issue #586).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
+    /// Decoded SEP-41 token event (`transfer`, `mint`, `burn`, `approve`), if
+    /// one matched this alert (issue #587).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_transfer: Option<TokenTransfer>,
+    /// `true` when this alert was escalated to a higher severity due to
+    /// repeated firing (issue #588); omitted from JSON otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub escalated: bool,
+    /// Original severity before escalation, if escalated (issue #588).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_from: Option<Severity>,
+    /// Number of times this rule has fired in the current escalation streak
+    /// (omitted when not escalated; issue #588).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_count: Option<u64>,
     /// Observed failure percentage for a `FailureRatio` rule breach (issue #578).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_ratio_percent: Option<f64>,
@@ -961,6 +1227,21 @@ impl Default for AlertPayload {
             old_wasm_hash: None,
             new_wasm_hash: None,
             enrichment_incomplete: false,
+            tags: BTreeMap::new(),
+            token_transfer: None,
+            escalated: false,
+            escalated_from: None,
+            escalation_count: None,
+        }
+    }
+}
+
+impl AlertPayload {
+    /// Merges contract-level `tags` underneath any rule-level `tags` already
+    /// set on this payload (rule tags win on key collision; issue #586).
+    pub fn merge_contract_tags(&mut self, contract_tags: &BTreeMap<String, String>) {
+        for (k, v) in contract_tags {
+            self.tags.entry(k.clone()).or_insert_with(|| v.clone());
             failure_ratio_percent: None,
             soroban_resources: None,
         }
@@ -1121,6 +1402,10 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                         amount_breakdown(rule, tx);
                     let rule_type = rule.rule_type().to_string();
                     let rule_triggered = rule.label();
+                    let events = matched_events(rule, tx);
+                    let token_transfer = events
+                        .iter()
+                        .find_map(|e| decode_sep41_event(e, None));
                     Some(AlertPayload {
                         schema_version: 1,
                         alert_id: alert_id(
@@ -1163,7 +1448,7 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                         memo_type: tx.memo_type.clone(),
                         operation_count: tx.operation_count,
                         resolved: false,
-                        matched_events: matched_events(rule, tx),
+                        matched_events: events,
                         suppressed_count: 0,
                         observed_count: None,
                         contributing_transactions: Vec::new(),
@@ -1171,6 +1456,11 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                         old_wasm_hash: upgrade_hashes(rule, tx).and_then(|(o, _)| o),
                         new_wasm_hash: upgrade_hashes(rule, tx).and_then(|(_, n)| n),
                         enrichment_incomplete: tx.enrichment_incomplete,
+                        tags: entry.tags().cloned().unwrap_or_default(),
+                        token_transfer,
+                        escalated: false,
+                        escalated_from: None,
+                        escalation_count: None,
                         failure_ratio_percent: None,
                         soroban_resources: tx.soroban_resources.clone(),
                     })
@@ -1207,6 +1497,9 @@ pub trait RuleOverrides {
     fn severity(&self) -> Option<&txwatch_config::Severity> {
         None
     }
+    fn tags(&self) -> Option<&BTreeMap<String, String>> {
+        None
+    }
 }
 
 impl<T: RuleOverrides + ?Sized> RuleOverrides for &T {
@@ -1221,6 +1514,9 @@ impl<T: RuleOverrides + ?Sized> RuleOverrides for &T {
     }
     fn severity(&self) -> Option<&txwatch_config::Severity> {
         (**self).severity()
+    }
+    fn tags(&self) -> Option<&BTreeMap<String, String>> {
+        (**self).tags()
     }
 }
 
@@ -1237,6 +1533,13 @@ impl RuleOverrides for txwatch_config::RuleConfig {
     }
     fn severity(&self) -> Option<&txwatch_config::Severity> {
         self.severity.as_ref()
+    }
+    fn tags(&self) -> Option<&BTreeMap<String, String>> {
+        if self.tags.is_empty() {
+            None
+        } else {
+            Some(&self.tags)
+        }
     }
 }
 
@@ -1733,6 +2036,11 @@ fn synthetic_payload(
         old_wasm_hash: None,
         new_wasm_hash: None,
         enrichment_incomplete: false,
+        tags: BTreeMap::new(),
+        token_transfer: None,
+        escalated: false,
+        escalated_from: None,
+        escalation_count: None,
         failure_ratio_percent: None,
         soroban_resources: None,
     }
@@ -2061,6 +2369,148 @@ pub fn check_no_activity(
             ))
         }
         _ => None,
+    }
+}
+
+// ── Escalation (issue #588) ───────────────────────────────────────────────────
+
+/// Per-rule escalation streak state persisted across restarts (issue #588).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscalationState {
+    /// Timestamp of the first firing in the current streak.
+    pub first_fired: DateTime<Utc>,
+    /// Timestamp of the most recent firing in the current streak.
+    pub last_fired: DateTime<Utc>,
+    /// Number of firings in the current streak.
+    pub count: u64,
+    /// Whether the streak has crossed the escalation threshold.
+    pub escalated: bool,
+}
+
+/// Tracks repeating alerts and escalates their severity once `escalate_after`
+/// (count or sustained duration) is reached, resetting after a quiet period
+/// (issue #588).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(
+    from = "Vec<((String, String), EscalationState)>",
+    into = "Vec<((String, String), EscalationState)>"
+)]
+pub struct EscalationTracker {
+    state: HashMap<(String, String), EscalationState>,
+}
+
+impl From<Vec<((String, String), EscalationState)>> for EscalationTracker {
+    fn from(entries: Vec<((String, String), EscalationState)>) -> Self {
+        Self {
+            state: entries.into_iter().collect(),
+        }
+    }
+}
+
+impl From<EscalationTracker> for Vec<((String, String), EscalationState)> {
+    fn from(tracker: EscalationTracker) -> Self {
+        tracker.state.into_iter().collect()
+    }
+}
+
+impl EscalationTracker {
+    /// Creates an empty tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns true if no escalation state is tracked.
+    pub fn is_empty(&self) -> bool {
+        self.state.is_empty()
+    }
+
+    /// Evaluates escalation rules against `payloads` at timestamp `now`.
+    /// Call this *before* [`CooldownTracker::apply`] so suppressed firings
+    /// still advance the escalation streak.
+    pub fn apply(
+        &mut self,
+        rules: &[RuleConfig],
+        payloads: Vec<AlertPayload>,
+        now: DateTime<Utc>,
+    ) -> Vec<AlertPayload> {
+        payloads
+            .into_iter()
+            .map(|mut payload| {
+                let Some(rule_cfg) = rules
+                    .iter()
+                    .find(|r| rule_label(&r.rule) == payload.rule_triggered)
+                else {
+                    return payload;
+                };
+                let Some(threshold) = &rule_cfg.escalate_after else {
+                    return payload;
+                };
+                let reset_secs = rule_cfg
+                    .escalate_reset_seconds
+                    .unwrap_or(DEFAULT_ESCALATE_RESET_SECONDS);
+                let quiet_window = i64::try_from(reset_secs)
+                    .ok()
+                    .and_then(chrono::TimeDelta::try_seconds)
+                    .unwrap_or(chrono::TimeDelta::MAX);
+
+                let key = (payload.contract_id.clone(), payload.rule_triggered.clone());
+                let entry = match self.state.get_mut(&key) {
+                    Some(st) if now.signed_duration_since(st.last_fired) >= quiet_window => {
+                        *st = EscalationState {
+                            first_fired: now,
+                            last_fired: now,
+                            count: 1,
+                            escalated: false,
+                        };
+                        st
+                    }
+                    Some(st) => {
+                        st.last_fired = now;
+                        st.count = st.count.saturating_add(1);
+                        st
+                    }
+                    None => self.state.entry(key).or_insert(EscalationState {
+                        first_fired: now,
+                        last_fired: now,
+                        count: 1,
+                        escalated: false,
+                    }),
+                };
+
+                if !entry.escalated {
+                    if let Some(target_count) = threshold.as_count() {
+                        if entry.count >= target_count {
+                            entry.escalated = true;
+                        }
+                    } else if let Some(target_secs) = threshold.as_duration_seconds() {
+                        let dur = i64::try_from(target_secs)
+                            .ok()
+                            .and_then(chrono::TimeDelta::try_seconds)
+                            .unwrap_or(chrono::TimeDelta::MAX);
+                        if now.signed_duration_since(entry.first_fired) >= dur {
+                            entry.escalated = true;
+                        }
+                    }
+                }
+
+                if entry.escalated {
+                    let target_sev = rule_cfg.escalate_to.unwrap_or(Severity::Critical);
+                    let prev = payload.severity;
+                    if prev.is_none_or(|s| target_sev >= s) {
+                        payload.escalated_from = prev;
+                        payload.severity = Some(target_sev);
+                    }
+                    payload.escalated = true;
+                    payload.escalation_count = Some(entry.count);
+                }
+                payload
+            })
+            .collect()
+    }
+
+    /// Retains only entries whose `(contract_id, rule_label)` key is in `keys`.
+    pub fn prune(&mut self, keys: &std::collections::HashSet<(String, String)>) {
+        self.state.retain(|k, _| keys.contains(k));
     }
 }
 
@@ -3389,6 +3839,7 @@ mod tests {
             old_wasm_hash: None,
             new_wasm_hash: None,
             enrichment_incomplete: false,
+            ..Default::default()
             failure_ratio_percent: None,
             soroban_resources: None,
         };
@@ -5549,6 +6000,131 @@ mod suppressor_tests {
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
+    // ── Issue #586: Tag merging ───────────────────────────────────────────────
+
+    #[test]
+    fn merge_contract_tags_lets_rule_tags_override_contract_tags() {
+        let mut contract_tags = BTreeMap::new();
+        contract_tags.insert("env".into(), "prod".into());
+        contract_tags.insert("team".into(), "core".into());
+
+        let mut payload = AlertPayload::default();
+        payload.tags.insert("team".into(), "payments".into());
+        payload.tags.insert("tier".into(), "1".into());
+        payload.merge_contract_tags(&contract_tags);
+
+        assert_eq!(payload.tags.get("env").map(String::as_str), Some("prod"));
+        assert_eq!(
+            payload.tags.get("team").map(String::as_str),
+            Some("payments")
+        );
+        assert_eq!(payload.tags.get("tier").map(String::as_str), Some("1"));
+    }
+
+    // ── Issue #587: SEP-41 token event decoding ───────────────────────────────
+
+    #[test]
+    fn decode_sep41_transfer_mint_burn_approve() {
+        let meta = TokenMetadata {
+            symbol: "USDC".into(),
+            decimals: 7,
+        };
+
+        let transfer = ContractEvent {
+            contract_id: "CTOKEN".into(),
+            topics: vec![
+                serde_json::json!({"symbol": "transfer"}),
+                serde_json::json!({"address": "GFROM"}),
+                serde_json::json!({"address": "GTO"}),
+            ],
+            data: serde_json::json!({"i128": "12500000000"}),
+        };
+        let decoded = decode_sep41_event(&transfer, Some(&meta)).expect("decode transfer");
+        assert_eq!(decoded.event_type, "transfer");
+        assert_eq!(decoded.amount_formatted.as_deref(), Some("1,250.00"));
+        assert_eq!(decoded.summary, "1,250.00 USDC from GFROM to GTO");
+
+        let mint = ContractEvent {
+            contract_id: "CTOKEN".into(),
+            topics: vec![
+                serde_json::json!({"symbol": "mint"}),
+                serde_json::json!({"address": "GADMIN"}),
+                serde_json::json!({"address": "GUSER"}),
+            ],
+            data: serde_json::json!({"i128": "5000000000"}),
+        };
+        let decoded_mint = decode_sep41_event(&mint, Some(&meta)).expect("decode mint");
+        assert_eq!(decoded_mint.event_type, "mint");
+        assert_eq!(decoded_mint.summary, "500.00 USDC minted to GUSER");
+
+        let burn = ContractEvent {
+            contract_id: "CTOKEN".into(),
+            topics: vec![
+                serde_json::json!({"symbol": "burn"}),
+                serde_json::json!({"address": "GUSER"}),
+            ],
+            data: serde_json::json!({"i128": "10000000"}),
+        };
+        let decoded_burn = decode_sep41_event(&burn, Some(&meta)).expect("decode burn");
+        assert_eq!(decoded_burn.event_type, "burn");
+        assert_eq!(decoded_burn.summary, "1.00 USDC burned from GUSER");
+
+        let approve = ContractEvent {
+            contract_id: "CTOKEN".into(),
+            topics: vec![
+                serde_json::json!({"symbol": "approve"}),
+                serde_json::json!({"address": "GOWNER"}),
+                serde_json::json!({"address": "GSPENDER"}),
+            ],
+            data: serde_json::json!({"vec": [{"i128": "2500000000"}, {"u32": 999999}]}),
+        };
+        let decoded_approve = decode_sep41_event(&approve, Some(&meta)).expect("decode approve");
+        assert_eq!(decoded_approve.event_type, "approve");
+        assert_eq!(
+            decoded_approve.summary,
+            "250.00 USDC approved by GOWNER for GSPENDER"
+        );
+    }
+
+    // ── Issue #588: EscalationTracker ─────────────────────────────────────────
+
+    #[test]
+    fn escalation_tracker_escalates_on_count_and_resets_after_quiet_period() {
+        let mut rule_cfg = RuleConfig::from(AlertRule::AnyTransaction);
+        rule_cfg.severity = Some(Severity::Warning);
+        rule_cfg.escalate_after = Some(txwatch_config::EscalateAfter::Count(3));
+        rule_cfg.escalate_to = Some(Severity::Critical);
+        rule_cfg.escalate_reset_seconds = Some(600);
+        let rules = vec![rule_cfg];
+
+        let mut tracker = EscalationTracker::new();
+        let t0 = chrono::DateTime::parse_from_rfc3339("2024-06-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mk_payload = || AlertPayload {
+            contract_id: "C1".into(),
+            rule_triggered: "AnyTransaction".into(),
+            severity: Some(Severity::Warning),
+            ..Default::default()
+        };
+
+        let p1 = tracker.apply(&rules, vec![mk_payload()], t0);
+        assert!(!p1[0].escalated);
+        assert_eq!(p1[0].severity, Some(Severity::Warning));
+
+        let p2 = tracker.apply(&rules, vec![mk_payload()], t0 + chrono::TimeDelta::seconds(60));
+        assert!(!p2[0].escalated);
+
+        let p3 = tracker.apply(&rules, vec![mk_payload()], t0 + chrono::TimeDelta::seconds(120));
+        assert!(p3[0].escalated);
+        assert_eq!(p3[0].severity, Some(Severity::Critical));
+        assert_eq!(p3[0].escalated_from, Some(Severity::Warning));
+        assert_eq!(p3[0].escalation_count, Some(3));
+
+        // After quiet period (>= 600s), counter resets.
+        let p4 = tracker.apply(&rules, vec![mk_payload()], t0 + chrono::TimeDelta::seconds(800));
+        assert!(!p4[0].escalated);
+        assert_eq!(p4[0].severity, Some(Severity::Warning));
     // ── Issue #573: reachable rule-error path & warning suppressor ────────────
 
     #[test]

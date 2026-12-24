@@ -24,10 +24,7 @@ async fn test_attack_horizon_429_flood_backs_off() {
         label: "FloodContract".into(),
         contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
         network: Network::Testnet,
-        rules: vec![RuleConfig {
-            rule: AlertRule::AnyTransaction,
-            cooldown_seconds: None,
-        }],
+        rules: vec![RuleConfig::from(AlertRule::AnyTransaction)],
         webhook_url: Some("http://127.0.0.1:9999/hook".into()),
         webhook_secret: None,
         webhook_format: Default::default(),
@@ -38,6 +35,7 @@ async fn test_attack_horizon_429_flood_backs_off() {
         enabled: true,
         soroban_rpc_url: None,
         batch_alerts: false,
+        tags: Default::default(),
         horizon_base_url_override: Some(horizon.uri()),
     };
 

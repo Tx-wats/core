@@ -5,15 +5,19 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use txwatch_config::AppConfig;
+use txwatch_rules::{CooldownTracker, EscalationTracker, NoActivityState};
 use txwatch_rules::{CooldownTracker, NewCallerTracker, NoActivityState};
 
-/// Persisted state document containing cursors, cooldowns, and NoActivity states.
+/// Persisted state document containing cursors, cooldowns, escalations, and NoActivity states.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
 pub struct StateDocument {
     #[serde(default)]
     pub cursors: HashMap<String, String>,
     #[serde(default)]
     pub cooldowns: HashMap<String, CooldownTracker>,
+    /// Per-contract escalation trackers persisted across restarts (issue #588).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub escalations: HashMap<String, EscalationTracker>,
     /// NoActivity states keyed by contract name, then by stable rule identity.
     #[serde(default)]
     pub no_activity: HashMap<String, HashMap<String, NoActivityState>>,
@@ -48,10 +52,16 @@ impl StateDocument {
         Self {
             cursors,
             cooldowns,
+            escalations: HashMap::new(),
             no_activity,
             known_callers: HashMap::new(),
             polled_at: HashMap::new(),
         }
+    }
+
+    pub fn with_escalations(mut self, escalations: HashMap<String, EscalationTracker>) -> Self {
+        self.escalations = escalations;
+        self
     }
 }
 
@@ -207,6 +217,8 @@ pub fn prune_state(cfg: &AppConfig, mut doc: StateDocument) -> StateDocument {
     }
 
     doc.cooldowns.retain(|key, _| valid_contracts.contains(key));
+    doc.escalations
+        .retain(|key, _| valid_contracts.contains(key));
     doc.polled_at.retain(|key, _| valid_contracts.contains(key));
 
     doc.no_activity.retain(|contract, states| {
@@ -299,6 +311,10 @@ pub(crate) fn write_state_update_blocking(path: &Path, update: &StateUpdate) -> 
         .insert(update.cursor_key.clone(), update.cursor.clone());
     doc.cooldowns
         .insert(update.cursor_key.clone(), update.cooldowns.clone());
+    if !update.escalations.is_empty() {
+        doc.escalations
+            .insert(update.cursor_key.clone(), update.escalations.clone());
+    }
     doc.no_activity
         .insert(update.cursor_key.clone(), update.no_activity.clone());
     write_state_blocking(path, &doc)
@@ -309,6 +325,7 @@ pub struct StateUpdate {
     pub cursor_key: String,
     pub cursor: String,
     pub cooldowns: CooldownTracker,
+    pub escalations: EscalationTracker,
     pub no_activity: HashMap<String, NoActivityState>,
 }
 
@@ -429,6 +446,11 @@ pub fn spawn_state_writer(state_path: Option<&str>, initial: StateDocument) -> S
                     current_doc
                         .cooldowns
                         .insert(update.cursor_key.clone(), update.cooldowns);
+                    if !update.escalations.is_empty() {
+                        current_doc
+                            .escalations
+                            .insert(update.cursor_key.clone(), update.escalations);
+                    }
                     current_doc
                         .no_activity
                         .insert(update.cursor_key, update.no_activity);
@@ -500,6 +522,7 @@ mod tests {
             cursor_key: key.into(),
             cursor: cursor.into(),
             cooldowns: CooldownTracker::new(),
+            escalations: EscalationTracker::new(),
             no_activity: HashMap::new(),
         }
     }
@@ -767,6 +790,7 @@ mod state_lock_tests {
                 cursor_key: "testnet:C1".into(),
                 cursor: "4242".into(),
                 cooldowns: Default::default(),
+                escalations: Default::default(),
                 no_activity: Default::default(),
             });
             writer.shutdown().await;

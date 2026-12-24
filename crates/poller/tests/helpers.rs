@@ -10,13 +10,7 @@ pub fn contract(webhook_url: &str, rules: Vec<AlertRule>) -> WatchedContract {
         label: "Integration Test Contract".into(),
         contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
         network: Network::Testnet,
-        rules: rules
-            .into_iter()
-            .map(|r| RuleConfig {
-                rule: r,
-                cooldown_seconds: None,
-            })
-            .collect(),
+        rules: rules.into_iter().map(RuleConfig::from).collect(),
         webhook_url: Some(webhook_url.to_string()),
         webhook_secret: None,
         poll_interval_seconds: None,
@@ -28,6 +22,7 @@ pub fn contract(webhook_url: &str, rules: Vec<AlertRule>) -> WatchedContract {
         webhook_routing_key: None,
         webhooks: Vec::new(),
         batch_alerts: false,
+        tags: Default::default(),
     }
 }
 

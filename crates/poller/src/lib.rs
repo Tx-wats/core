@@ -22,6 +22,9 @@ use tracing::{debug, error, info, warn};
 use txwatch_config::{AppConfig, WatchedContract, WebhookDestination};
 use txwatch_notifier::{send_to_destination, send_webhook_batch, MAX_BATCH_SIZE};
 use txwatch_rules::{
+    check_no_activity, evaluate, ContractEvent, CooldownTracker, EnrichedTransaction,
+    EscalationTracker, EvalContext, HorizonTransaction, NoActivityState, RateTracker,
+    TokenMetadata, WarningSuppressor,
     check_balance_threshold, check_no_activity, evaluate, BalanceThresholdState, ContractEvent,
     CooldownTracker, EnrichedTransaction, EvalContext, FailureRatioTracker, HorizonTransaction,
     NoActivityState, RateTracker, WarningSuppressor,
@@ -765,6 +768,7 @@ fn persist_cursor_advance(
             cursor_key: key.to_string(),
             cursor: latest.to_string(),
             cooldowns: cooldowns.clone(),
+            escalations: state.escalations.clone(),
             no_activity: no_activity_by_rule(rules, &state.no_activity_states),
         });
     }
@@ -1339,6 +1343,76 @@ impl TransactionSource for HorizonSource<'_> {
 
 // ── Per-contract poll ─────────────────────────────────────────────────────────
 
+/// In-memory cache of SEP-41 token metadata (`symbol` and `decimals`) keyed by
+/// token contract ID (issue #587).
+#[derive(Default, Clone)]
+pub struct TokenMetadataCache {
+    entries: Arc<Mutex<HashMap<String, Option<TokenMetadata>>>>,
+}
+
+impl TokenMetadataCache {
+    /// Returns cached metadata for `token_contract_id`, or fetches it from
+    /// Soroban RPC if not yet cached.
+    pub async fn get_or_fetch(
+        &self,
+        client: &Client,
+        rpc_url: &str,
+        token_contract_id: &str,
+    ) -> Option<TokenMetadata> {
+        if let Ok(guard) = self.entries.lock() {
+            if let Some(cached) = guard.get(token_contract_id) {
+                return cached.clone();
+            }
+        }
+        let fetched = fetch_sep41_metadata(client, rpc_url, token_contract_id).await;
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(token_contract_id.to_owned(), fetched.clone());
+        }
+        fetched
+    }
+
+    /// Inserts pre-resolved metadata into the cache (useful for tests or
+    /// static overrides).
+    pub fn insert(&self, token_contract_id: impl Into<String>, meta: TokenMetadata) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(token_contract_id.into(), Some(meta));
+        }
+    }
+}
+
+/// Fetches SEP-41 `symbol` and `decimals` for `token_contract_id` via Soroban
+/// RPC if available, returning `None` on any transport or parse error.
+async fn fetch_sep41_metadata(
+    client: &Client,
+    rpc_url: &str,
+    token_contract_id: &str,
+) -> Option<TokenMetadata> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getTokenMetadata",
+        "params": { "contractId": token_contract_id }
+    });
+    let resp: serde_json::Value = client
+        .post(rpc_url)
+        .json(&body)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let result = resp.get("result")?;
+    let symbol = result.get("symbol")?.as_str()?.to_owned();
+    let decimals = result
+        .get("decimals")?
+        .as_u64()
+        .and_then(|d| u32::try_from(d).ok())?;
+    Some(TokenMetadata { symbol, decimals })
+}
+
 #[derive(Default, Clone)]
 pub struct ContractPollState {
     pub last_seen: Option<chrono::DateTime<chrono::Utc>>,
@@ -1347,6 +1421,8 @@ pub struct ContractPollState {
     pub balance_cycle: u64,
     pub suppressor: WarningSuppressor,
     pub rates: RateTracker,
+    pub escalations: EscalationTracker,
+    pub token_metadata_cache: TokenMetadataCache,
     pub failure_ratios: FailureRatioTracker,
     pub new_callers: NewCallerTracker,
     pub suppressed: u64,
@@ -1699,7 +1775,25 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 .iter()
                 .map(|p| (p.rule_triggered.clone(), p.rule_type.clone()))
                 .collect();
-            let payloads = cooldowns.apply(&contract.rules, payloads, chrono::Utc::now());
+            let now = chrono::Utc::now();
+            let mut payloads = state.escalations.apply(&contract.rules, payloads, now);
+            for payload in &mut payloads {
+                payload.merge_contract_tags(&contract.tags);
+                if let Some(ref mut tt) = payload.token_transfer {
+                    if tt.symbol.is_none() {
+                        if let Some(rpc_url) = contract.effective_soroban_rpc_url() {
+                            if let Some(meta) = state
+                                .token_metadata_cache
+                                .get_or_fetch(client, rpc_url, &tt.token_contract_id)
+                                .await
+                            {
+                                tt.apply_metadata(&meta);
+                            }
+                        }
+                    }
+                }
+            }
+            let payloads = cooldowns.apply(&contract.rules, payloads, now);
             for payload in &payloads {
                 if let Some(i) = matched
                     .iter()
@@ -1955,7 +2049,7 @@ async fn deliver_payload(
     }
     let destinations: Vec<WebhookDestination> = destinations
         .into_iter()
-        .filter(|d| d.accepts(payload.severity.as_ref(), &payload.rule_type))
+        .filter(|d| d.accepts_with_tags(payload.severity.as_ref(), &payload.rule_type, &payload.tags))
         .collect();
 
     *webhook_failures += deliver_to_all(client, contract, &destinations, payload).await;
