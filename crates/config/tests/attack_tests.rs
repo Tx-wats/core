@@ -79,6 +79,7 @@ fn test_attack_contract_address_forgery_rejected() {
         enabled: true,
         soroban_rpc_url: None,
         batch_alerts: false,
+        tags: Default::default(),
         horizon_base_url_override: None,
     };
     let result = contract.validate();
@@ -109,6 +110,7 @@ fn test_attack_control_character_injection_rejected() {
         enabled: true,
         soroban_rpc_url: None,
         batch_alerts: false,
+        tags: Default::default(),
         horizon_base_url_override: None,
     };
     let result = contract.validate();
@@ -178,6 +180,10 @@ fn any_transaction_entry() -> Box<RuleEntry> {
         webhook_url: None,
         webhook_secret: None,
         severity: None,
+        tags: Default::default(),
+        escalate_after: None,
+        escalate_to: None,
+        escalate_reset_seconds: None,
         rule: AlertRule::AnyTransaction,
     })
 }
@@ -188,6 +194,7 @@ fn test_attack_rate_rule_invalid_parameters_rejected() {
         rule: any_transaction_entry(),
         count: 0,
         window_seconds: 300,
+        group_by: None,
     };
     let result_zero_count = rule_zero_count.validate("attack-target");
     assert!(
@@ -199,6 +206,7 @@ fn test_attack_rate_rule_invalid_parameters_rejected() {
         rule: any_transaction_entry(),
         count: 10,
         window_seconds: 0,
+        group_by: None,
     };
     let result_zero_window = rule_zero_window.validate("attack-target");
     assert!(
@@ -210,6 +218,7 @@ fn test_attack_rate_rule_invalid_parameters_rejected() {
         rule: any_transaction_entry(),
         count: 10,
         window_seconds: u64::MAX,
+        group_by: None,
     };
     let result_huge_window = rule_huge_window.validate("attack-target");
     assert!(
@@ -461,6 +470,7 @@ fn contract_with_rules(rules: Vec<RuleConfig>) -> WatchedContract {
         enabled: true,
         soroban_rpc_url: None,
         batch_alerts: false,
+        tags: Default::default(),
         horizon_base_url_override: None,
     }
 }
@@ -683,12 +693,17 @@ fn test_nested_rule_entry_invalid_webhook_overrides_rejected() {
         webhook_url: Some("not a url".into()),
         webhook_secret: Some("bad secret\r\n".into()),
         severity: None,
+        tags: Default::default(),
+        escalate_after: None,
+        escalate_to: None,
+        escalate_reset_seconds: None,
         rule: AlertRule::AnyTransaction,
     });
     let mut rule = AlertRule::Rate {
         rule: nested,
         count: 5,
         window_seconds: 60,
+        group_by: None,
     };
     let err = rule.validate("attack-target").unwrap_err().to_string();
     assert!(

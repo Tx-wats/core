@@ -12,9 +12,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use txwatch_config::{AlertRule, FunctionMatchMode, RuleConfig, Severity, EVENT_TOPIC_WILDCARD};
+use txwatch_config::{
+    AlertRule, FunctionMatchMode, RuleConfig, Severity, DEFAULT_ESCALATE_RESET_SECONDS,
+    EVENT_TOPIC_WILDCARD,
+    AlertRule, FunctionMatchMode, RateGroupBy, RuleConfig, Severity, EVENT_TOPIC_WILDCARD,
+};
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
@@ -28,6 +32,11 @@ pub const MAX_XLM_SUPPLY_STROOPS: u64 = 500_000_000_000_000_000;
 /// alert payload (issue #582). Keeps payloads and chat messages bounded when
 /// a breach spans many matches.
 pub const MAX_CONTRIBUTING_TRANSACTIONS: usize = 20;
+
+/// Maximum number of distinct group values tracked concurrently per grouped
+/// `Rate` rule (issue #581). When exceeded, the oldest tracked group is
+/// evicted so memory stays bounded.
+pub const MAX_RATE_GROUPS: usize = 1024;
 /// Known ScVal type names accepted as `type:` prefixes in `EventEmitted`
 /// topic patterns (issue #568). Matches the table in `docs/alert-rules.md`'s
 /// "Topic patterns" section.
@@ -544,6 +553,134 @@ pub struct EnrichedTransaction {
     pub contract_transfers: Vec<ContractTransfer>,
     pub wasm_upgrade: Option<WasmUpgrade>,
     pub enrichment_incomplete: bool,
+    /// Soroban resource usage parsed from the transaction envelope or metadata (issue #579).
+    pub soroban_resources: Option<SorobanResources>,
+}
+
+/// Soroban resource usage extracted from a transaction envelope or metadata (issue #579).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SorobanResources {
+    /// CPU instructions declared or consumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_instructions: Option<u64>,
+    /// Ledger read bytes declared or consumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_bytes: Option<u64>,
+    /// Ledger write bytes declared or consumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_bytes: Option<u64>,
+    /// Memory bytes consumed (when available from transaction metadata).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+}
+
+/// Parse Soroban resource usage from a JSON representation (e.g. Soroban RPC
+/// `getTransaction` metadata or `sorobanData.resources`).
+pub fn parse_soroban_resources_from_json(value: &Value) -> Option<SorobanResources> {
+    let resources = value
+        .pointer("/sorobanData/resources")
+        .or_else(|| value.pointer("/resources"))
+        .unwrap_or(value);
+    let obj = resources.as_object()?;
+    let read_u64 = |keys: &[&str]| -> Option<u64> {
+        for k in keys {
+            if let Some(v) = obj.get(*k) {
+                if let Some(n) = v.as_u64() {
+                    return Some(n);
+                }
+                if let Some(s) = v.as_str() {
+                    if let Ok(n) = s.parse::<u64>() {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+        None
+    };
+    let res = SorobanResources {
+        cpu_instructions: read_u64(&["instructions", "cpu_instructions", "cpuInstructions"]),
+        read_bytes: read_u64(&["readBytes", "diskReadBytes", "read_bytes"]),
+        write_bytes: read_u64(&["writeBytes", "write_bytes"]),
+        memory_bytes: read_u64(&["memoryBytes", "memory_bytes"]),
+    };
+    if res.cpu_instructions.is_some()
+        || res.read_bytes.is_some()
+        || res.write_bytes.is_some()
+        || res.memory_bytes.is_some()
+    {
+        Some(res)
+    } else {
+        None
+    }
+}
+
+/// Minimal standard base64 decoder for XDR envelopes (issue #579).
+fn decode_base64_xdr(input: &str) -> Option<Vec<u8>> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    for chunk in cleaned.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Parse Soroban resource limits (`instructions`, `read_bytes`, `write_bytes`)
+/// from a base64-encoded XDR `SorobanTransactionData` or `TransactionEnvelope`
+/// payload (issue #579).
+///
+/// For `SorobanTransactionData` (ext=0, footprint, instructions: u32,
+/// readBytes: u32, writeBytes: u32, resourceFee: i64), the 3 resource u32
+/// fields sit immediately before the trailing 8-byte `resourceFee` when the
+/// buffer is a `SorobanTransactionData` XDR. Returns `None` if decoding fails.
+pub fn parse_soroban_resources_from_envelope_xdr(envelope_xdr: &str) -> Option<SorobanResources> {
+    let bytes = decode_base64_xdr(envelope_xdr)?;
+    // A SorobanTransactionData XDR has at least:
+    // ext (4) + readOnly len (4) + readWrite len (4) + instructions (4) + readBytes (4) + writeBytes (4) + resourceFee (8) = 32 bytes.
+    if bytes.len() < 32 {
+        return None;
+    }
+    // Check if the buffer starts with SorobanTransactionData (ext == 0 or 1, and small footprint lengths)
+    // and extract the 3 big-endian u32s preceding the 8-byte resourceFee.
+    let ext = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if ext == 0 && bytes.len() >= 32 {
+        let tail = &bytes[bytes.len() - 20..bytes.len() - 8];
+        let instructions = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]) as u64;
+        let read_bytes = u32::from_be_bytes([tail[4], tail[5], tail[6], tail[7]]) as u64;
+        let write_bytes = u32::from_be_bytes([tail[8], tail[9], tail[10], tail[11]]) as u64;
+        return Some(SorobanResources {
+            cpu_instructions: Some(instructions),
+            read_bytes: Some(read_bytes),
+            write_bytes: Some(write_bytes),
+            memory_bytes: None,
+        });
+    }
+    None
 }
 
 /// A native (XLM) balance movement between two addresses in a transaction.
@@ -588,6 +725,11 @@ impl EnrichedTransaction {
                 .and_then(|s| s.parse::<u64>().ok())
         });
 
+        let soroban_resources = tx
+            .envelope_xdr
+            .as_deref()
+            .and_then(parse_soroban_resources_from_envelope_xdr);
+
         Ok(Self {
             amount_stroops: sanitize_stroops(amount_stroops, "amount_stroops", &tx.hash),
             fee_charged_stroops: sanitize_stroops(
@@ -612,6 +754,7 @@ impl EnrichedTransaction {
             contract_transfers: Vec::new(),
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources,
         })
     }
 
@@ -701,6 +844,256 @@ impl EnrichedTransaction {
         self.invocations = invocations;
         self
     }
+
+    pub fn with_soroban_resources(mut self, resources: Option<SorobanResources>) -> Self {
+        self.soroban_resources = resources;
+        self
+    }
+}
+
+// ── SEP-41 Token Event Decoding (issue #587) ─────────────────────────────────
+
+/// Cached metadata for a SEP-41 token contract.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenMetadata {
+    /// Token symbol (e.g. `"USDC"`, `"XLM"`).
+    pub symbol: String,
+    /// Number of decimal places (e.g. `7`).
+    pub decimals: u32,
+}
+
+/// Decoded SEP-41 token event (`transfer`, `mint`, `burn`, `approve`) with
+/// human-readable amount formatting (issue #587).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TokenTransfer {
+    /// Event kind: `"transfer"`, `"mint"`, `"burn"`, or `"approve"`.
+    pub event_type: String,
+    /// Token contract ID (C-address) that emitted the event.
+    pub token_contract_id: String,
+    /// Token symbol (e.g. `"USDC"`), if resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    /// Token decimal places (e.g. `7`), if resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decimals: Option<u32>,
+    /// Source address (`from`), present on `transfer`, `burn`, and `approve`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Destination / spender address (`to` or `spender`), present on
+    /// `transfer`, `mint`, and `approve`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Raw unscaled `i128` amount as a decimal string.
+    pub amount_raw: String,
+    /// Formatted human-readable amount (e.g. `"1,250.00"`), when `decimals`
+    /// is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_formatted: Option<String>,
+    /// Full human-readable summary, e.g. `"1,250.00 USDC from G... to G..."`.
+    pub summary: String,
+}
+
+impl TokenTransfer {
+    /// Enriches this decoded event with resolved token metadata (`symbol` and
+    /// `decimals`), recomputing `amount_formatted` and `summary`.
+    pub fn apply_metadata(&mut self, meta: &TokenMetadata) {
+        self.symbol = Some(meta.symbol.clone());
+        self.decimals = Some(meta.decimals);
+        if let Ok(raw) = self.amount_raw.parse::<i128>() {
+            self.amount_formatted = Some(format_token_amount(raw, meta.decimals));
+        }
+        self.summary = build_token_summary(
+            &self.event_type,
+            self.amount_formatted.as_deref().unwrap_or(&self.amount_raw),
+            self.symbol.as_deref(),
+            self.from.as_deref(),
+            self.to.as_deref(),
+        );
+    }
+}
+
+/// Formats an unscaled `i128` token amount with `decimals` decimal places and
+/// comma thousands separators (e.g. `12_500_000_000` with 7 decimals -> `"1,250.00"`).
+pub fn format_token_amount(raw: i128, decimals: u32) -> String {
+    let negative = raw < 0;
+    let abs = raw.unsigned_abs();
+    let sign = if negative { "-" } else { "" };
+
+    if decimals == 0 {
+        return format!("{}{}", sign, format_with_commas(abs));
+    }
+
+    let scale = 10u128.saturating_pow(decimals);
+    let whole = abs / scale;
+    let frac = abs % scale;
+    let whole_str = format_with_commas(whole);
+
+    let padded = format!("{:0width$}", frac, width = decimals as usize);
+    let trimmed = padded.trim_end_matches('0');
+    let frac_str = if decimals >= 2 && trimmed.len() < 2 {
+        &padded[..2]
+    } else if trimmed.is_empty() {
+        "0"
+    } else {
+        trimmed
+    };
+
+    format!("{}{}.{}", sign, whole_str, frac_str)
+}
+
+fn format_with_commas(n: u128) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn build_token_summary(
+    event_type: &str,
+    amount: &str,
+    symbol: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> String {
+    let amt = match symbol {
+        Some(sym) if !sym.is_empty() => format!("{} {}", amount, sym),
+        _ => amount.to_owned(),
+    };
+    match event_type {
+        "transfer" => match (from, to) {
+            (Some(f), Some(t)) => format!("{} from {} to {}", amt, f, t),
+            (Some(f), None) => format!("{} from {}", amt, f),
+            (None, Some(t)) => format!("{} to {}", amt, t),
+            (None, None) => format!("{} transferred", amt),
+        },
+        "mint" => match to {
+            Some(t) => format!("{} minted to {}", amt, t),
+            None => format!("{} minted", amt),
+        },
+        "burn" => match from {
+            Some(f) => format!("{} burned from {}", amt, f),
+            None => format!("{} burned", amt),
+        },
+        "approve" => match (from, to) {
+            (Some(f), Some(s)) => format!("{} approved by {} for {}", amt, f, s),
+            (Some(f), None) => format!("{} approved by {}", amt, f),
+            _ => format!("{} approved", amt),
+        },
+        other => format!("{} ({})", amt, other),
+    }
+}
+
+fn extract_i128_from_scval(value: &Value) -> Option<i128> {
+    match value {
+        Value::Object(map) => {
+            if let Some(inner) = map.get("i128") {
+                return match inner {
+                    Value::String(s) => s.parse::<i128>().ok(),
+                    Value::Number(n) => n.as_i64().map(i128::from),
+                    Value::Object(parts) => {
+                        let hi = parts
+                            .get("hi")
+                            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?;
+                        let lo = parts
+                            .get("lo")
+                            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))?;
+                        Some(((hi as i128) << 64) | (lo as i128))
+                    }
+                    _ => None,
+                };
+            }
+            if let Some(Value::Array(entries)) = map.get("map") {
+                for entry in entries {
+                    let key_matches = entry
+                        .get("key")
+                        .is_some_and(|k| decode_scval(k) == "amount");
+                    if key_matches {
+                        if let Some(val) = entry.get("val") {
+                            return extract_i128_from_scval(val);
+                        }
+                    }
+                }
+            }
+            if let Some(Value::Array(elems)) = map.get("vec") {
+                return elems.first().and_then(extract_i128_from_scval);
+            }
+            None
+        }
+        Value::String(s) => s.parse::<i128>().ok(),
+        Value::Number(n) => n.as_i64().map(i128::from),
+        _ => None,
+    }
+}
+
+/// Recognises standard SEP-41 `transfer`, `mint`, `burn`, and `approve`
+/// contract events and decodes them into a [`TokenTransfer`] (issue #587).
+pub fn decode_sep41_event(
+    event: &ContractEvent,
+    metadata: Option<&TokenMetadata>,
+) -> Option<TokenTransfer> {
+    let event_type = decode_scval(event.topics.first()?);
+    let (from, to) = match event_type.as_str() {
+        "transfer" => {
+            let from = event.topics.get(1).map(decode_scval);
+            let to = event.topics.get(2).map(decode_scval);
+            (from, to)
+        }
+        "mint" => {
+            // SEP-41 mint topics: [symbol("mint"), admin, to] or [symbol("mint"), to]
+            let to = if event.topics.len() >= 3 {
+                event.topics.get(2).map(decode_scval)
+            } else {
+                event.topics.get(1).map(decode_scval)
+            };
+            (None, to)
+        }
+        "burn" => {
+            let from = event.topics.get(1).map(decode_scval);
+            (from, None)
+        }
+        "approve" => {
+            let from = event.topics.get(1).map(decode_scval);
+            let spender = event.topics.get(2).map(decode_scval);
+            (from, spender)
+        }
+        _ => return None,
+    };
+
+    let amount = extract_i128_from_scval(&event.data)?;
+    let amount_raw = amount.to_string();
+    let (symbol, decimals, amount_formatted) = match metadata {
+        Some(meta) => (
+            Some(meta.symbol.clone()),
+            Some(meta.decimals),
+            Some(format_token_amount(amount, meta.decimals)),
+        ),
+        None => (None, None, None),
+    };
+    let summary = build_token_summary(
+        &event_type,
+        amount_formatted.as_deref().unwrap_or(&amount_raw),
+        symbol.as_deref(),
+        from.as_deref(),
+        to.as_deref(),
+    );
+
+    Some(TokenTransfer {
+        event_type,
+        token_contract_id: event.contract_id.clone(),
+        symbol,
+        decimals,
+        from,
+        to,
+        amount_raw,
+        amount_formatted,
+        summary,
+    })
 }
 
 // ── AlertPayload ──────────────────────────────────────────────────────────────
@@ -760,6 +1153,10 @@ pub struct AlertPayload {
     pub suppressed_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_count: Option<u64>,
+    /// Group value for a grouped `Rate` rule breach (issue #581), e.g. the
+    /// `source_account` or `function_name` that breached the threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_group: Option<String>,
     /// Hashes of the most recent matching transactions in the window for a
     /// `Rate` rule breach (issue #582), capped at
     /// [`MAX_CONTRIBUTING_TRANSACTIONS`] and in chronological order. Empty for
@@ -776,6 +1173,31 @@ pub struct AlertPayload {
     pub new_wasm_hash: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enrichment_incomplete: bool,
+    /// Merged custom tags from the contract and rule (`rule.tags` overrides
+    /// `contract.tags` on duplicate keys; issue #586).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tags: BTreeMap<String, String>,
+    /// Decoded SEP-41 token event (`transfer`, `mint`, `burn`, `approve`), if
+    /// one matched this alert (issue #587).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_transfer: Option<TokenTransfer>,
+    /// `true` when this alert was escalated to a higher severity due to
+    /// repeated firing (issue #588); omitted from JSON otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub escalated: bool,
+    /// Original severity before escalation, if escalated (issue #588).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalated_from: Option<Severity>,
+    /// Number of times this rule has fired in the current escalation streak
+    /// (omitted when not escalated; issue #588).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_count: Option<u64>,
+    /// Observed failure percentage for a `FailureRatio` rule breach (issue #578).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_ratio_percent: Option<f64>,
+    /// Soroban resource usage for a `ResourceUsage` rule match (issue #579).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soroban_resources: Option<SorobanResources>,
 }
 
 impl Default for AlertPayload {
@@ -815,11 +1237,29 @@ impl Default for AlertPayload {
             matched_events: Vec::new(),
             suppressed_count: 0,
             observed_count: None,
+            rate_group: None,
             contributing_transactions: Vec::new(),
             test: false,
             old_wasm_hash: None,
             new_wasm_hash: None,
             enrichment_incomplete: false,
+            tags: BTreeMap::new(),
+            token_transfer: None,
+            escalated: false,
+            escalated_from: None,
+            escalation_count: None,
+        }
+    }
+}
+
+impl AlertPayload {
+    /// Merges contract-level `tags` underneath any rule-level `tags` already
+    /// set on this payload (rule tags win on key collision; issue #586).
+    pub fn merge_contract_tags(&mut self, contract_tags: &BTreeMap<String, String>) {
+        for (k, v) in contract_tags {
+            self.tags.entry(k.clone()).or_insert_with(|| v.clone());
+            failure_ratio_percent: None,
+            soroban_resources: None,
         }
     }
 }
@@ -978,6 +1418,10 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                         amount_breakdown(rule, tx);
                     let rule_type = rule.rule_type().to_string();
                     let rule_triggered = rule.label();
+                    let events = matched_events(rule, tx);
+                    let token_transfer = events
+                        .iter()
+                        .find_map(|e| decode_sep41_event(e, None));
                     Some(AlertPayload {
                         schema_version: 1,
                         alert_id: alert_id(
@@ -1020,7 +1464,7 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                         memo_type: tx.memo_type.clone(),
                         operation_count: tx.operation_count,
                         resolved: false,
-                        matched_events: matched_events(rule, tx),
+                        matched_events: events,
                         suppressed_count: 0,
                         observed_count: None,
                         contributing_transactions: Vec::new(),
@@ -1028,6 +1472,13 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                         old_wasm_hash: upgrade_hashes(rule, tx).and_then(|(o, _)| o),
                         new_wasm_hash: upgrade_hashes(rule, tx).and_then(|(_, n)| n),
                         enrichment_incomplete: tx.enrichment_incomplete,
+                        tags: entry.tags().cloned().unwrap_or_default(),
+                        token_transfer,
+                        escalated: false,
+                        escalated_from: None,
+                        escalation_count: None,
+                        failure_ratio_percent: None,
+                        soroban_resources: tx.soroban_resources.clone(),
                     })
                 }
                 Ok(false) => None,
@@ -1062,6 +1513,9 @@ pub trait RuleOverrides {
     fn severity(&self) -> Option<&txwatch_config::Severity> {
         None
     }
+    fn tags(&self) -> Option<&BTreeMap<String, String>> {
+        None
+    }
 }
 
 impl<T: RuleOverrides + ?Sized> RuleOverrides for &T {
@@ -1076,6 +1530,9 @@ impl<T: RuleOverrides + ?Sized> RuleOverrides for &T {
     }
     fn severity(&self) -> Option<&txwatch_config::Severity> {
         (**self).severity()
+    }
+    fn tags(&self) -> Option<&BTreeMap<String, String>> {
+        (**self).tags()
     }
 }
 
@@ -1092,6 +1549,13 @@ impl RuleOverrides for txwatch_config::RuleConfig {
     }
     fn severity(&self) -> Option<&txwatch_config::Severity> {
         self.severity.as_ref()
+    }
+    fn tags(&self) -> Option<&BTreeMap<String, String>> {
+        if self.tags.is_empty() {
+            None
+        } else {
+            Some(&self.tags)
+        }
     }
 }
 
@@ -1120,16 +1584,30 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             threshold_stroops,
             direction,
             ..
-        } => tx
-            .contract_amount_stroops(&tx.watched_contract_id, direction)
-            .map(|s| s >= *threshold_stroops)
-            .unwrap_or(false),
+        } => {
+            if tx.enrichment_incomplete && tx.contract_transfers.is_empty() {
+                anyhow::bail!(
+                    "cannot evaluate LargeTransfer on tx {}: enrichment data is incomplete",
+                    tx.hash
+                );
+            }
+            tx.contract_amount_stroops(&tx.watched_contract_id, direction)
+                .map(|s| s >= *threshold_stroops)
+                .unwrap_or(false)
+        }
 
         AlertRule::FunctionCalled {
             function_name,
             match_mode,
             args,
         } => {
+            if tx.enrichment_incomplete && tx.function_names.is_empty() && tx.invocations.is_empty()
+            {
+                anyhow::bail!(
+                    "cannot evaluate FunctionCalled on tx {}: enrichment data is incomplete",
+                    tx.hash
+                );
+            }
             let name_matches = |f: &str| match match_mode {
                 FunctionMatchMode::Exact => f == function_name.as_str(),
                 FunctionMatchMode::Prefix => f.starts_with(function_name.as_str()),
@@ -1148,10 +1626,18 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             }
         }
 
-        AlertRule::AdminFunctionCalled { function_names } => tx.function_names.iter().any(|f| {
-            let f_lower = f.to_lowercase();
-            function_names.iter().any(|n| n.to_lowercase() == f_lower)
-        }),
+        AlertRule::AdminFunctionCalled { function_names } => {
+            if tx.enrichment_incomplete && tx.function_names.is_empty() {
+                anyhow::bail!(
+                    "cannot evaluate AdminFunctionCalled on tx {}: enrichment data is incomplete",
+                    tx.hash
+                );
+            }
+            tx.function_names.iter().any(|f| {
+                let f_lower = f.to_lowercase();
+                function_names.iter().any(|n| n.to_lowercase() == f_lower)
+            })
+        }
 
         AlertRule::HighFee {
             threshold_stroops, ..
@@ -1276,10 +1762,17 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             topic,
             topics,
             data,
-        } => tx
-            .events
-            .iter()
-            .any(|e| e.matches(topic, topics, data.as_slice())),
+        } => {
+            if tx.enrichment_incomplete && tx.events.is_empty() {
+                anyhow::bail!(
+                    "cannot evaluate EventEmitted on tx {}: enrichment data is incomplete",
+                    tx.hash
+                );
+            }
+            tx.events
+                .iter()
+                .any(|e| e.matches(topic, topics, data.as_slice()))
+        }
 
         AlertRule::ContractUpgraded => {
             !tx.watched_contract_id.is_empty()
@@ -1288,8 +1781,48 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
                     .as_ref()
                     .is_some_and(|u| u.contract_id == tx.watched_contract_id)
         }
+            if tx.enrichment_incomplete && tx.wasm_upgrade.is_none() {
+                anyhow::bail!(
+                    "cannot evaluate ContractUpgraded on tx {}: enrichment data is incomplete",
+                    tx.hash
+                );
+            }
+            tx.wasm_upgrade
+                .as_ref()
+                .is_some_and(|u| u.contract_id == tx.watched_contract_id)
+        }
 
-        AlertRule::Rate { .. } => false,
+        AlertRule::Rate { .. }
+        | AlertRule::BalanceBelow { .. }
+        | AlertRule::BalanceAbove { .. }
+        | AlertRule::FailureRatio { .. } => false,
+
+        AlertRule::ResourceUsage {
+            min_cpu_instructions,
+            min_read_bytes,
+            min_write_bytes,
+            min_memory_bytes,
+        } => {
+            let Some(res) = tx.soroban_resources.as_ref() else {
+                if tx.enrichment_incomplete {
+                    anyhow::bail!(
+                        "cannot evaluate ResourceUsage on tx {}: resource metadata is incomplete",
+                        tx.hash
+                    );
+                }
+                return Ok(false);
+            };
+            let cpu_hit = min_cpu_instructions
+                .is_some_and(|t| res.cpu_instructions.is_some_and(|v| v >= t));
+            let read_hit =
+                min_read_bytes.is_some_and(|t| res.read_bytes.is_some_and(|v| v >= t));
+            let write_hit =
+                min_write_bytes.is_some_and(|t| res.write_bytes.is_some_and(|v| v >= t));
+            let mem_hit =
+                min_memory_bytes.is_some_and(|t| res.memory_bytes.is_some_and(|v| v >= t));
+            cpu_hit || read_hit || write_hit || mem_hit
+        }
+        AlertRule::Rate { .. } | AlertRule::NewCaller { .. } => false,
     })
 }
 
@@ -1462,11 +1995,15 @@ fn rule_label(rule: &AlertRule) -> String {
         }
         AlertRule::Not { rule: inner } => format!("Not({})", rule_label(&inner.rule)),
         AlertRule::NoActivity { minutes } => format!("NoActivity({}min)", minutes),
-        AlertRule::EventEmitted { topic, topics, .. } => {
-            txwatch_config::event_emitted_label(topic, topics)
-        }
+        AlertRule::EventEmitted {
+            topic,
+            topics,
+            data,
+        } => txwatch_config::event_emitted_label_with_data(topic, topics, data),
         AlertRule::ContractUpgraded => "ContractUpgraded".into(),
-        AlertRule::Rate { .. } | AlertRule::Memo { .. } => rule.label(),
+        AlertRule::Rate { .. } | AlertRule::Memo { .. } | AlertRule::NewCaller { .. } => {
+            rule.label()
+        }
     }
 }
 
@@ -1523,6 +2060,233 @@ fn synthetic_payload(
         old_wasm_hash: None,
         new_wasm_hash: None,
         enrichment_incomplete: false,
+        tags: BTreeMap::new(),
+        token_transfer: None,
+        escalated: false,
+        escalated_from: None,
+        escalation_count: None,
+        failure_ratio_percent: None,
+        soroban_resources: None,
+    }
+}
+
+// ── Balance threshold poll-cycle evaluation (issue #575) ─────────────────────
+
+/// State machine for a single `BalanceBelow` or `BalanceAbove` rule instance.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BalanceThresholdState {
+    #[default]
+    Normal,
+    Alerting {
+        #[serde(default)]
+        incident_alert_id: String,
+    },
+}
+
+/// Evaluate a `BalanceBelow` or `BalanceAbove` rule against a freshly fetched
+/// balance, using incident/recovery semantics with hysteresis to avoid flapping.
+pub fn check_balance_threshold(
+    rule: &AlertRule,
+    rule_index: usize,
+    balance_stroops: u64,
+    now: DateTime<Utc>,
+    state: &mut BalanceThresholdState,
+    ctx: &EvalContext<'_>,
+) -> Option<AlertPayload> {
+    let (rule_type, base_label, breached, recovered) = match rule {
+        AlertRule::BalanceBelow {
+            threshold_stroops,
+            hysteresis_stroops,
+            ..
+        } => (
+            "BalanceBelow",
+            rule.label(),
+            balance_stroops < *threshold_stroops,
+            balance_stroops >= threshold_stroops.saturating_add(*hysteresis_stroops),
+        ),
+        AlertRule::BalanceAbove {
+            threshold_stroops,
+            hysteresis_stroops,
+            ..
+        } => (
+            "BalanceAbove",
+            rule.label(),
+            balance_stroops > *threshold_stroops,
+            balance_stroops <= threshold_stroops.saturating_sub(*hysteresis_stroops),
+        ),
+        _ => return None,
+    };
+
+    let horizon_base = ctx.horizon_base.trim_end_matches('/');
+    let explorer_base = ctx.explorer_base.map(|b| b.trim_end_matches('/'));
+    let synthetic_horizon_link = format!("{}/accounts/{}", horizon_base, ctx.contract_id);
+    let synthetic_explorer_link = match explorer_base {
+        Some(base) => format!("{}/contract/{}", base, ctx.contract_id),
+        None => synthetic_horizon_link.clone(),
+    };
+    let ts = now.timestamp();
+    let whole = balance_stroops / 10_000_000;
+    let frac = balance_stroops % 10_000_000;
+    let decimal = format!("{}.{:07}", whole, frac);
+
+    match (&*state, breached, recovered) {
+        (BalanceThresholdState::Normal, true, _) => {
+            let incident_id = alert_id(
+                &ctx.network_id,
+                ctx.contract_id,
+                &ts.to_string(),
+                rule_type,
+                &base_label,
+                rule_index,
+            );
+            *state = BalanceThresholdState::Alerting {
+                incident_alert_id: incident_id.clone(),
+            };
+            let mut payload = synthetic_payload(
+                ctx,
+                rule_type,
+                base_label,
+                incident_id,
+                now,
+                synthetic_horizon_link,
+                synthetic_explorer_link,
+                false,
+            );
+            payload.amount_stroops = Some(balance_stroops);
+            payload.amount_xlm = Some(whole);
+            payload.amount_xlm_decimal = Some(decimal);
+            Some(payload)
+        }
+        (BalanceThresholdState::Alerting { incident_alert_id }, _, true) => {
+            let resolved_label = format!("{} resolved", base_label);
+            let recovery_alert_id = if incident_alert_id.is_empty() {
+                alert_id(
+                    &ctx.network_id,
+                    ctx.contract_id,
+                    &ts.to_string(),
+                    rule_type,
+                    &resolved_label,
+                    rule_index,
+                )
+            } else {
+                incident_alert_id.clone()
+            };
+            *state = BalanceThresholdState::Normal;
+            let mut payload = synthetic_payload(
+                ctx,
+                rule_type,
+                resolved_label,
+                recovery_alert_id,
+                now,
+                synthetic_horizon_link,
+                synthetic_explorer_link,
+                true,
+            );
+            payload.amount_stroops = Some(balance_stroops);
+            payload.amount_xlm = Some(whole);
+            payload.amount_xlm_decimal = Some(decimal);
+            Some(payload)
+        }
+        _ => None,
+    }
+}
+
+// ── FailureRatio sliding-window evaluation (issue #578) ──────────────────────
+
+/// Tracks transaction outcomes in ledger time to evaluate `FailureRatio` rules.
+#[derive(Debug, Clone, Default)]
+pub struct FailureRatioTracker {
+    windows: HashMap<(String, String), VecDeque<(DateTime<Utc>, bool)>>,
+}
+
+impl FailureRatioTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evaluate all enabled `FailureRatio` rules for one transaction using
+    /// `tx.timestamp` (ledger time) as the sliding-window clock.
+    pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
+        &mut self,
+        ctx: &EvalContext<'_>,
+        rules: &[R],
+        tx: &EnrichedTransaction,
+    ) -> Vec<AlertPayload> {
+        let mut out = Vec::new();
+        for (rule_index, entry) in rules.iter().enumerate().filter(|(_, e)| e.enabled()) {
+            let rule: &AlertRule = entry.as_ref();
+            let AlertRule::FailureRatio {
+                percent,
+                window_seconds,
+                min_transactions,
+            } = rule
+            else {
+                continue;
+            };
+
+            let label = rule.label();
+            let window = i64::try_from(*window_seconds)
+                .ok()
+                .and_then(chrono::TimeDelta::try_seconds)
+                .unwrap_or(chrono::TimeDelta::MAX);
+
+            let entries = self
+                .windows
+                .entry((ctx.contract_id.to_owned(), label.clone()))
+                .or_default();
+            entries.push_back((tx.timestamp, !tx.successful));
+            while entries
+                .front()
+                .is_some_and(|(t, _)| tx.timestamp.signed_duration_since(*t) >= window)
+            {
+                entries.pop_front();
+            }
+
+            let total = entries.len() as u64;
+            if total < *min_transactions {
+                continue;
+            }
+            let failed = entries.iter().filter(|(_, is_failed)| *is_failed).count() as u64;
+            let ratio = (failed as f64 / total as f64) * 100.0;
+            if ratio < *percent {
+                continue;
+            }
+
+            entries.clear();
+
+            let horizon_base = ctx.horizon_base.trim_end_matches('/');
+            let horizon_link = format!("{}/transactions/{}", horizon_base, tx.hash);
+            let explorer_link = match ctx.explorer_base {
+                Some(base) => format!("{}/tx/{}", base.trim_end_matches('/'), tx.hash),
+                None => horizon_link.clone(),
+            };
+            let mut payload = synthetic_payload(
+                ctx,
+                rule.rule_type(),
+                label.clone(),
+                alert_id(
+                    &ctx.network_id,
+                    ctx.contract_id,
+                    &tx.hash,
+                    rule.rule_type(),
+                    &label,
+                    rule_index,
+                ),
+                tx.timestamp,
+                horizon_link,
+                explorer_link,
+                false,
+            );
+            payload.transaction_hash = tx.hash.clone();
+            payload.ledger = tx.ledger;
+            payload.observed_count = Some(failed);
+            payload.failure_ratio_percent = Some(ratio);
+            payload.severity = entry.severity().cloned();
+            payload.effective_webhook_url = entry.webhook_url().map(str::to_owned);
+            payload.effective_webhook_secret = entry.webhook_secret().map(str::to_owned);
+            out.push(payload);
+        }
+        out
     }
 }
 
@@ -1629,6 +2393,148 @@ pub fn check_no_activity(
             ))
         }
         _ => None,
+    }
+}
+
+// ── Escalation (issue #588) ───────────────────────────────────────────────────
+
+/// Per-rule escalation streak state persisted across restarts (issue #588).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscalationState {
+    /// Timestamp of the first firing in the current streak.
+    pub first_fired: DateTime<Utc>,
+    /// Timestamp of the most recent firing in the current streak.
+    pub last_fired: DateTime<Utc>,
+    /// Number of firings in the current streak.
+    pub count: u64,
+    /// Whether the streak has crossed the escalation threshold.
+    pub escalated: bool,
+}
+
+/// Tracks repeating alerts and escalates their severity once `escalate_after`
+/// (count or sustained duration) is reached, resetting after a quiet period
+/// (issue #588).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(
+    from = "Vec<((String, String), EscalationState)>",
+    into = "Vec<((String, String), EscalationState)>"
+)]
+pub struct EscalationTracker {
+    state: HashMap<(String, String), EscalationState>,
+}
+
+impl From<Vec<((String, String), EscalationState)>> for EscalationTracker {
+    fn from(entries: Vec<((String, String), EscalationState)>) -> Self {
+        Self {
+            state: entries.into_iter().collect(),
+        }
+    }
+}
+
+impl From<EscalationTracker> for Vec<((String, String), EscalationState)> {
+    fn from(tracker: EscalationTracker) -> Self {
+        tracker.state.into_iter().collect()
+    }
+}
+
+impl EscalationTracker {
+    /// Creates an empty tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns true if no escalation state is tracked.
+    pub fn is_empty(&self) -> bool {
+        self.state.is_empty()
+    }
+
+    /// Evaluates escalation rules against `payloads` at timestamp `now`.
+    /// Call this *before* [`CooldownTracker::apply`] so suppressed firings
+    /// still advance the escalation streak.
+    pub fn apply(
+        &mut self,
+        rules: &[RuleConfig],
+        payloads: Vec<AlertPayload>,
+        now: DateTime<Utc>,
+    ) -> Vec<AlertPayload> {
+        payloads
+            .into_iter()
+            .map(|mut payload| {
+                let Some(rule_cfg) = rules
+                    .iter()
+                    .find(|r| rule_label(&r.rule) == payload.rule_triggered)
+                else {
+                    return payload;
+                };
+                let Some(threshold) = &rule_cfg.escalate_after else {
+                    return payload;
+                };
+                let reset_secs = rule_cfg
+                    .escalate_reset_seconds
+                    .unwrap_or(DEFAULT_ESCALATE_RESET_SECONDS);
+                let quiet_window = i64::try_from(reset_secs)
+                    .ok()
+                    .and_then(chrono::TimeDelta::try_seconds)
+                    .unwrap_or(chrono::TimeDelta::MAX);
+
+                let key = (payload.contract_id.clone(), payload.rule_triggered.clone());
+                let entry = match self.state.get_mut(&key) {
+                    Some(st) if now.signed_duration_since(st.last_fired) >= quiet_window => {
+                        *st = EscalationState {
+                            first_fired: now,
+                            last_fired: now,
+                            count: 1,
+                            escalated: false,
+                        };
+                        st
+                    }
+                    Some(st) => {
+                        st.last_fired = now;
+                        st.count = st.count.saturating_add(1);
+                        st
+                    }
+                    None => self.state.entry(key).or_insert(EscalationState {
+                        first_fired: now,
+                        last_fired: now,
+                        count: 1,
+                        escalated: false,
+                    }),
+                };
+
+                if !entry.escalated {
+                    if let Some(target_count) = threshold.as_count() {
+                        if entry.count >= target_count {
+                            entry.escalated = true;
+                        }
+                    } else if let Some(target_secs) = threshold.as_duration_seconds() {
+                        let dur = i64::try_from(target_secs)
+                            .ok()
+                            .and_then(chrono::TimeDelta::try_seconds)
+                            .unwrap_or(chrono::TimeDelta::MAX);
+                        if now.signed_duration_since(entry.first_fired) >= dur {
+                            entry.escalated = true;
+                        }
+                    }
+                }
+
+                if entry.escalated {
+                    let target_sev = rule_cfg.escalate_to.unwrap_or(Severity::Critical);
+                    let prev = payload.severity;
+                    if prev.is_none_or(|s| target_sev >= s) {
+                        payload.escalated_from = prev;
+                        payload.severity = Some(target_sev);
+                    }
+                    payload.escalated = true;
+                    payload.escalation_count = Some(entry.count);
+                }
+                payload
+            })
+            .collect()
+    }
+
+    /// Retains only entries whose `(contract_id, rule_label)` key is in `keys`.
+    pub fn prune(&mut self, keys: &std::collections::HashSet<(String, String)>) {
+        self.state.retain(|k, _| keys.contains(k));
     }
 }
 
@@ -1843,19 +2749,41 @@ struct RateBreach {
 /// transaction hashes. A breach emits one alert carrying `observed_count` and
 /// `contributing_transactions` and clears the window, so the next alert needs
 /// another `count` matches. The current time is passed in by the caller, so
-/// tests control the clock.
-#[derive(Debug, Clone, Default)]
-/// Evaluates `Rate` rules.
-#[derive(Debug, Default)]
+/// Evaluates `Rate` rules, keeping a bounded sliding window per `(contract, rule)`
+/// or per `(contract, rule, group)` when `group_by` is set (issue #581).
+#[derive(Debug, Clone)]
 pub struct RateTracker {
     hits: HashMap<(String, String), VecDeque<RateHit>>,
+    /// Insertion order of tracked group values per `(contract_id, rule_label)`
+    /// so the oldest group can be evicted when `max_groups` is reached.
+    group_order: HashMap<(String, String), VecDeque<String>>,
+    max_groups: usize,
+}
+
+impl Default for RateTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RateTracker {
+    /// Creates a new `RateTracker` with the default per-rule group cap
+    /// ([`MAX_RATE_GROUPS`]).
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_groups(MAX_RATE_GROUPS)
     }
 
+    /// Creates a new `RateTracker` that retains at most `max_groups` distinct
+    /// group values per grouped `Rate` rule, evicting the oldest when full.
+    pub fn with_max_groups(max_groups: usize) -> Self {
+        Self {
+            hits: HashMap::new(),
+            group_order: HashMap::new(),
+            max_groups: max_groups.max(1),
+        }
+    }
+
+    /// Evaluates all enabled `Rate` rules in `rules` against `tx` at `now`.
     pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
         &mut self,
         ctx: &EvalContext<'_>,
@@ -1870,6 +2798,7 @@ impl RateTracker {
                 rule: inner,
                 count,
                 window_seconds,
+                group_by,
             } = rule
             else {
                 continue;
@@ -1891,39 +2820,39 @@ impl RateTracker {
                 }
             }
 
+            let group_value: Option<&str> = match group_by {
+                None => None,
+                Some(RateGroupBy::SourceAccount) => {
+                    let Some(src) = tx.source_account.as_deref().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    Some(src)
+                }
+                Some(RateGroupBy::FunctionName) => {
+                    let Some(fn_name) = tx
+                        .function_name
+                        .as_deref()
+                        .or_else(|| tx.function_names.first().map(String::as_str))
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    Some(fn_name)
+                }
+            };
+
             let label = rule.label();
-            let Some(breach) = self.record(
+            let Some(breach) = self.record_grouped(
                 ctx.contract_id,
                 &label,
+                group_value,
                 *count,
                 *window_seconds,
                 now,
                 &tx.hash,
             ) else {
-            let window = i64::try_from(*window_seconds)
-                .ok()
-                .and_then(chrono::TimeDelta::try_seconds)
-                .unwrap_or(chrono::TimeDelta::MAX);
-            let hits = self
-                .hits
-                .entry((ctx.contract_id.to_owned(), label.clone()))
-                .or_default();
-            hits.push_back(now);
-            while hits
-                .front()
-                .is_some_and(|t| now.signed_duration_since(*t) >= window)
-            {
-                hits.pop_front();
-            }
-            let cap = usize::try_from(*count).unwrap_or(usize::MAX).max(1);
-            while hits.len() > cap {
-                hits.pop_front();
-            }
-            let observed = hits.len() as u64;
-            if observed < *count {
                 continue;
-            }
-            hits.clear();
+            };
 
             let mut payloads = evaluate(ctx, std::slice::from_ref(&inner.rule), tx, None);
             if let Some(mut payload) = payloads.pop() {
@@ -1938,6 +2867,7 @@ impl RateTracker {
                 );
                 payload.rule_triggered = label;
                 payload.observed_count = Some(breach.observed);
+                payload.rate_group = group_value.map(str::to_owned);
                 payload.contributing_transactions = breach.transactions;
                 payload.severity = entry.severity().cloned();
                 payload.effective_webhook_url = entry.webhook_url().map(str::to_owned);
@@ -1959,29 +2889,53 @@ impl RateTracker {
         window_seconds: u64,
         now: DateTime<Utc>,
     ) -> bool {
-        self.record(contract_id, rule, u64::from(count), window_seconds, now, "")
+        self.record_grouped(contract_id, rule, None, u64::from(count), window_seconds, now, "")
             .is_some()
     }
 
-    /// [`check`](Self::check), returning the observed match count and the
-    /// contributing transaction hashes on a breach.
-    fn record(
+    /// Records one match for `(contract_id, rule)` (optionally scoped to `group`),
+    /// evicting the oldest group when `max_groups` is reached, and returning the
+    /// breach details if the threshold is met.
+    #[allow(clippy::too_many_arguments)]
+    fn record_grouped(
         &mut self,
         contract_id: &str,
         rule: &str,
+        group: Option<&str>,
         count: u64,
         window_seconds: u64,
         now: DateTime<Utc>,
         tx_hash: &str,
     ) -> Option<RateBreach> {
+        let hit_key = match group {
+            Some(g) => {
+                let composite = format!("{}\0{}", rule, g);
+                let full_key = (contract_id.to_owned(), composite.clone());
+                if !self.hits.contains_key(&full_key) {
+                    let order = self
+                        .group_order
+                        .entry((contract_id.to_owned(), rule.to_owned()))
+                        .or_default();
+                    while order.len() >= self.max_groups {
+                        if let Some(oldest) = order.pop_front() {
+                            self.hits.remove(&(
+                                contract_id.to_owned(),
+                                format!("{}\0{}", rule, oldest),
+                            ));
+                        }
+                    }
+                    order.push_back(g.to_owned());
+                }
+                full_key
+            }
+            None => (contract_id.to_owned(), rule.to_owned()),
+        };
+
         let window = i64::try_from(window_seconds)
             .ok()
             .and_then(chrono::TimeDelta::try_seconds)
             .unwrap_or(chrono::TimeDelta::MAX);
-        let hits = self
-            .hits
-            .entry((contract_id.to_owned(), rule.to_owned()))
-            .or_default();
+        let hits = self.hits.entry(hit_key).or_default();
         hits.push_back(RateHit {
             timestamp: now,
             tx_hash: tx_hash.to_owned(),
@@ -2019,7 +2973,150 @@ impl RateTracker {
     /// Drop every entry whose `(contract, rule)` key is not present in
     /// `keys` (issue #401).
     pub fn prune(&mut self, keys: &std::collections::HashSet<(String, String)>) {
-        self.hits.retain(|k, _| keys.contains(k));
+        self.hits.retain(|(c, r), _| {
+            let base = r.split('\0').next().unwrap_or(r.as_str());
+            keys.contains(&(c.clone(), base.to_owned()))
+        });
+        self.group_order.retain(|k, _| keys.contains(k));
+    }
+}
+
+// ── NewCaller tracker (issue #580) ────────────────────────────────────────────
+
+/// Persisted per-rule state for a [`AlertRule::NewCaller`] rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewCallerState {
+    /// Timestamp when this rule first observed a caller; used to enforce
+    /// `learning_period_seconds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    /// Known callers in insertion order (oldest at front for bounded FIFO eviction).
+    #[serde(default)]
+    pub callers: VecDeque<String>,
+}
+
+/// Evaluates [`AlertRule::NewCaller`] rules, keeping a bounded, persisted set
+/// of known callers per `(contract_id, rule_label)` (issue #580).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(
+    from = "Vec<((String, String), NewCallerState)>",
+    into = "Vec<((String, String), NewCallerState)>"
+)]
+pub struct NewCallerTracker {
+    state: HashMap<(String, String), NewCallerState>,
+}
+
+impl From<Vec<((String, String), NewCallerState)>> for NewCallerTracker {
+    fn from(entries: Vec<((String, String), NewCallerState)>) -> Self {
+        Self {
+            state: entries.into_iter().collect(),
+        }
+    }
+}
+
+impl From<NewCallerTracker> for Vec<((String, String), NewCallerState)> {
+    fn from(tracker: NewCallerTracker) -> Self {
+        tracker.state.into_iter().collect()
+    }
+}
+
+impl NewCallerTracker {
+    /// Creates an empty `NewCallerTracker`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evaluates all enabled `NewCaller` rules in `rules` against `tx` at `now`.
+    pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
+        &mut self,
+        ctx: &EvalContext<'_>,
+        rules: &[R],
+        tx: &EnrichedTransaction,
+        now: DateTime<Utc>,
+    ) -> Vec<AlertPayload> {
+        let mut out = Vec::new();
+        for (rule_index, entry) in rules.iter().enumerate().filter(|(_, e)| e.enabled()) {
+            let rule: &AlertRule = entry.as_ref();
+            let AlertRule::NewCaller {
+                function_name,
+                learning_period_seconds,
+                max_known_callers,
+            } = rule
+            else {
+                continue;
+            };
+
+            if let Some(target_fn) = function_name {
+                let matched_fn = tx.function_name.as_deref() == Some(target_fn.as_str())
+                    || tx.function_names.iter().any(|f| f == target_fn);
+                if !matched_fn {
+                    continue;
+                }
+            }
+
+            let Some(caller) = tx.source_account.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+
+            let label = rule.label();
+            let state = self
+                .state
+                .entry((ctx.contract_id.to_owned(), label.clone()))
+                .or_default();
+
+            let started_at = *state.started_at.get_or_insert(now);
+
+            if state.callers.iter().any(|c| c == caller) {
+                continue;
+            }
+
+            let cap = (*max_known_callers).max(1);
+            while state.callers.len() >= cap {
+                state.callers.pop_front();
+            }
+            state.callers.push_back(caller.to_owned());
+
+            let in_learning = *learning_period_seconds > 0
+                && now.signed_duration_since(started_at)
+                    < chrono::TimeDelta::seconds(
+                        i64::try_from(*learning_period_seconds).unwrap_or(i64::MAX),
+                    );
+            if in_learning {
+                continue;
+            }
+
+            let any_rule = AlertRule::AnyTransaction;
+            let mut payloads = evaluate(ctx, std::slice::from_ref(&any_rule), tx, None);
+            if let Some(mut payload) = payloads.pop() {
+                payload.rule_type = rule.rule_type().to_string();
+                payload.alert_id = alert_id(
+                    &ctx.network_id,
+                    ctx.contract_id,
+                    &tx.hash,
+                    rule.rule_type(),
+                    &label,
+                    rule_index,
+                );
+                payload.rule_triggered = label;
+                payload.severity = entry.severity().cloned();
+                payload.effective_webhook_url = entry.webhook_url().map(str::to_owned);
+                payload.effective_webhook_secret = entry.webhook_secret().map(str::to_owned);
+                out.push(payload);
+            }
+        }
+        out
+    }
+
+    /// Returns the number of known callers currently tracked for `(contract_id, rule_label)`.
+    pub fn known_count(&self, contract_id: &str, rule_label: &str) -> usize {
+        self.state
+            .get(&(contract_id.to_owned(), rule_label.to_owned()))
+            .map_or(0, |s| s.callers.len())
+    }
+
+    /// Drop every entry whose `(contract_id, rule_label)` key is not present in `keys`.
+    pub fn prune(&mut self, keys: &std::collections::HashSet<(String, String)>) {
+        self.state.retain(|k, _| keys.contains(k));
     }
 }
 
@@ -2099,6 +3196,7 @@ mod tests {
             contract_transfers: vec![],
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources: None,
         }
     }
 
@@ -2282,6 +3380,7 @@ mod tests {
             }],
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources: None,
         };
         tx.successful = false; // satisfies TransactionFailed
         let mut tx = make_tx(false, &["withdraw", "set_admin"], Some(100_000_000_000_000));
@@ -2500,6 +3599,7 @@ mod tests {
                 contract_transfers: vec![],
                 wasm_upgrade: None,
                 enrichment_incomplete: false,
+                soroban_resources: None,
             };
             let rules = vec![entry(AlertRule::AnyTransaction)];
             let ctx = EvalContext {
@@ -2770,11 +3870,15 @@ mod tests {
             matched_events: vec![],
             suppressed_count: 0,
             observed_count: None,
+            rate_group: None,
             contributing_transactions: Vec::new(),
             test: false,
             old_wasm_hash: None,
             new_wasm_hash: None,
             enrichment_incomplete: false,
+            ..Default::default()
+            failure_ratio_percent: None,
+            soroban_resources: None,
         };
     fn big_int_comparison_handles_values_above_i128_max() {
         let big = serde_json::json!({"u128": "340282366920938463463374607431768211455"});
@@ -3508,6 +4612,7 @@ mod tests {
             rule: Box::new(entry(AlertRule::AnyTransaction)),
             count: 1,
             window_seconds: 60,
+            group_by: None,
         };
         let rules = [entry(AlertRule::TransactionFailed), entry(rate.clone())];
         let tx = make_tx(true, &[], None);
@@ -3752,6 +4857,7 @@ mod prop_tests {
                 .collect(),
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources: None,
         }
     }
 
@@ -4239,6 +5345,7 @@ mod suppressor_tests {
             }],
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources: None,
         };
         let ctx = EvalContext {
             label: "L",
@@ -4304,6 +5411,7 @@ mod suppressor_tests {
             contract_transfers: vec![],
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources: None,
         };
         let ctx = EvalContext {
             label: "L",
@@ -4442,6 +5550,7 @@ mod suppressor_tests {
             contract_transfers: inbound_transfer(amount),
             wasm_upgrade: None,
             enrichment_incomplete: false,
+            soroban_resources: None,
         }
     }
 
@@ -4974,5 +6083,514 @@ mod suppressor_tests {
         );
         assert_eq!(id.len(), 32);
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    // ── Issue #586: Tag merging ───────────────────────────────────────────────
+
+    #[test]
+    fn merge_contract_tags_lets_rule_tags_override_contract_tags() {
+        let mut contract_tags = BTreeMap::new();
+        contract_tags.insert("env".into(), "prod".into());
+        contract_tags.insert("team".into(), "core".into());
+
+        let mut payload = AlertPayload::default();
+        payload.tags.insert("team".into(), "payments".into());
+        payload.tags.insert("tier".into(), "1".into());
+        payload.merge_contract_tags(&contract_tags);
+
+        assert_eq!(payload.tags.get("env").map(String::as_str), Some("prod"));
+        assert_eq!(
+            payload.tags.get("team").map(String::as_str),
+            Some("payments")
+        );
+        assert_eq!(payload.tags.get("tier").map(String::as_str), Some("1"));
+    }
+
+    // ── Issue #587: SEP-41 token event decoding ───────────────────────────────
+
+    #[test]
+    fn decode_sep41_transfer_mint_burn_approve() {
+        let meta = TokenMetadata {
+            symbol: "USDC".into(),
+            decimals: 7,
+        };
+
+        let transfer = ContractEvent {
+            contract_id: "CTOKEN".into(),
+            topics: vec![
+                serde_json::json!({"symbol": "transfer"}),
+                serde_json::json!({"address": "GFROM"}),
+                serde_json::json!({"address": "GTO"}),
+            ],
+            data: serde_json::json!({"i128": "12500000000"}),
+        };
+        let decoded = decode_sep41_event(&transfer, Some(&meta)).expect("decode transfer");
+        assert_eq!(decoded.event_type, "transfer");
+        assert_eq!(decoded.amount_formatted.as_deref(), Some("1,250.00"));
+        assert_eq!(decoded.summary, "1,250.00 USDC from GFROM to GTO");
+
+        let mint = ContractEvent {
+            contract_id: "CTOKEN".into(),
+            topics: vec![
+                serde_json::json!({"symbol": "mint"}),
+                serde_json::json!({"address": "GADMIN"}),
+                serde_json::json!({"address": "GUSER"}),
+            ],
+            data: serde_json::json!({"i128": "5000000000"}),
+        };
+        let decoded_mint = decode_sep41_event(&mint, Some(&meta)).expect("decode mint");
+        assert_eq!(decoded_mint.event_type, "mint");
+        assert_eq!(decoded_mint.summary, "500.00 USDC minted to GUSER");
+
+        let burn = ContractEvent {
+            contract_id: "CTOKEN".into(),
+            topics: vec![
+                serde_json::json!({"symbol": "burn"}),
+                serde_json::json!({"address": "GUSER"}),
+            ],
+            data: serde_json::json!({"i128": "10000000"}),
+        };
+        let decoded_burn = decode_sep41_event(&burn, Some(&meta)).expect("decode burn");
+        assert_eq!(decoded_burn.event_type, "burn");
+        assert_eq!(decoded_burn.summary, "1.00 USDC burned from GUSER");
+
+        let approve = ContractEvent {
+            contract_id: "CTOKEN".into(),
+            topics: vec![
+                serde_json::json!({"symbol": "approve"}),
+                serde_json::json!({"address": "GOWNER"}),
+                serde_json::json!({"address": "GSPENDER"}),
+            ],
+            data: serde_json::json!({"vec": [{"i128": "2500000000"}, {"u32": 999999}]}),
+        };
+        let decoded_approve = decode_sep41_event(&approve, Some(&meta)).expect("decode approve");
+        assert_eq!(decoded_approve.event_type, "approve");
+        assert_eq!(
+            decoded_approve.summary,
+            "250.00 USDC approved by GOWNER for GSPENDER"
+        );
+    }
+
+    // ── Issue #588: EscalationTracker ─────────────────────────────────────────
+
+    #[test]
+    fn escalation_tracker_escalates_on_count_and_resets_after_quiet_period() {
+        let mut rule_cfg = RuleConfig::from(AlertRule::AnyTransaction);
+        rule_cfg.severity = Some(Severity::Warning);
+        rule_cfg.escalate_after = Some(txwatch_config::EscalateAfter::Count(3));
+        rule_cfg.escalate_to = Some(Severity::Critical);
+        rule_cfg.escalate_reset_seconds = Some(600);
+        let rules = vec![rule_cfg];
+
+        let mut tracker = EscalationTracker::new();
+        let t0 = chrono::DateTime::parse_from_rfc3339("2024-06-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mk_payload = || AlertPayload {
+            contract_id: "C1".into(),
+            rule_triggered: "AnyTransaction".into(),
+            severity: Some(Severity::Warning),
+            ..Default::default()
+        };
+
+        let p1 = tracker.apply(&rules, vec![mk_payload()], t0);
+        assert!(!p1[0].escalated);
+        assert_eq!(p1[0].severity, Some(Severity::Warning));
+
+        let p2 = tracker.apply(&rules, vec![mk_payload()], t0 + chrono::TimeDelta::seconds(60));
+        assert!(!p2[0].escalated);
+
+        let p3 = tracker.apply(&rules, vec![mk_payload()], t0 + chrono::TimeDelta::seconds(120));
+        assert!(p3[0].escalated);
+        assert_eq!(p3[0].severity, Some(Severity::Critical));
+        assert_eq!(p3[0].escalated_from, Some(Severity::Warning));
+        assert_eq!(p3[0].escalation_count, Some(3));
+
+        // After quiet period (>= 600s), counter resets.
+        let p4 = tracker.apply(&rules, vec![mk_payload()], t0 + chrono::TimeDelta::seconds(800));
+        assert!(!p4[0].escalated);
+        assert_eq!(p4[0].severity, Some(Severity::Warning));
+    // ── Issue #573: reachable rule-error path & warning suppressor ────────────
+
+    #[test]
+    fn eval_rule_errors_on_incomplete_enrichment_and_triggers_suppressor() {
+        let tx = make_tx(true, &[], None).with_enrichment_incomplete(true);
+        let rule = AlertRule::FunctionCalled {
+            function_name: "transfer".to_string(),
+            match_mode: FunctionMatchMode::Exact,
+            args: Vec::new(),
+        };
+        assert!(eval_rule(&rule, &tx).is_err());
+
+        let suppressor = WarningSuppressor::default();
+        let ctx = EvalContext {
+            label: "Vault",
+            contract_id: "CABC",
+            network: "testnet",
+            network_id: "testnet".to_string(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let payloads = evaluate(&ctx, &[rule.clone()], &tx, Some(&suppressor));
+        assert!(payloads.is_empty());
+        let key = format!("{}:{}", ctx.contract_id, rule.label());
+        assert_eq!(suppressor.suppressed_count(&key), 1);
+    }
+
+    // ── Issue #575: BalanceBelow / BalanceAbove with hysteresis ───────────────
+
+    #[test]
+    fn balance_below_incident_hysteresis_and_recovery() {
+        let ctx = EvalContext {
+            label: "Treasury",
+            contract_id: "CTREASURY",
+            network: "testnet",
+            network_id: "testnet".to_string(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rule = AlertRule::BalanceBelow {
+            asset: "native".to_string(),
+            threshold_stroops: 1_000_000_000,
+            hysteresis_stroops: 200_000_000,
+            check_every_n_cycles: 1,
+        };
+        let mut state = BalanceThresholdState::default();
+        let now: DateTime<Utc> = "2024-06-01T00:00:00Z".parse().unwrap();
+
+        // Above threshold: no alert
+        assert!(check_balance_threshold(&rule, 0, 1_500_000_000, now, &mut state, &ctx).is_none());
+        assert_eq!(state, BalanceThresholdState::Normal);
+
+        // Drops below threshold: incident fires
+        let incident =
+            check_balance_threshold(&rule, 0, 900_000_000, now, &mut state, &ctx).unwrap();
+        assert_eq!(incident.rule_type, "BalanceBelow");
+        assert!(!incident.resolved);
+        assert_eq!(incident.amount_stroops, Some(900_000_000));
+
+        // Rises above threshold but within hysteresis band (< 1.2B): still alerting, no recovery
+        assert!(check_balance_threshold(&rule, 0, 1_100_000_000, now, &mut state, &ctx).is_none());
+        assert!(matches!(state, BalanceThresholdState::Alerting { .. }));
+
+        // Rises to threshold + hysteresis (1.2B): recovery fires with same alert_id
+        let recovery =
+            check_balance_threshold(&rule, 0, 1_200_000_000, now, &mut state, &ctx).unwrap();
+        assert!(recovery.resolved);
+        assert_eq!(recovery.alert_id, incident.alert_id);
+        assert_eq!(state, BalanceThresholdState::Normal);
+    }
+
+    #[test]
+    fn balance_above_incident_hysteresis_and_recovery() {
+        let ctx = EvalContext {
+            label: "Treasury",
+            contract_id: "CTREASURY",
+            network: "testnet",
+            network_id: "testnet".to_string(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rule = AlertRule::BalanceAbove {
+            asset: "native".to_string(),
+            threshold_stroops: 5_000_000_000,
+            hysteresis_stroops: 500_000_000,
+            check_every_n_cycles: 1,
+        };
+        let mut state = BalanceThresholdState::default();
+        let now: DateTime<Utc> = "2024-06-01T00:00:00Z".parse().unwrap();
+
+        let incident =
+            check_balance_threshold(&rule, 0, 5_100_000_000, now, &mut state, &ctx).unwrap();
+        assert_eq!(incident.rule_type, "BalanceAbove");
+        assert!(!incident.resolved);
+
+        // Drops below threshold but still above threshold - hysteresis (4.5B): no recovery
+        assert!(check_balance_threshold(&rule, 0, 4_800_000_000, now, &mut state, &ctx).is_none());
+
+        // Drops to 4.5B: recovery fires
+        let recovery =
+            check_balance_threshold(&rule, 0, 4_500_000_000, now, &mut state, &ctx).unwrap();
+        assert!(recovery.resolved);
+        assert_eq!(recovery.alert_id, incident.alert_id);
+    }
+
+    // ── Issue #578: FailureRatio sliding window in ledger time ───────────────
+
+    #[test]
+    fn failure_ratio_respects_min_transactions_and_reports_observed_ratio() {
+        let ctx = EvalContext {
+            label: "Router",
+            contract_id: "CROUTER",
+            network: "testnet",
+            network_id: "testnet".to_string(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rule = AlertRule::FailureRatio {
+            percent: 50.0,
+            window_seconds: 300,
+            min_transactions: 4,
+        };
+        let mut tracker = FailureRatioTracker::new();
+        let base: DateTime<Utc> = "2024-06-01T12:00:00Z".parse().unwrap();
+
+        // Low volume boundary: 3 failures out of 3 (< min_transactions=4) must NOT fire
+        for i in 0..3 {
+            let mut tx = make_tx(false, &[], None);
+            tx.hash = format!("tx_low_{i}");
+            tx.timestamp = base + chrono::Duration::seconds(i * 10);
+            assert!(tracker.evaluate(&ctx, &[rule.clone()], &tx).is_empty());
+        }
+
+        // 4th transaction succeeds -> 3/4 = 75% >= 50% and total == 4 -> fires!
+        let mut tx4 = make_tx(true, &[], None);
+        tx4.hash = "tx_4".to_string();
+        tx4.timestamp = base + chrono::Duration::seconds(30);
+        let payloads = tracker.evaluate(&ctx, &[rule], &tx4);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].rule_type, "FailureRatio");
+        assert_eq!(payloads[0].observed_count, Some(3));
+        assert_eq!(payloads[0].failure_ratio_percent, Some(75.0));
+    }
+
+    // ── Issue #579: Soroban ResourceUsage rule ───────────────────────────────
+
+    #[test]
+    fn resource_usage_rule_matches_thresholds_and_includes_values_in_payload() {
+        let json = serde_json::json!({
+            "sorobanData": {
+                "resources": {
+                    "instructions": 50_000_000u64,
+                    "readBytes": 120_000u64,
+                    "writeBytes": 40_000u64,
+                    "memoryBytes": 8_000_000u64
+                }
+            }
+        });
+        let parsed = parse_soroban_resources_from_json(&json).unwrap();
+        assert_eq!(parsed.cpu_instructions, Some(50_000_000));
+        assert_eq!(parsed.read_bytes, Some(120_000));
+        assert_eq!(parsed.write_bytes, Some(40_000));
+        assert_eq!(parsed.memory_bytes, Some(8_000_000));
+
+        let tx = make_tx(true, &[], None).with_soroban_resources(Some(parsed.clone()));
+        let rule = AlertRule::ResourceUsage {
+            min_cpu_instructions: Some(40_000_000),
+            min_read_bytes: None,
+            min_write_bytes: None,
+            min_memory_bytes: None,
+        };
+        let ctx = EvalContext {
+            label: "Router",
+            contract_id: "CROUTER",
+            network: "testnet",
+            network_id: "testnet".to_string(),
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let payloads = evaluate(&ctx, &[rule], &tx, None);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].rule_type, "ResourceUsage");
+        assert_eq!(payloads[0].soroban_resources, Some(parsed));
+    // ── Issue #571: EventEmitted data matchers in label & cooldown ───────────
+
+    #[test]
+    fn event_emitted_two_rules_same_topic_have_distinct_labels_and_cooldowns() {
+        let rule_small = RuleConfig {
+            rule: AlertRule::EventEmitted {
+                topic: "transfer".into(),
+                topics: vec![],
+                data: vec![txwatch_config::DataMatcher {
+                    pointer: "/amount".into(),
+                    op: "gte".into(),
+                    value: "1000".into(),
+                }],
+            },
+            cooldown_seconds: Some(300),
+            cooldown_summary: false,
+            enabled: true,
+            webhook_url: None,
+            webhook_secret: None,
+            severity: None,
+        };
+        let rule_large = RuleConfig {
+            rule: AlertRule::EventEmitted {
+                topic: "transfer".into(),
+                topics: vec![],
+                data: vec![txwatch_config::DataMatcher {
+                    pointer: "/amount".into(),
+                    op: "gte".into(),
+                    value: "1000000".into(),
+                }],
+            },
+            cooldown_seconds: Some(300),
+            cooldown_summary: false,
+            enabled: true,
+            webhook_url: None,
+            webhook_secret: None,
+            severity: None,
+        };
+
+        let label_small = rule_label(&rule_small.rule);
+        let label_large = rule_label(&rule_large.rule);
+        assert_eq!(label_small, "EventEmitted(transfer; /amount>=1000)");
+        assert_eq!(label_large, "EventEmitted(transfer; /amount>=1000000)");
+        assert_ne!(label_small, label_large);
+
+        let rules = [rule_small, rule_large];
+        let mut tracker = CooldownTracker::new();
+        let t0: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
+        let t1 = t0 + chrono::TimeDelta::seconds(10);
+
+        let mut p1 = AlertPayload::default();
+        p1.contract_id = "C_TEST".into();
+        p1.rule_triggered = label_small.clone();
+        let mut p2 = AlertPayload::default();
+        p2.contract_id = "C_TEST".into();
+        p2.rule_triggered = label_large.clone();
+
+        // First rule fires at t0.
+        assert_eq!(tracker.apply(&rules, vec![p1.clone()], t0).len(), 1);
+        // Second rule on the same topic still fires at t1 (independent cooldown).
+        assert_eq!(tracker.apply(&rules, vec![p2], t1).len(), 1);
+        // First rule is still suppressed at t1.
+        assert!(tracker.apply(&rules, vec![p1], t1).is_empty());
+    }
+
+    // ── Issue #581: Grouped Rate rules ───────────────────────────────────────
+
+    #[test]
+    fn rate_grouped_by_source_account_with_interleaved_callers() {
+        let ctx = EvalContext {
+            label: "Vault",
+            contract_id: "C_VAULT",
+            network: "testnet",
+            network_id: "testnet",
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rule = entry(AlertRule::Rate {
+            rule: Box::new(entry(AlertRule::AnyTransaction)),
+            count: 2,
+            window_seconds: 60,
+            group_by: Some(RateGroupBy::SourceAccount),
+        });
+        let mut tracker = RateTracker::new();
+        let t0: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
+
+        let mut tx_a = make_tx(true, &[], None);
+        tx_a.source_account = Some("G_ALICE".into());
+        let mut tx_b = make_tx(true, &[], None);
+        tx_b.source_account = Some("G_BOB".into());
+
+        // Interleaved: A(1), B(1), A(2 -> breach for A), B(2 -> breach for B).
+        assert!(tracker.evaluate(&ctx, &[rule.clone()], &tx_a, t0).is_empty());
+        assert!(tracker
+            .evaluate(&ctx, &[rule.clone()], &tx_b, t0 + chrono::TimeDelta::seconds(1))
+            .is_empty());
+        let fired_a = tracker.evaluate(&ctx, &[rule.clone()], &tx_a, t0 + chrono::TimeDelta::seconds(2));
+        assert_eq!(fired_a.len(), 1);
+        assert_eq!(fired_a[0].rate_group.as_deref(), Some("G_ALICE"));
+        assert_eq!(fired_a[0].observed_count, Some(2));
+
+        let fired_b = tracker.evaluate(&ctx, &[rule], &tx_b, t0 + chrono::TimeDelta::seconds(3));
+        assert_eq!(fired_b.len(), 1);
+        assert_eq!(fired_b[0].rate_group.as_deref(), Some("G_BOB"));
+    }
+
+    #[test]
+    fn rate_grouped_evicts_oldest_group_when_bounded() {
+        let ctx = EvalContext {
+            label: "Vault",
+            contract_id: "C_VAULT",
+            network: "testnet",
+            network_id: "testnet",
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rule = entry(AlertRule::Rate {
+            rule: Box::new(entry(AlertRule::AnyTransaction)),
+            count: 2,
+            window_seconds: 60,
+            group_by: Some(RateGroupBy::SourceAccount),
+        });
+        let mut tracker = RateTracker::with_max_groups(2);
+        let t0: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
+
+        let mk = |src: &str| {
+            let mut tx = make_tx(true, &[], None);
+            tx.source_account = Some(src.into());
+            tx
+        };
+
+        // G_1 and G_2 fill the 2-group cap; G_3 evicts G_1.
+        assert!(tracker.evaluate(&ctx, &[rule.clone()], &mk("G_1"), t0).is_empty());
+        assert!(tracker.evaluate(&ctx, &[rule.clone()], &mk("G_2"), t0).is_empty());
+        assert!(tracker.evaluate(&ctx, &[rule.clone()], &mk("G_3"), t0).is_empty());
+        // G_1 was evicted, so a second call from G_1 starts at count 1 (no breach).
+        assert!(tracker.evaluate(&ctx, &[rule], &mk("G_1"), t0).is_empty());
+    }
+
+    // ── Issue #580: NewCaller rule ───────────────────────────────────────────
+
+    #[test]
+    fn new_caller_learning_period_function_filter_and_bounded_eviction() {
+        let ctx = EvalContext {
+            label: "Vault",
+            contract_id: "C_VAULT",
+            network: "testnet",
+            network_id: "testnet",
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rule = entry(AlertRule::NewCaller {
+            function_name: Some("withdraw".into()),
+            learning_period_seconds: 60,
+            max_known_callers: 2,
+        });
+        let mut tracker = NewCallerTracker::new();
+        let t0: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
+
+        let mk = |src: &str, fn_name: &str| {
+            let mut tx = make_tx(true, &[fn_name], None);
+            tx.source_account = Some(src.into());
+            tx
+        };
+
+        // During learning period: G_1 is recorded but does not alert.
+        assert!(tracker.evaluate(&ctx, &[rule.clone()], &mk("G_1", "withdraw"), t0).is_empty());
+        // Non-matching function is ignored.
+        assert!(tracker
+            .evaluate(&ctx, &[rule.clone()], &mk("G_2", "deposit"), t0 + chrono::TimeDelta::seconds(120))
+            .is_empty());
+        // After learning period: G_1 is already known (no alert).
+        assert!(tracker
+            .evaluate(&ctx, &[rule.clone()], &mk("G_1", "withdraw"), t0 + chrono::TimeDelta::seconds(120))
+            .is_empty());
+        // After learning period: G_2 is new -> alerts once.
+        let fired = tracker.evaluate(
+            &ctx,
+            &[rule.clone()],
+            &mk("G_2", "withdraw"),
+            t0 + chrono::TimeDelta::seconds(121),
+        );
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].rule_type, "NewCaller");
+        assert_eq!(fired[0].rule_triggered, "NewCaller(withdraw)");
+
+        // G_3 evicts G_1 (max_known_callers = 2).
+        assert_eq!(
+            tracker
+                .evaluate(&ctx, &[rule.clone()], &mk("G_3", "withdraw"), t0 + chrono::TimeDelta::seconds(122))
+                .len(),
+            1
+        );
+        assert_eq!(tracker.known_count("C_VAULT", "NewCaller(withdraw)"), 2);
+
+        // Serde round-trip preserves known callers.
+        let json = serde_json::to_string(&tracker).unwrap();
+        let restored: NewCallerTracker = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.known_count("C_VAULT", "NewCaller(withdraw)"), 2);
     }
 }

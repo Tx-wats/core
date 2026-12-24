@@ -58,7 +58,7 @@ fn test_attack_overflow_amount_handled_safely() {
         "an impossible amount must be discarded"
     );
 
-    let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None,
+    let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
         rule: AlertRule::LargeTransfer {
             threshold_xlm: 10_000,
             threshold_stroops: 100_000_000_000,
@@ -88,7 +88,7 @@ fn test_attack_case_spoofing_admin_function() {
     )
     .unwrap();
 
-    let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None,
+    let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
         rule: AlertRule::AdminFunctionCalled {
             function_names: vec!["set_admin".into(), "upgrade".into()],
         },
@@ -118,7 +118,7 @@ fn test_admin_function_called_label_preserves_configured_case() {
     )
     .unwrap();
 
-    let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None,
+    let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
         rule: AlertRule::AdminFunctionCalled {
             function_names: vec!["setAdmin".into()],
         },
@@ -159,7 +159,7 @@ fn test_source_account_muxed_matches_muxed_entry() {
     )
     .unwrap();
 
-    let muxed_rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None,
+    let muxed_rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
         rule: AlertRule::SourceAccount { mode: txwatch_config::SourceAccountMode::In, field: txwatch_config::SourceAccountField::Source, alert_unless: vec![], allow: vec![], deny: vec![],
             accounts: vec![muxed.into()],
         },
@@ -172,7 +172,7 @@ fn test_source_account_muxed_matches_muxed_entry() {
         "M… entry must match the muxed source account"
     );
 
-    let base_rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None,
+    let base_rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
         rule: AlertRule::SourceAccount { mode: txwatch_config::SourceAccountMode::In, field: txwatch_config::SourceAccountField::Source, alert_unless: vec![], allow: vec![], deny: vec![],
             accounts: vec![base.into()],
         },
@@ -185,7 +185,7 @@ fn test_source_account_muxed_matches_muxed_entry() {
         "G… entry must match the base source account"
     );
 
-    let other_rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None,
+    let other_rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
         rule: AlertRule::SourceAccount { mode: txwatch_config::SourceAccountMode::In, field: txwatch_config::SourceAccountField::Source, alert_unless: vec![], allow: vec![], deny: vec![],
             accounts: vec![
                 "MA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVAAAAAAAAAAAAAJLK"
@@ -214,7 +214,7 @@ fn test_attack_status_spoofing_transaction_failed() {
     )
     .unwrap();
 
-    let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None,
+    let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
         rule: AlertRule::TransactionFailed,
         cooldown_seconds: None,
         cooldown_summary: false,
@@ -249,7 +249,7 @@ fn test_attack_contract_upgraded_reports_wasm_hashes() {
         ),
     });
 
-    let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None,
+    let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
         rule: AlertRule::ContractUpgraded,
         cooldown_seconds: None,
         cooldown_summary: false,
@@ -295,7 +295,7 @@ fn test_attack_rule_level_webhook_secret_only_override() {
         rule: AlertRule::TransactionFailed,
         webhook_url: None,
         webhook_secret: Some(rule_secret.to_string()),
-        severity: None,
+        severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
         enabled: true,
     }];
     let ctx = EvalContext { network_id: "testnet".to_string(),      
@@ -324,7 +324,7 @@ fn test_attack_rule_level_webhook_secret_only_override() {
 // ── Issue #266: FunctionCalled argument matchers ─────────────────────────────
 
 fn function_called(args: Vec<ArgMatcher>) -> RuleConfig {
-    RuleConfig { cooldown_summary: false, enabled: true, webhook_url: None, webhook_secret: None, severity: None,
+    RuleConfig { cooldown_summary: false, enabled: true, webhook_url: None, webhook_secret: None, severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
         rule: AlertRule::FunctionCalled {
             function_name: "transfer".into(),
             match_mode: Default::default(),
@@ -442,17 +442,18 @@ fn test_function_called_arg_requires_decoded_invocation() {
 // ── Issue #267: Rate rules ───────────────────────────────────────────────────
 
 fn rate_rule(count: u64, window_seconds: u64) -> Vec<RuleConfig> {
-    vec![RuleConfig { cooldown_summary: false, enabled: true, webhook_url: None, webhook_secret: None, severity: None,
+    vec![RuleConfig { cooldown_summary: false, enabled: true, webhook_url: None, webhook_secret: None, severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
         rule: AlertRule::Rate {
             rule: Box::new(RuleEntry {
                 enabled: true,
                 webhook_url: None,
                 webhook_secret: None,
-                severity: None,
+                severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
                 rule: AlertRule::TransactionFailed,
             }),
             count,
             window_seconds,
+            group_by: None,
         },
         cooldown_seconds: None,
     }]
@@ -540,7 +541,7 @@ fn test_rate_rule_per_contract_isolation() {
 // ── Issue #268: Memo rules ───────────────────────────────────────────────────
 
 fn memo_rule(memo_type: Option<&str>, equals: Option<&str>, prefix: Option<&str>) -> Vec<RuleConfig> {
-    vec![RuleConfig { cooldown_summary: false, enabled: true, webhook_url: None, webhook_secret: None, severity: None,
+    vec![RuleConfig { cooldown_summary: false, enabled: true, webhook_url: None, webhook_secret: None, severity: None, tags: Default::default(), escalate_after: None, escalate_to: None, escalate_reset_seconds: None,
         rule: AlertRule::Memo {
             memo_type: memo_type.map(Into::into),
             equals: equals.map(Into::into),

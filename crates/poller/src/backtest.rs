@@ -16,7 +16,7 @@ use tracing::{info, warn};
 use txwatch_config::{AlertRule, WatchedContract};
 use txwatch_rules::{
     check_no_activity, evaluate, rule_label, AlertPayload, CooldownTracker, EnrichedTransaction,
-    EvalContext, NoActivityState, RateTracker, WarningSuppressor,
+    EvalContext, NewCallerTracker, NoActivityState, RateTracker, WarningSuppressor,
 };
 
 use super::{
@@ -91,6 +91,7 @@ pub async fn backtest(
     let mut counts = Counts::new(contract);
     let suppressor = WarningSuppressor::default();
     let mut rates = RateTracker::new();
+    let mut new_callers = NewCallerTracker::new();
     let mut cooldowns = CooldownTracker::new();
     let mut quiet = vec![NoActivityState::default(); contract.rules.len()];
     // The range starts "active" at its first ledger, so a quiet start counts.
@@ -193,6 +194,7 @@ pub async fn backtest(
 
             let mut matched = evaluate(&ctx, &contract.rules, &tx, Some(&suppressor));
             matched.extend(rates.evaluate(&ctx, &contract.rules, &tx, now));
+            matched.extend(new_callers.evaluate(&ctx, &contract.rules, &tx, now));
             for payload in &matched {
                 counts.get(&payload.rule_triggered).matches += 1;
             }

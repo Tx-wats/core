@@ -398,6 +398,7 @@ fn synthetic_payloads() -> Vec<AlertPayload> {
             function_names: vec![],
             function_args: vec![],
             observed_count: None,
+            rate_group: None,
             contributing_transactions: vec![],
             amount_xlm: None,
             amount_stroops: None,
@@ -425,6 +426,9 @@ fn synthetic_payloads() -> Vec<AlertPayload> {
             old_wasm_hash: None,
             new_wasm_hash: None,
             enrichment_incomplete: false,
+            ..AlertPayload::default()
+            failure_ratio_percent: None,
+            soroban_resources: None,
         })
         .collect()
 }
@@ -492,6 +496,18 @@ pub fn details(p: &AlertPayload) -> Vec<(&'static str, String)> {
     }
     if let Some(severity) = &p.severity {
         details.push(("Severity", severity.to_string()));
+    }
+    if p.escalated {
+        let label = match (p.escalated_from, p.escalation_count) {
+            (Some(from), Some(count)) => format!("from {} after {} firings", from, count),
+            (None, Some(count)) => format!("after {} firings", count),
+            (Some(from), None) => format!("from {}", from),
+            (None, None) => "yes".to_owned(),
+        };
+        details.push(("Escalated", label));
+    }
+    if let Some(tt) = &p.token_transfer {
+        details.push(("Token", tt.summary.clone()));
     }
     if p.suppressed_count > 0 {
         details.push((
@@ -1335,11 +1351,15 @@ mod tests {
             resolved: false,
             matched_events: vec![],
             suppressed_count: 0,
+            rate_group: None,
             contributing_transactions: vec![],
             test: false,
             old_wasm_hash: None,
             new_wasm_hash: None,
             enrichment_incomplete: false,
+            ..AlertPayload::default()
+            failure_ratio_percent: None,
+            soroban_resources: None,
         }
     }
 

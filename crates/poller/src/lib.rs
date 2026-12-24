@@ -22,8 +22,14 @@ use tracing::{debug, error, info, warn};
 use txwatch_config::{AppConfig, WatchedContract, WebhookDestination};
 use txwatch_notifier::{send_to_destination, send_webhook_batch, MAX_BATCH_SIZE};
 use txwatch_rules::{
+    check_no_activity, evaluate, ContractEvent, CooldownTracker, EnrichedTransaction,
+    EscalationTracker, EvalContext, HorizonTransaction, NoActivityState, RateTracker,
+    TokenMetadata, WarningSuppressor,
+    check_balance_threshold, check_no_activity, evaluate, BalanceThresholdState, ContractEvent,
+    CooldownTracker, EnrichedTransaction, EvalContext, FailureRatioTracker, HorizonTransaction,
+    NoActivityState, RateTracker, WarningSuppressor,
     check_no_activity, evaluate, ContractEvent, CooldownTracker, EnrichedTransaction, EvalContext,
-    HorizonTransaction, NoActivityState, RateTracker, WarningSuppressor,
+    HorizonTransaction, NewCallerTracker, NoActivityState, RateTracker, WarningSuppressor,
 };
 
 pub mod db_snapshot;
@@ -762,6 +768,7 @@ fn persist_cursor_advance(
             cursor_key: key.to_string(),
             cursor: latest.to_string(),
             cooldowns: cooldowns.clone(),
+            escalations: state.escalations.clone(),
             no_activity: no_activity_by_rule(rules, &state.no_activity_states),
         });
     }
@@ -1336,15 +1343,161 @@ impl TransactionSource for HorizonSource<'_> {
 
 // ── Per-contract poll ─────────────────────────────────────────────────────────
 
+/// In-memory cache of SEP-41 token metadata (`symbol` and `decimals`) keyed by
+/// token contract ID (issue #587).
+#[derive(Default, Clone)]
+pub struct TokenMetadataCache {
+    entries: Arc<Mutex<HashMap<String, Option<TokenMetadata>>>>,
+}
+
+impl TokenMetadataCache {
+    /// Returns cached metadata for `token_contract_id`, or fetches it from
+    /// Soroban RPC if not yet cached.
+    pub async fn get_or_fetch(
+        &self,
+        client: &Client,
+        rpc_url: &str,
+        token_contract_id: &str,
+    ) -> Option<TokenMetadata> {
+        if let Ok(guard) = self.entries.lock() {
+            if let Some(cached) = guard.get(token_contract_id) {
+                return cached.clone();
+            }
+        }
+        let fetched = fetch_sep41_metadata(client, rpc_url, token_contract_id).await;
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(token_contract_id.to_owned(), fetched.clone());
+        }
+        fetched
+    }
+
+    /// Inserts pre-resolved metadata into the cache (useful for tests or
+    /// static overrides).
+    pub fn insert(&self, token_contract_id: impl Into<String>, meta: TokenMetadata) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(token_contract_id.into(), Some(meta));
+        }
+    }
+}
+
+/// Fetches SEP-41 `symbol` and `decimals` for `token_contract_id` via Soroban
+/// RPC if available, returning `None` on any transport or parse error.
+async fn fetch_sep41_metadata(
+    client: &Client,
+    rpc_url: &str,
+    token_contract_id: &str,
+) -> Option<TokenMetadata> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getTokenMetadata",
+        "params": { "contractId": token_contract_id }
+    });
+    let resp: serde_json::Value = client
+        .post(rpc_url)
+        .json(&body)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let result = resp.get("result")?;
+    let symbol = result.get("symbol")?.as_str()?.to_owned();
+    let decimals = result
+        .get("decimals")?
+        .as_u64()
+        .and_then(|d| u32::try_from(d).ok())?;
+    Some(TokenMetadata { symbol, decimals })
+}
+
 #[derive(Default, Clone)]
 pub struct ContractPollState {
     pub last_seen: Option<chrono::DateTime<chrono::Utc>>,
     pub no_activity_states: Vec<NoActivityState>,
+    pub balance_states: Vec<BalanceThresholdState>,
+    pub balance_cycle: u64,
     pub suppressor: WarningSuppressor,
     pub rates: RateTracker,
+    pub escalations: EscalationTracker,
+    pub token_metadata_cache: TokenMetadataCache,
+    pub failure_ratios: FailureRatioTracker,
+    pub new_callers: NewCallerTracker,
     pub suppressed: u64,
     pub last_ledger: Option<u32>,
     pub backlogged: bool,
+}
+
+/// Fetch the current balance in stroops for `contract` and `asset` (`"native"`
+/// via Horizon `/accounts/{id}`, or a token contract via Soroban RPC).
+async fn fetch_balance_stroops(
+    client: &Client,
+    contract: &WatchedContract,
+    asset: &str,
+) -> Option<u64> {
+    if asset.eq_ignore_ascii_case("native") {
+        let base = contract
+            .horizon_base_url_override
+            .as_deref()
+            .unwrap_or_else(|| contract.network.horizon_base_url())
+            .trim_end_matches('/');
+        let url = format!("{}/accounts/{}", base, contract.contract_id);
+        let resp = client.get(&url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: serde_json::Value = resp.json().await.ok()?;
+        let balances = body.get("balances")?.as_array()?;
+        for entry in balances {
+            if entry.get("asset_type").and_then(|v| v.as_str()) == Some("native") {
+                let bal_str = entry.get("balance").and_then(|v| v.as_str())?;
+                return parse_xlm_to_stroops(bal_str);
+            }
+        }
+        return None;
+    }
+
+    // Token contract balance via Soroban RPC JSON-RPC (`getLedgerEntries`)
+    let rpc_url = contract.effective_soroban_rpc_url()?;
+    let rpc_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getLedgerEntries",
+        "params": {
+            "keys": [format!("{}:{}", asset, contract.contract_id)]
+        }
+    });
+    let resp = client.post(rpc_url).json(&rpc_body).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    body.pointer("/result/balance")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+}
+
+/// Parse a Horizon decimal XLM string (e.g. `"123.4500000"`) into stroops.
+fn parse_xlm_to_stroops(s: &str) -> Option<u64> {
+    let mut parts = s.trim().split('.');
+    let whole: u64 = parts.next()?.parse().ok()?;
+    let frac_str = parts.next().unwrap_or("");
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut frac_padded = String::with_capacity(7);
+    for ch in frac_str.chars().take(7) {
+        if !ch.is_ascii_digit() {
+            return None;
+        }
+        frac_padded.push(ch);
+    }
+    while frac_padded.len() < 7 {
+        frac_padded.push('0');
+    }
+    let frac: u64 = frac_padded.parse().ok()?;
+    whole.checked_mul(10_000_000)?.checked_add(frac)
 }
 
 const LEDGER_LAG_WARN_ENV: &str = "TXWATCH_LEDGER_LAG_WARN_THRESHOLD";
@@ -1597,6 +1750,16 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 &enriched,
                 chrono::Utc::now(),
             ));
+            payloads.extend(state.failure_ratios.evaluate(
+                &eval_ctx,
+                &contract.rules,
+                &enriched,
+            payloads.extend(state.new_callers.evaluate(
+                &eval_ctx,
+                &contract.rules,
+                &enriched,
+                chrono::Utc::now(),
+            ));
 
             if payloads.is_empty() {
                 debug!(contract = %contract.label, tx = %tx_hash,
@@ -1606,7 +1769,25 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 .iter()
                 .map(|p| (p.rule_triggered.clone(), p.rule_type.clone()))
                 .collect();
-            let payloads = cooldowns.apply(&contract.rules, payloads, chrono::Utc::now());
+            let now = chrono::Utc::now();
+            let mut payloads = state.escalations.apply(&contract.rules, payloads, now);
+            for payload in &mut payloads {
+                payload.merge_contract_tags(&contract.tags);
+                if let Some(ref mut tt) = payload.token_transfer {
+                    if tt.symbol.is_none() {
+                        if let Some(rpc_url) = contract.effective_soroban_rpc_url() {
+                            if let Some(meta) = state
+                                .token_metadata_cache
+                                .get_or_fetch(client, rpc_url, &tt.token_contract_id)
+                                .await
+                            {
+                                tt.apply_metadata(&meta);
+                            }
+                        }
+                    }
+                }
+            }
+            let payloads = cooldowns.apply(&contract.rules, payloads, now);
             for payload in &payloads {
                 if let Some(i) = matched
                     .iter()
@@ -1688,6 +1869,54 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 batch.push(payload);
             } else {
                 deliver_payload(client, contract, &payload, dry_run, &mut webhook_failures).await;
+            }
+        }
+    }
+
+    // ── BalanceBelow / BalanceAbove poll-cycle check (issue #575) ─────────────
+    state.balance_cycle = state.balance_cycle.wrapping_add(1);
+    if state.balance_states.len() < contract.rules.len() {
+        state
+            .balance_states
+            .resize_with(contract.rules.len(), Default::default);
+    }
+    for (idx, rule) in contract.rules.iter().enumerate() {
+        let (asset, check_every) = match &rule.rule {
+            txwatch_config::AlertRule::BalanceBelow {
+                asset,
+                check_every_n_cycles,
+                ..
+            }
+            | txwatch_config::AlertRule::BalanceAbove {
+                asset,
+                check_every_n_cycles,
+                ..
+            } => (asset.as_str(), (*check_every_n_cycles).max(1) as u64),
+            _ => continue,
+        };
+        if !rule.enabled {
+            state.balance_states[idx] = BalanceThresholdState::default();
+            continue;
+        }
+        if state.balance_cycle % check_every != 0 {
+            continue;
+        }
+        if let Some(balance_stroops) = fetch_balance_stroops(client, contract, asset).await {
+            if let Some(payload) = check_balance_threshold(
+                &rule.rule,
+                idx,
+                balance_stroops,
+                now,
+                &mut state.balance_states[idx],
+                &eval_ctx,
+            ) {
+                alert_count += 1;
+                if contract.batch_alerts {
+                    batch.push(payload);
+                } else {
+                    deliver_payload(client, contract, &payload, dry_run, &mut webhook_failures)
+                        .await;
+                }
             }
         }
     }
@@ -1814,7 +2043,7 @@ async fn deliver_payload(
     }
     let destinations: Vec<WebhookDestination> = destinations
         .into_iter()
-        .filter(|d| d.accepts(payload.severity.as_ref(), &payload.rule_type))
+        .filter(|d| d.accepts_with_tags(payload.severity.as_ref(), &payload.rule_type, &payload.tags))
         .collect();
 
     *webhook_failures += deliver_to_all(client, contract, &destinations, payload).await;
