@@ -72,6 +72,8 @@ fn golden_payload() -> AlertPayload {
         contributing_transactions: vec![],
         test: false,
         enrichment_incomplete: false,
+        failure_ratio_percent: None,
+        soroban_resources: None,
     }
 }
 
