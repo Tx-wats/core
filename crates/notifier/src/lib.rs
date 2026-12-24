@@ -1230,7 +1230,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn sample_payload() -> AlertPayload {
-        AlertPayload { function_args: Vec::new(), observed_count: None, amount_in_stroops: None, amount_out_stroops: None,
+        AlertPayload { function_args: Vec::new(), observed_count: None, rate_group: None, amount_in_stroops: None, amount_out_stroops: None,
             schema_version: 1,
             alert_id: "0123456789abcdef0123456789abcdef".into(),
             label: "Test Contract".into(),
@@ -1266,6 +1266,8 @@ mod tests {
             new_wasm_hash: None,
             enrichment_incomplete: false,
             ..AlertPayload::default()
+            failure_ratio_percent: None,
+            soroban_resources: None,
         }
     }
 

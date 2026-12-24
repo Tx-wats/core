@@ -61,6 +61,7 @@ fn rate_rules() -> Vec<RuleEntry> {
             }),
             count: 10,
             window_seconds: 300,
+            group_by: None,
         },
     }]
 }

@@ -398,6 +398,7 @@ fn synthetic_payloads() -> Vec<AlertPayload> {
             function_names: vec![],
             function_args: vec![],
             observed_count: None,
+            rate_group: None,
             contributing_transactions: vec![],
             amount_xlm: None,
             amount_stroops: None,
@@ -426,6 +427,8 @@ fn synthetic_payloads() -> Vec<AlertPayload> {
             new_wasm_hash: None,
             enrichment_incomplete: false,
             ..AlertPayload::default()
+            failure_ratio_percent: None,
+            soroban_resources: None,
         })
         .collect()
 }
@@ -1348,12 +1351,15 @@ mod tests {
             resolved: false,
             matched_events: vec![],
             suppressed_count: 0,
+            rate_group: None,
             contributing_transactions: vec![],
             test: false,
             old_wasm_hash: None,
             new_wasm_hash: None,
             enrichment_incomplete: false,
             ..AlertPayload::default()
+            failure_ratio_percent: None,
+            soroban_resources: None,
         }
     }
 

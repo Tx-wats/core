@@ -188,6 +188,22 @@ jobs:
           fi
           TXWATCH_CONFIG=/tmp/txwatch.toml target/debug/txwatch validate
 
+  # Issue #590: every shipped config file in config/ must pass `txwatch validate`.
+  config-validate:
+    name: Shipped configs validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build txwatch
+        run: cargo build -p txwatch
+      - name: Validate every file in config/
+        run: |
+          for cfg in config/*.toml; do
+            echo "Validating $cfg..."
+            TXWATCH_CONFIG="$cfg" target/debug/txwatch validate
+          done
+
   # ── Fuzz smoke test ─────────────────────────────────────────────────────────
   fuzz:
     name: Fuzz smoke test
