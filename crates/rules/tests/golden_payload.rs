@@ -68,6 +68,7 @@ fn golden_payload() -> AlertPayload {
         matched_events: vec![],
         suppressed_count: 0,
         observed_count: None,
+        rate_group: None,
         contributing_transactions: vec![],
         test: false,
         enrichment_incomplete: false,

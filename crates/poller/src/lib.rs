@@ -25,6 +25,8 @@ use txwatch_rules::{
     check_balance_threshold, check_no_activity, evaluate, BalanceThresholdState, ContractEvent,
     CooldownTracker, EnrichedTransaction, EvalContext, FailureRatioTracker, HorizonTransaction,
     NoActivityState, RateTracker, WarningSuppressor,
+    check_no_activity, evaluate, ContractEvent, CooldownTracker, EnrichedTransaction, EvalContext,
+    HorizonTransaction, NewCallerTracker, NoActivityState, RateTracker, WarningSuppressor,
 };
 
 pub mod db_snapshot;
@@ -1346,6 +1348,7 @@ pub struct ContractPollState {
     pub suppressor: WarningSuppressor,
     pub rates: RateTracker,
     pub failure_ratios: FailureRatioTracker,
+    pub new_callers: NewCallerTracker,
     pub suppressed: u64,
     pub last_ledger: Option<u32>,
     pub backlogged: bool,
@@ -1681,6 +1684,11 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 &eval_ctx,
                 &contract.rules,
                 &enriched,
+            payloads.extend(state.new_callers.evaluate(
+                &eval_ctx,
+                &contract.rules,
+                &enriched,
+                chrono::Utc::now(),
             ));
 
             if payloads.is_empty() {

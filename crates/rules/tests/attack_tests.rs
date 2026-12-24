@@ -396,6 +396,7 @@ fn rate_rule(count: u64, window_seconds: u64) -> Vec<RuleConfig> {
             }),
             count,
             window_seconds,
+            group_by: None,
         },
         cooldown_seconds: None,
     }]

@@ -457,6 +457,29 @@ pub const MAX_RATE_WINDOW_SECONDS: u64 = 7 * 24 * 3600;
 /// Upper bound for a `Rate` rule's `count`.
 pub const MAX_RATE_COUNT: u64 = 1_000_000;
 
+/// Default maximum number of known callers retained per contract for a
+/// `NewCaller` rule (issue #580).
+pub const DEFAULT_MAX_KNOWN_CALLERS: usize = 10_000;
+
+/// Hard upper bound for `NewCaller::max_known_callers` to keep memory usage
+/// predictable (~6 MB per contract at 100,000 G-addresses).
+pub const MAX_KNOWN_CALLERS_LIMIT: usize = 100_000;
+
+/// Hard upper bound for `NewCaller::learning_period_seconds` (30 days).
+pub const MAX_LEARNING_PERIOD_SECONDS: u64 = 30 * 24 * 3600;
+
+fn default_max_known_callers() -> usize {
+    DEFAULT_MAX_KNOWN_CALLERS
+}
+
+/// Optional grouping key for a `Rate` rule (issue #581).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RateGroupBy {
+    SourceAccount,
+    FunctionName,
+}
+
 /// Matches one invocation argument of a `FunctionCalled` rule (issue #266).
 ///
 /// `index` is the zero-based position in the invocation's parameter list;
@@ -582,6 +605,10 @@ pub enum AlertRule {
         rule: Box<RuleEntry>,
         count: u64,
         window_seconds: u64,
+        /// Optional grouping key (`"source_account"` or `"function_name"`),
+        /// counting matches per group independently (issue #581).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_by: Option<RateGroupBy>,
     },
     /// Fires when the transaction memo matches (issue #268). Exactly one of
     /// `equals` or `prefix` must be set; `memo_type` optionally constrains the
@@ -652,6 +679,23 @@ pub enum AlertRule {
         min_write_bytes: Option<u64>,
         #[serde(default)]
         min_memory_bytes: Option<u64>,
+    /// Fires when a source account calls the contract (or a specific function)
+    /// for the first time (issue #580).
+    #[serde(rename = "NewCaller", alias = "new_caller")]
+    NewCaller {
+        /// Optional Soroban function name filter. When set, only invocations
+        /// of this function are tracked and alerted on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        function_name: Option<String>,
+        /// Optional learning period in seconds during which callers are
+        /// recorded into the known set without firing alerts.
+        #[serde(default)]
+        learning_period_seconds: u64,
+        /// Maximum number of known callers retained per contract before
+        /// evicting the oldest entry (FIFO). Defaults to
+        /// [`DEFAULT_MAX_KNOWN_CALLERS`].
+        #[serde(default = "default_max_known_callers")]
+        max_known_callers: usize,
     },
 }
 
@@ -755,6 +799,8 @@ enum AlertRuleRepr {
         rule: Box<RuleEntry>,
         count: u64,
         window_seconds: u64,
+        #[serde(default)]
+        group_by: Option<RateGroupBy>,
     },
     Memo {
         #[serde(default)]
@@ -800,6 +846,14 @@ enum AlertRuleRepr {
         min_write_bytes: Option<u64>,
         #[serde(default)]
         min_memory_bytes: Option<u64>,
+    #[serde(rename = "NewCaller", alias = "new_caller")]
+    NewCaller {
+        #[serde(default)]
+        function_name: Option<String>,
+        #[serde(default)]
+        learning_period_seconds: u64,
+        #[serde(default = "default_max_known_callers")]
+        max_known_callers: usize,
     },
 }
 
@@ -902,10 +956,12 @@ impl<'de> Deserialize<'de> for AlertRule {
                 rule,
                 count,
                 window_seconds,
+                group_by,
             } => AlertRule::Rate {
                 rule,
                 count,
                 window_seconds,
+                group_by,
             },
             AlertRuleRepr::Memo {
                 memo_type,
@@ -957,6 +1013,14 @@ impl<'de> Deserialize<'de> for AlertRule {
                 min_read_bytes,
                 min_write_bytes,
                 min_memory_bytes,
+            AlertRuleRepr::NewCaller {
+                function_name,
+                learning_period_seconds,
+                max_known_callers,
+            } => AlertRule::NewCaller {
+                function_name,
+                learning_period_seconds,
+                max_known_callers,
             },
         })
     }
@@ -1265,6 +1329,7 @@ impl AlertRule {
                 rule,
                 count,
                 window_seconds,
+                ..
             } => {
                 if *count == 0 {
                     bail!(
@@ -1407,6 +1472,27 @@ impl AlertRule {
                         "contract '{}': ResourceUsage requires at least one threshold \
                          (min_cpu_instructions, min_read_bytes, min_write_bytes, or min_memory_bytes)",
                         contract_label
+            AlertRule::NewCaller {
+                function_name,
+                learning_period_seconds,
+                max_known_callers,
+            } => {
+                if let Some(fn_name) = function_name {
+                    validate_function_name(fn_name, "NewCaller", contract_label)?;
+                }
+                if *max_known_callers == 0 || *max_known_callers > MAX_KNOWN_CALLERS_LIMIT {
+                    bail!(
+                        "contract '{}': NewCaller max_known_callers must be between 1 and {}, got {}",
+                        contract_label,
+                        MAX_KNOWN_CALLERS_LIMIT,
+                        max_known_callers
+                    );
+                }
+                if *learning_period_seconds > MAX_LEARNING_PERIOD_SECONDS {
+                    bail!(
+                        "contract '{}': NewCaller learning_period_seconds must be <= {}",
+                        contract_label,
+                        MAX_LEARNING_PERIOD_SECONDS
                     );
                 }
             }
@@ -1541,18 +1627,37 @@ impl AlertRule {
                 format!("Not({})", rule.rule.label())
             }
             AlertRule::NoActivity { minutes } => format!("NoActivity({}min)", minutes),
-            AlertRule::EventEmitted { topic, topics, .. } => event_emitted_label(topic, topics),
+            AlertRule::EventEmitted {
+                topic,
+                topics,
+                data,
+            } => event_emitted_label_with_data(topic, topics, data),
             AlertRule::ContractUpgraded => "ContractUpgraded".into(),
             AlertRule::Rate {
                 rule,
                 count,
                 window_seconds,
-            } => format!(
-                "Rate({}x {} in {}s)",
-                count,
-                rule.rule.label(),
-                window_seconds
-            ),
+                group_by,
+            } => match group_by {
+                Some(RateGroupBy::SourceAccount) => format!(
+                    "Rate({}x {} in {}s by source_account)",
+                    count,
+                    rule.rule.label(),
+                    window_seconds
+                ),
+                Some(RateGroupBy::FunctionName) => format!(
+                    "Rate({}x {} in {}s by function_name)",
+                    count,
+                    rule.rule.label(),
+                    window_seconds
+                ),
+                None => format!(
+                    "Rate({}x {} in {}s)",
+                    count,
+                    rule.rule.label(),
+                    window_seconds
+                ),
+            },
             AlertRule::Memo {
                 memo_type,
                 equals,
@@ -1606,6 +1711,10 @@ impl AlertRule {
                 }
                 format!("ResourceUsage({})", parts.join(","))
             }
+            AlertRule::NewCaller { function_name, .. } => match function_name {
+                Some(f) => format!("NewCaller({})", f),
+                None => "NewCaller".into(),
+            },
         }
     }
 
@@ -1632,6 +1741,7 @@ impl AlertRule {
             AlertRule::BalanceAbove { .. } => "BalanceAbove",
             AlertRule::FailureRatio { .. } => "FailureRatio",
             AlertRule::ResourceUsage { .. } => "ResourceUsage",
+            AlertRule::NewCaller { .. } => "NewCaller",
         }
     }
 }
@@ -1683,10 +1793,39 @@ impl RuleEntry {
 /// Label for an `EventEmitted` rule, e.g. `EventEmitted(transfer)` or
 /// `EventEmitted(transfer, *, GABC…)`.
 pub fn event_emitted_label(topic: &str, topics: &[String]) -> String {
-    if topics.is_empty() {
-        format!("EventEmitted({})", topic)
+    event_emitted_label_with_data(topic, topics, &[])
+}
+
+/// Label for an `EventEmitted` rule including a compact representation of any
+/// data matchers (issue #571), e.g.
+/// `EventEmitted(transfer; /amount>=1000)` or
+/// `EventEmitted(transfer, *, GABC…; /amount>=1000)`.
+pub fn event_emitted_label_with_data(
+    topic: &str,
+    topics: &[String],
+    data: &[DataMatcher],
+) -> String {
+    let topics_part = if topics.is_empty() {
+        topic.to_owned()
     } else {
-        format!("EventEmitted({}, {})", topic, topics.join(", "))
+        format!("{}, {}", topic, topics.join(", "))
+    };
+    if data.is_empty() {
+        format!("EventEmitted({})", topics_part)
+    } else {
+        let matchers: Vec<String> = data
+            .iter()
+            .map(|m| {
+                let op = match m.op.as_str() {
+                    "eq" => "=",
+                    "gte" => ">=",
+                    "lte" => "<=",
+                    other => other,
+                };
+                format!("{}{}{}", m.pointer, op, m.value)
+            })
+            .collect();
+        format!("EventEmitted({}; {})", topics_part, matchers.join(", "))
     }
 }
 
