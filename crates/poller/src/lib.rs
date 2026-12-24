@@ -23,7 +23,7 @@ use txwatch_config::{AppConfig, WatchedContract, WebhookDestination};
 use txwatch_notifier::{send_to_destination, send_webhook_batch, MAX_BATCH_SIZE};
 use txwatch_rules::{
     check_no_activity, evaluate, ContractEvent, CooldownTracker, EnrichedTransaction, EvalContext,
-    HorizonTransaction, NoActivityState, RateTracker, WarningSuppressor,
+    HorizonTransaction, NewCallerTracker, NoActivityState, RateTracker, WarningSuppressor,
 };
 
 pub mod db_snapshot;
@@ -1342,6 +1342,7 @@ pub struct ContractPollState {
     pub no_activity_states: Vec<NoActivityState>,
     pub suppressor: WarningSuppressor,
     pub rates: RateTracker,
+    pub new_callers: NewCallerTracker,
     pub suppressed: u64,
     pub last_ledger: Option<u32>,
     pub backlogged: bool,
@@ -1598,6 +1599,12 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 Some(&state.suppressor),
             );
             payloads.extend(state.rates.evaluate(
+                &eval_ctx,
+                &contract.rules,
+                &enriched,
+                chrono::Utc::now(),
+            ));
+            payloads.extend(state.new_callers.evaluate(
                 &eval_ctx,
                 &contract.rules,
                 &enriched,

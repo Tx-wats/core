@@ -14,7 +14,9 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use txwatch_config::{AlertRule, FunctionMatchMode, RuleConfig, Severity, EVENT_TOPIC_WILDCARD};
+use txwatch_config::{
+    AlertRule, FunctionMatchMode, RateGroupBy, RuleConfig, Severity, EVENT_TOPIC_WILDCARD,
+};
 
 // ── Constants ──────────────────────────────────────────────────────────────────
 
@@ -28,6 +30,11 @@ pub const MAX_XLM_SUPPLY_STROOPS: u64 = 500_000_000_000_000_000;
 /// alert payload (issue #582). Keeps payloads and chat messages bounded when
 /// a breach spans many matches.
 pub const MAX_CONTRIBUTING_TRANSACTIONS: usize = 20;
+
+/// Maximum number of distinct group values tracked concurrently per grouped
+/// `Rate` rule (issue #581). When exceeded, the oldest tracked group is
+/// evicted so memory stays bounded.
+pub const MAX_RATE_GROUPS: usize = 1024;
 /// Known ScVal type names accepted as `type:` prefixes in `EventEmitted`
 /// topic patterns (issue #568). Matches the table in `docs/alert-rules.md`'s
 /// "Topic patterns" section.
@@ -744,6 +751,10 @@ pub struct AlertPayload {
     pub suppressed_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_count: Option<u64>,
+    /// Group value for a grouped `Rate` rule breach (issue #581), e.g. the
+    /// `source_account` or `function_name` that breached the threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_group: Option<String>,
     /// Hashes of the most recent matching transactions in the window for a
     /// `Rate` rule breach (issue #582), capped at
     /// [`MAX_CONTRIBUTING_TRANSACTIONS`] and in chronological order. Empty for
@@ -799,6 +810,7 @@ impl Default for AlertPayload {
             matched_events: Vec::new(),
             suppressed_count: 0,
             observed_count: None,
+            rate_group: None,
             contributing_transactions: Vec::new(),
             test: false,
             old_wasm_hash: None,
@@ -1270,7 +1282,7 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             .as_ref()
             .is_some_and(|u| u.contract_id == tx.watched_contract_id),
 
-        AlertRule::Rate { .. } => false,
+        AlertRule::Rate { .. } | AlertRule::NewCaller { .. } => false,
     })
 }
 
@@ -1441,11 +1453,15 @@ fn rule_label(rule: &AlertRule) -> String {
         }
         AlertRule::Not { rule: inner } => format!("Not({})", rule_label(&inner.rule)),
         AlertRule::NoActivity { minutes } => format!("NoActivity({}min)", minutes),
-        AlertRule::EventEmitted { topic, topics, .. } => {
-            txwatch_config::event_emitted_label(topic, topics)
-        }
+        AlertRule::EventEmitted {
+            topic,
+            topics,
+            data,
+        } => txwatch_config::event_emitted_label_with_data(topic, topics, data),
         AlertRule::ContractUpgraded => "ContractUpgraded".into(),
-        AlertRule::Rate { .. } | AlertRule::Memo { .. } => rule.label(),
+        AlertRule::Rate { .. } | AlertRule::Memo { .. } | AlertRule::NewCaller { .. } => {
+            rule.label()
+        }
     }
 }
 
@@ -1822,19 +1838,41 @@ struct RateBreach {
 /// transaction hashes. A breach emits one alert carrying `observed_count` and
 /// `contributing_transactions` and clears the window, so the next alert needs
 /// another `count` matches. The current time is passed in by the caller, so
-/// tests control the clock.
-#[derive(Debug, Clone, Default)]
-/// Evaluates `Rate` rules.
-#[derive(Debug, Default)]
+/// Evaluates `Rate` rules, keeping a bounded sliding window per `(contract, rule)`
+/// or per `(contract, rule, group)` when `group_by` is set (issue #581).
+#[derive(Debug, Clone)]
 pub struct RateTracker {
     hits: HashMap<(String, String), VecDeque<RateHit>>,
+    /// Insertion order of tracked group values per `(contract_id, rule_label)`
+    /// so the oldest group can be evicted when `max_groups` is reached.
+    group_order: HashMap<(String, String), VecDeque<String>>,
+    max_groups: usize,
+}
+
+impl Default for RateTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl RateTracker {
+    /// Creates a new `RateTracker` with the default per-rule group cap
+    /// ([`MAX_RATE_GROUPS`]).
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_groups(MAX_RATE_GROUPS)
     }
 
+    /// Creates a new `RateTracker` that retains at most `max_groups` distinct
+    /// group values per grouped `Rate` rule, evicting the oldest when full.
+    pub fn with_max_groups(max_groups: usize) -> Self {
+        Self {
+            hits: HashMap::new(),
+            group_order: HashMap::new(),
+            max_groups: max_groups.max(1),
+        }
+    }
+
+    /// Evaluates all enabled `Rate` rules in `rules` against `tx` at `now`.
     pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
         &mut self,
         ctx: &EvalContext<'_>,
@@ -1849,6 +1887,7 @@ impl RateTracker {
                 rule: inner,
                 count,
                 window_seconds,
+                group_by,
             } = rule
             else {
                 continue;
@@ -1870,39 +1909,39 @@ impl RateTracker {
                 }
             }
 
+            let group_value: Option<&str> = match group_by {
+                None => None,
+                Some(RateGroupBy::SourceAccount) => {
+                    let Some(src) = tx.source_account.as_deref().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    Some(src)
+                }
+                Some(RateGroupBy::FunctionName) => {
+                    let Some(fn_name) = tx
+                        .function_name
+                        .as_deref()
+                        .or_else(|| tx.function_names.first().map(String::as_str))
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    Some(fn_name)
+                }
+            };
+
             let label = rule.label();
-            let Some(breach) = self.record(
+            let Some(breach) = self.record_grouped(
                 ctx.contract_id,
                 &label,
+                group_value,
                 *count,
                 *window_seconds,
                 now,
                 &tx.hash,
             ) else {
-            let window = i64::try_from(*window_seconds)
-                .ok()
-                .and_then(chrono::TimeDelta::try_seconds)
-                .unwrap_or(chrono::TimeDelta::MAX);
-            let hits = self
-                .hits
-                .entry((ctx.contract_id.to_owned(), label.clone()))
-                .or_default();
-            hits.push_back(now);
-            while hits
-                .front()
-                .is_some_and(|t| now.signed_duration_since(*t) >= window)
-            {
-                hits.pop_front();
-            }
-            let cap = usize::try_from(*count).unwrap_or(usize::MAX).max(1);
-            while hits.len() > cap {
-                hits.pop_front();
-            }
-            let observed = hits.len() as u64;
-            if observed < *count {
                 continue;
-            }
-            hits.clear();
+            };
 
             let mut payloads = evaluate(ctx, std::slice::from_ref(&inner.rule), tx, None);
             if let Some(mut payload) = payloads.pop() {
@@ -1917,6 +1956,7 @@ impl RateTracker {
                 );
                 payload.rule_triggered = label;
                 payload.observed_count = Some(breach.observed);
+                payload.rate_group = group_value.map(str::to_owned);
                 payload.contributing_transactions = breach.transactions;
                 payload.severity = entry.severity().cloned();
                 payload.effective_webhook_url = entry.webhook_url().map(str::to_owned);
@@ -1938,29 +1978,53 @@ impl RateTracker {
         window_seconds: u64,
         now: DateTime<Utc>,
     ) -> bool {
-        self.record(contract_id, rule, u64::from(count), window_seconds, now, "")
+        self.record_grouped(contract_id, rule, None, u64::from(count), window_seconds, now, "")
             .is_some()
     }
 
-    /// [`check`](Self::check), returning the observed match count and the
-    /// contributing transaction hashes on a breach.
-    fn record(
+    /// Records one match for `(contract_id, rule)` (optionally scoped to `group`),
+    /// evicting the oldest group when `max_groups` is reached, and returning the
+    /// breach details if the threshold is met.
+    #[allow(clippy::too_many_arguments)]
+    fn record_grouped(
         &mut self,
         contract_id: &str,
         rule: &str,
+        group: Option<&str>,
         count: u64,
         window_seconds: u64,
         now: DateTime<Utc>,
         tx_hash: &str,
     ) -> Option<RateBreach> {
+        let hit_key = match group {
+            Some(g) => {
+                let composite = format!("{}\0{}", rule, g);
+                let full_key = (contract_id.to_owned(), composite.clone());
+                if !self.hits.contains_key(&full_key) {
+                    let order = self
+                        .group_order
+                        .entry((contract_id.to_owned(), rule.to_owned()))
+                        .or_default();
+                    while order.len() >= self.max_groups {
+                        if let Some(oldest) = order.pop_front() {
+                            self.hits.remove(&(
+                                contract_id.to_owned(),
+                                format!("{}\0{}", rule, oldest),
+                            ));
+                        }
+                    }
+                    order.push_back(g.to_owned());
+                }
+                full_key
+            }
+            None => (contract_id.to_owned(), rule.to_owned()),
+        };
+
         let window = i64::try_from(window_seconds)
             .ok()
             .and_then(chrono::TimeDelta::try_seconds)
             .unwrap_or(chrono::TimeDelta::MAX);
-        let hits = self
-            .hits
-            .entry((contract_id.to_owned(), rule.to_owned()))
-            .or_default();
+        let hits = self.hits.entry(hit_key).or_default();
         hits.push_back(RateHit {
             timestamp: now,
             tx_hash: tx_hash.to_owned(),
@@ -1998,7 +2062,150 @@ impl RateTracker {
     /// Drop every entry whose `(contract, rule)` key is not present in
     /// `keys` (issue #401).
     pub fn prune(&mut self, keys: &std::collections::HashSet<(String, String)>) {
-        self.hits.retain(|k, _| keys.contains(k));
+        self.hits.retain(|(c, r), _| {
+            let base = r.split('\0').next().unwrap_or(r.as_str());
+            keys.contains(&(c.clone(), base.to_owned()))
+        });
+        self.group_order.retain(|k, _| keys.contains(k));
+    }
+}
+
+// ── NewCaller tracker (issue #580) ────────────────────────────────────────────
+
+/// Persisted per-rule state for a [`AlertRule::NewCaller`] rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewCallerState {
+    /// Timestamp when this rule first observed a caller; used to enforce
+    /// `learning_period_seconds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    /// Known callers in insertion order (oldest at front for bounded FIFO eviction).
+    #[serde(default)]
+    pub callers: VecDeque<String>,
+}
+
+/// Evaluates [`AlertRule::NewCaller`] rules, keeping a bounded, persisted set
+/// of known callers per `(contract_id, rule_label)` (issue #580).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(
+    from = "Vec<((String, String), NewCallerState)>",
+    into = "Vec<((String, String), NewCallerState)>"
+)]
+pub struct NewCallerTracker {
+    state: HashMap<(String, String), NewCallerState>,
+}
+
+impl From<Vec<((String, String), NewCallerState)>> for NewCallerTracker {
+    fn from(entries: Vec<((String, String), NewCallerState)>) -> Self {
+        Self {
+            state: entries.into_iter().collect(),
+        }
+    }
+}
+
+impl From<NewCallerTracker> for Vec<((String, String), NewCallerState)> {
+    fn from(tracker: NewCallerTracker) -> Self {
+        tracker.state.into_iter().collect()
+    }
+}
+
+impl NewCallerTracker {
+    /// Creates an empty `NewCallerTracker`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Evaluates all enabled `NewCaller` rules in `rules` against `tx` at `now`.
+    pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
+        &mut self,
+        ctx: &EvalContext<'_>,
+        rules: &[R],
+        tx: &EnrichedTransaction,
+        now: DateTime<Utc>,
+    ) -> Vec<AlertPayload> {
+        let mut out = Vec::new();
+        for (rule_index, entry) in rules.iter().enumerate().filter(|(_, e)| e.enabled()) {
+            let rule: &AlertRule = entry.as_ref();
+            let AlertRule::NewCaller {
+                function_name,
+                learning_period_seconds,
+                max_known_callers,
+            } = rule
+            else {
+                continue;
+            };
+
+            if let Some(target_fn) = function_name {
+                let matched_fn = tx.function_name.as_deref() == Some(target_fn.as_str())
+                    || tx.function_names.iter().any(|f| f == target_fn);
+                if !matched_fn {
+                    continue;
+                }
+            }
+
+            let Some(caller) = tx.source_account.as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+
+            let label = rule.label();
+            let state = self
+                .state
+                .entry((ctx.contract_id.to_owned(), label.clone()))
+                .or_default();
+
+            let started_at = *state.started_at.get_or_insert(now);
+
+            if state.callers.iter().any(|c| c == caller) {
+                continue;
+            }
+
+            let cap = (*max_known_callers).max(1);
+            while state.callers.len() >= cap {
+                state.callers.pop_front();
+            }
+            state.callers.push_back(caller.to_owned());
+
+            let in_learning = *learning_period_seconds > 0
+                && now.signed_duration_since(started_at)
+                    < chrono::TimeDelta::seconds(
+                        i64::try_from(*learning_period_seconds).unwrap_or(i64::MAX),
+                    );
+            if in_learning {
+                continue;
+            }
+
+            let any_rule = AlertRule::AnyTransaction;
+            let mut payloads = evaluate(ctx, std::slice::from_ref(&any_rule), tx, None);
+            if let Some(mut payload) = payloads.pop() {
+                payload.rule_type = rule.rule_type().to_string();
+                payload.alert_id = alert_id(
+                    &ctx.network_id,
+                    ctx.contract_id,
+                    &tx.hash,
+                    rule.rule_type(),
+                    &label,
+                    rule_index,
+                );
+                payload.rule_triggered = label;
+                payload.severity = entry.severity().cloned();
+                payload.effective_webhook_url = entry.webhook_url().map(str::to_owned);
+                payload.effective_webhook_secret = entry.webhook_secret().map(str::to_owned);
+                out.push(payload);
+            }
+        }
+        out
+    }
+
+    /// Returns the number of known callers currently tracked for `(contract_id, rule_label)`.
+    pub fn known_count(&self, contract_id: &str, rule_label: &str) -> usize {
+        self.state
+            .get(&(contract_id.to_owned(), rule_label.to_owned()))
+            .map_or(0, |s| s.callers.len())
+    }
+
+    /// Drop every entry whose `(contract_id, rule_label)` key is not present in `keys`.
+    pub fn prune(&mut self, keys: &std::collections::HashSet<(String, String)>) {
+        self.state.retain(|k, _| keys.contains(k));
     }
 }
 
@@ -2736,6 +2943,7 @@ mod tests {
             matched_events: vec![],
             suppressed_count: 0,
             observed_count: None,
+            rate_group: None,
             contributing_transactions: Vec::new(),
             test: false,
             old_wasm_hash: None,
@@ -3474,6 +3682,7 @@ mod tests {
             rule: Box::new(entry(AlertRule::AnyTransaction)),
             count: 1,
             window_seconds: 60,
+            group_by: None,
         };
         let rules = [entry(AlertRule::TransactionFailed), entry(rate.clone())];
         let tx = make_tx(true, &[], None);
@@ -4892,5 +5101,206 @@ mod suppressor_tests {
         );
         assert_eq!(id.len(), 32);
         assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    // ── Issue #571: EventEmitted data matchers in label & cooldown ───────────
+
+    #[test]
+    fn event_emitted_two_rules_same_topic_have_distinct_labels_and_cooldowns() {
+        let rule_small = RuleConfig {
+            rule: AlertRule::EventEmitted {
+                topic: "transfer".into(),
+                topics: vec![],
+                data: vec![txwatch_config::DataMatcher {
+                    pointer: "/amount".into(),
+                    op: "gte".into(),
+                    value: "1000".into(),
+                }],
+            },
+            cooldown_seconds: Some(300),
+            cooldown_summary: false,
+            enabled: true,
+            webhook_url: None,
+            webhook_secret: None,
+            severity: None,
+        };
+        let rule_large = RuleConfig {
+            rule: AlertRule::EventEmitted {
+                topic: "transfer".into(),
+                topics: vec![],
+                data: vec![txwatch_config::DataMatcher {
+                    pointer: "/amount".into(),
+                    op: "gte".into(),
+                    value: "1000000".into(),
+                }],
+            },
+            cooldown_seconds: Some(300),
+            cooldown_summary: false,
+            enabled: true,
+            webhook_url: None,
+            webhook_secret: None,
+            severity: None,
+        };
+
+        let label_small = rule_label(&rule_small.rule);
+        let label_large = rule_label(&rule_large.rule);
+        assert_eq!(label_small, "EventEmitted(transfer; /amount>=1000)");
+        assert_eq!(label_large, "EventEmitted(transfer; /amount>=1000000)");
+        assert_ne!(label_small, label_large);
+
+        let rules = [rule_small, rule_large];
+        let mut tracker = CooldownTracker::new();
+        let t0: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
+        let t1 = t0 + chrono::TimeDelta::seconds(10);
+
+        let mut p1 = AlertPayload::default();
+        p1.contract_id = "C_TEST".into();
+        p1.rule_triggered = label_small.clone();
+        let mut p2 = AlertPayload::default();
+        p2.contract_id = "C_TEST".into();
+        p2.rule_triggered = label_large.clone();
+
+        // First rule fires at t0.
+        assert_eq!(tracker.apply(&rules, vec![p1.clone()], t0).len(), 1);
+        // Second rule on the same topic still fires at t1 (independent cooldown).
+        assert_eq!(tracker.apply(&rules, vec![p2], t1).len(), 1);
+        // First rule is still suppressed at t1.
+        assert!(tracker.apply(&rules, vec![p1], t1).is_empty());
+    }
+
+    // ── Issue #581: Grouped Rate rules ───────────────────────────────────────
+
+    #[test]
+    fn rate_grouped_by_source_account_with_interleaved_callers() {
+        let ctx = EvalContext {
+            label: "Vault",
+            contract_id: "C_VAULT",
+            network: "testnet",
+            network_id: "testnet",
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rule = entry(AlertRule::Rate {
+            rule: Box::new(entry(AlertRule::AnyTransaction)),
+            count: 2,
+            window_seconds: 60,
+            group_by: Some(RateGroupBy::SourceAccount),
+        });
+        let mut tracker = RateTracker::new();
+        let t0: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
+
+        let mut tx_a = make_tx(true, &[], None);
+        tx_a.source_account = Some("G_ALICE".into());
+        let mut tx_b = make_tx(true, &[], None);
+        tx_b.source_account = Some("G_BOB".into());
+
+        // Interleaved: A(1), B(1), A(2 -> breach for A), B(2 -> breach for B).
+        assert!(tracker.evaluate(&ctx, &[rule.clone()], &tx_a, t0).is_empty());
+        assert!(tracker
+            .evaluate(&ctx, &[rule.clone()], &tx_b, t0 + chrono::TimeDelta::seconds(1))
+            .is_empty());
+        let fired_a = tracker.evaluate(&ctx, &[rule.clone()], &tx_a, t0 + chrono::TimeDelta::seconds(2));
+        assert_eq!(fired_a.len(), 1);
+        assert_eq!(fired_a[0].rate_group.as_deref(), Some("G_ALICE"));
+        assert_eq!(fired_a[0].observed_count, Some(2));
+
+        let fired_b = tracker.evaluate(&ctx, &[rule], &tx_b, t0 + chrono::TimeDelta::seconds(3));
+        assert_eq!(fired_b.len(), 1);
+        assert_eq!(fired_b[0].rate_group.as_deref(), Some("G_BOB"));
+    }
+
+    #[test]
+    fn rate_grouped_evicts_oldest_group_when_bounded() {
+        let ctx = EvalContext {
+            label: "Vault",
+            contract_id: "C_VAULT",
+            network: "testnet",
+            network_id: "testnet",
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rule = entry(AlertRule::Rate {
+            rule: Box::new(entry(AlertRule::AnyTransaction)),
+            count: 2,
+            window_seconds: 60,
+            group_by: Some(RateGroupBy::SourceAccount),
+        });
+        let mut tracker = RateTracker::with_max_groups(2);
+        let t0: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
+
+        let mk = |src: &str| {
+            let mut tx = make_tx(true, &[], None);
+            tx.source_account = Some(src.into());
+            tx
+        };
+
+        // G_1 and G_2 fill the 2-group cap; G_3 evicts G_1.
+        assert!(tracker.evaluate(&ctx, &[rule.clone()], &mk("G_1"), t0).is_empty());
+        assert!(tracker.evaluate(&ctx, &[rule.clone()], &mk("G_2"), t0).is_empty());
+        assert!(tracker.evaluate(&ctx, &[rule.clone()], &mk("G_3"), t0).is_empty());
+        // G_1 was evicted, so a second call from G_1 starts at count 1 (no breach).
+        assert!(tracker.evaluate(&ctx, &[rule], &mk("G_1"), t0).is_empty());
+    }
+
+    // ── Issue #580: NewCaller rule ───────────────────────────────────────────
+
+    #[test]
+    fn new_caller_learning_period_function_filter_and_bounded_eviction() {
+        let ctx = EvalContext {
+            label: "Vault",
+            contract_id: "C_VAULT",
+            network: "testnet",
+            network_id: "testnet",
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: None,
+        };
+        let rule = entry(AlertRule::NewCaller {
+            function_name: Some("withdraw".into()),
+            learning_period_seconds: 60,
+            max_known_callers: 2,
+        });
+        let mut tracker = NewCallerTracker::new();
+        let t0: DateTime<Utc> = "2024-01-15T12:00:00Z".parse().unwrap();
+
+        let mk = |src: &str, fn_name: &str| {
+            let mut tx = make_tx(true, &[fn_name], None);
+            tx.source_account = Some(src.into());
+            tx
+        };
+
+        // During learning period: G_1 is recorded but does not alert.
+        assert!(tracker.evaluate(&ctx, &[rule.clone()], &mk("G_1", "withdraw"), t0).is_empty());
+        // Non-matching function is ignored.
+        assert!(tracker
+            .evaluate(&ctx, &[rule.clone()], &mk("G_2", "deposit"), t0 + chrono::TimeDelta::seconds(120))
+            .is_empty());
+        // After learning period: G_1 is already known (no alert).
+        assert!(tracker
+            .evaluate(&ctx, &[rule.clone()], &mk("G_1", "withdraw"), t0 + chrono::TimeDelta::seconds(120))
+            .is_empty());
+        // After learning period: G_2 is new -> alerts once.
+        let fired = tracker.evaluate(
+            &ctx,
+            &[rule.clone()],
+            &mk("G_2", "withdraw"),
+            t0 + chrono::TimeDelta::seconds(121),
+        );
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].rule_type, "NewCaller");
+        assert_eq!(fired[0].rule_triggered, "NewCaller(withdraw)");
+
+        // G_3 evicts G_1 (max_known_callers = 2).
+        assert_eq!(
+            tracker
+                .evaluate(&ctx, &[rule.clone()], &mk("G_3", "withdraw"), t0 + chrono::TimeDelta::seconds(122))
+                .len(),
+            1
+        );
+        assert_eq!(tracker.known_count("C_VAULT", "NewCaller(withdraw)"), 2);
+
+        // Serde round-trip preserves known callers.
+        let json = serde_json::to_string(&tracker).unwrap();
+        let restored: NewCallerTracker = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.known_count("C_VAULT", "NewCaller(withdraw)"), 2);
     }
 }

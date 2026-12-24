@@ -45,7 +45,6 @@ poll_interval_seconds = 10
 # name        = "local"
 # horizon_url = "http://localhost:8000"
 # passphrase  = "Standalone Network ; February 2017"
-=======
 
 # Optional: mTLS client certificate for webhook delivery. `client_cert` and
 # `client_key` must be set together; `ca_cert` overrides the system trust store.
@@ -61,9 +60,9 @@ label       = "My Escrow Contract"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
 contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
-# Reference a named destination defined in [destinations.<name>] above.
-destination = "ops-slack"
-# webhook_url = "https://hooks.example.com/my-webhook"
+webhook_url = "https://hooks.example.com/my-webhook"
+# Or reference a named destination defined in [destinations.<name>]:
+# destination = "ops-slack"
 # webhook_secret = "my-secret-token"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header
 # Prefer reading secrets from a file (Docker secrets, systemd credentials,
 # Vault agent). One trailing newline is trimmed; empty files are rejected and
@@ -81,13 +80,12 @@ destination = "ops-slack"
 # `webhook_template_file` (path) to render a custom request body. `content_type`
 # is only valid with `format = "template"` (defaults to application/json).
 # webhook_format         = "template"
-# webhook_template       = "{{ .rule_type }} on {{ .contract_id }}: {{ .summary }}"
+# webhook_template       = "{{ rule_type }} on {{ contract_id }}: {{ summary }}"
 # webhook_template_file  = "/etc/txwatch/alert.tmpl"
 # content_type           = "text/plain"
 # NOTE: the shorthand only covers a single destination. For mTLS client
 # certificates, multiple named destinations, or per-destination templates,
 # declare `[[contracts.webhooks]]` entries instead (see the example below).
-=======
 
   [[contracts.rules]]
   type          = "LargeTransfer"
@@ -117,7 +115,7 @@ destination = "ops-slack"
     [[contracts.rules.data]]
     pointer = "/amount"
     op      = "gte"
-    value   = 1000
+    value   = "1000"
 
   # Match an `admin_changed` event whose data is a specific address.
   [[contracts.rules]]
@@ -135,7 +133,6 @@ destination = "ops-slack"
     [[contracts.rules.rules]]
     type           = "AdminFunctionCalled"
     function_names = ["set_admin", "upgrade", "initialize"]
-    destination    = "chat-bridge"  # per-rule destination reference
     webhook_url    = "https://hooks.example.com/critical-webhook"  # per-rule override
     severity       = "critical"
 
@@ -150,8 +147,8 @@ label       = "Mainnet Vault"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
 contract_id = "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526"
 network     = "mainnet"
-destination = "ops-slack"
-# webhook_url = "https://hooks.example.com/vault-webhook"
+webhook_url = "https://hooks.example.com/vault-webhook"
+# destination = "ops-slack"
 
   [[contracts.rules]]
   type = "AnyTransaction"
@@ -181,14 +178,25 @@ destination = "ops-slack"
     type = "TransactionFailed"
 
   # Rate rule: alert when `withdraw` is called at least 50 times per hour
-  # (a typical exploit signal).
+  # by the same source account (a typical exploit signal).
   [[contracts.rules]]
   type           = "Rate"
   count          = 50
   window_seconds = 3600
+  group_by       = "source_account"
     [contracts.rules.rule]
     type          = "FunctionCalled"
     function_name = "withdraw"
+
+  # NewCaller rule: alert when a previously unseen source account calls
+  # `withdraw`. `learning_period_seconds` records callers without firing
+  # during warm-up. Memory is bounded by `max_known_callers` (default 10,000,
+  # max 100,000; ~6 MB per contract at 100k G-addresses) with FIFO eviction.
+  # [[contracts.rules]]
+  # type                    = "NewCaller"
+  # function_name           = "withdraw"
+  # learning_period_seconds = 3600
+  # max_known_callers       = 10000
 
   # Memo rule: alert on a specific memo ID or a memo text prefix. `memo_type`
   # is optional; when omitted, any memo type is matched.
@@ -228,18 +236,16 @@ destination = "ops-slack"
 # when you need those options.
 #
 #   [[contracts.webhooks]]
-#   name         = "chat-bridge"
 #   url          = "https://hooks.example.com/chat-bridge"
 #   format       = "template"
 #   content_type = "text/plain"
-#   template     = "{{ .rule_type }} on {{ .contract_id }}: {{ .summary }}"
+#   template     = "{{ rule_type }} on {{ contract_id }}: {{ summary }}"
 #
 #   [[contracts.webhooks]]
-#   name         = "form-endpoint"
 #   url          = "https://forms.example.com/alerts"
 #   format       = "template"
 #   content_type = "application/x-www-form-urlencoded"
-#   template     = "contract={{ .contract_id }}&rule={{ .rule_type }}&severity={{ .severity }}"
+#   template     = "contract={{ contract_id }}&rule={{ rule_type }}&severity={{ severity }}"
 
 # Optional: top-level named destinations. Define a destination once and
 # reference it from contracts or rules with `destination = "<name>"` instead of
@@ -257,8 +263,7 @@ destination = "ops-slack"
 # url          = "https://hooks.example.com/chat-bridge"
 # format       = "template"
 # content_type = "text/plain"
-# template     = "{{ .rule_type }} on {{ .contract_id }}: {{ .summary }}"
-=======
+# template     = "{{ rule_type }} on {{ contract_id }}: {{ summary }}"
 
 [[contracts]]
 label       = "Mainnet Bridge Gateway"

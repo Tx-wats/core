@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use txwatch_config::AppConfig;
-use txwatch_rules::{CooldownTracker, NoActivityState};
+use txwatch_rules::{CooldownTracker, NewCallerTracker, NoActivityState};
 
 /// Persisted state document containing cursors, cooldowns, and NoActivity states.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
@@ -17,6 +17,9 @@ pub struct StateDocument {
     /// NoActivity states keyed by contract name, then by stable rule identity.
     #[serde(default)]
     pub no_activity: HashMap<String, HashMap<String, NoActivityState>>,
+    /// Persisted known callers for `NewCaller` rules, keyed by contract name (issue #580).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub known_callers: HashMap<String, NewCallerTracker>,
     /// Unix seconds of each contract's last successful poll, keyed by cursor
     /// key. Written at most once per [`POLL_HEARTBEAT_SECS`] per contract and
     /// read by `txwatch status` (#638).
@@ -46,6 +49,7 @@ impl StateDocument {
             cursors,
             cooldowns,
             no_activity,
+            known_callers: HashMap::new(),
             polled_at: HashMap::new(),
         }
     }
