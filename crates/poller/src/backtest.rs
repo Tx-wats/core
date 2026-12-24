@@ -147,6 +147,7 @@ pub async fn backtest(
                 .reduce(|a, b| a.saturating_add(b));
             let mut tx = match EnrichedTransaction::from_horizon(
                 record.tx,
+                &contract.contract_id,
                 details.function_names,
                 amount,
                 None,
@@ -157,29 +158,23 @@ pub async fn backtest(
                     skipped += 1;
                     continue;
                 }
-            };
-            tx.contract_transfers = details
-                .contract_transfers
-                .into_iter()
-                .map(|t| txwatch_rules::ContractTransfer {
-                    from: if t.direction == "out" {
-                        contract.contract_id.clone()
-                    } else {
-                        String::new()
-                    },
-                    to: if t.direction == "in" {
-                        contract.contract_id.clone()
-                    } else {
-                        String::new()
-                    },
-                    amount_stroops: t.stroops,
-                })
-                .collect();
-            tx.wasm_upgrade = details.wasm_upgrade.map(|u| txwatch_rules::WasmUpgrade {
+            }
+            .with_contract_transfers(
+                details
+                    .contract_transfers
+                    .into_iter()
+                    .map(|t| txwatch_rules::ContractTransfer {
+                        from: (t.direction == "out").then(|| contract.contract_id.clone()),
+                        to: (t.direction == "in").then(|| contract.contract_id.clone()),
+                        amount_stroops: t.stroops,
+                    })
+                    .collect(),
+            )
+            .with_wasm_upgrade(details.wasm_upgrade.map(|u| txwatch_rules::WasmUpgrade {
                 contract_id: contract.contract_id.clone(),
                 old_wasm_hash: u.old_wasm_hash,
                 new_wasm_hash: u.new_wasm_hash,
-            });
+            }));
             if contract.needs_events() {
                 let events =
                     transaction_events(client, contract, &tx_hash, ledger, &mut events_by_ledger)
