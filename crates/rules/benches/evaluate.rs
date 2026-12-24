@@ -28,6 +28,7 @@ fn tx() -> EnrichedTransaction {
             memo_type: None,
             operation_count: Some(1),
         },
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
         vec!["transfer".into()],
         Some(1_000_000),
         Some(100),

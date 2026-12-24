@@ -45,9 +45,14 @@ fn test_attack_overflow_amount_handled_safely() {
     // An amount above the total XLM supply is not representable, so
     // `from_horizon` discards it rather than letting it drive an alert.
     let raw = dummy_tx("overflow_tx", true, None);
-    let enriched =
-        EnrichedTransaction::from_horizon(raw, vec!["transfer".into()], Some(u64::MAX), None)
-            .unwrap();
+    let enriched = EnrichedTransaction::from_horizon(
+        raw,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        vec!["transfer".into()],
+        Some(u64::MAX),
+        None,
+    )
+    .unwrap();
     assert_eq!(
         enriched.amount_stroops, None,
         "an impossible amount must be discarded"
@@ -74,8 +79,14 @@ fn test_attack_overflow_amount_handled_safely() {
 fn test_attack_case_spoofing_admin_function() {
     // Attack trying to bypass AdminFunctionCalled rule using mixed-case invocation
     let raw = dummy_tx("admin_tx", true, None);
-    let enriched =
-        EnrichedTransaction::from_horizon(raw, vec!["Set_Admin".into()], None, None).unwrap();
+    let enriched = EnrichedTransaction::from_horizon(
+        raw,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        vec!["Set_Admin".into()],
+        None,
+        None,
+    )
+    .unwrap();
 
     let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None,
         rule: AlertRule::AdminFunctionCalled {
@@ -98,8 +109,14 @@ fn test_admin_function_called_label_preserves_configured_case() {
     // Issue #396: the alert label must show the configured function name with
     // its original casing, even though matching is case-insensitive.
     let raw = dummy_tx("admin_label_tx", true, None);
-    let enriched =
-        EnrichedTransaction::from_horizon(raw, vec!["setAdmin".into()], None, None).unwrap();
+    let enriched = EnrichedTransaction::from_horizon(
+        raw,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        vec!["setAdmin".into()],
+        None,
+        None,
+    )
+    .unwrap();
 
     let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None,
         rule: AlertRule::AdminFunctionCalled {
@@ -133,7 +150,14 @@ fn test_source_account_muxed_matches_muxed_entry() {
     raw.source_account = Some(base.into());
     raw.source_account_muxed = Some(muxed.into());
     raw.source_account_muxed_id = Some("1234".into());
-    let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
+    let enriched = EnrichedTransaction::from_horizon(
+        raw,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        vec![],
+        None,
+        None,
+    )
+    .unwrap();
 
     let muxed_rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None,
         rule: AlertRule::SourceAccount { mode: txwatch_config::SourceAccountMode::In, field: txwatch_config::SourceAccountField::Source, alert_unless: vec![], allow: vec![], deny: vec![],
@@ -181,7 +205,14 @@ fn test_source_account_muxed_matches_muxed_entry() {
 fn test_attack_status_spoofing_transaction_failed() {
     // Ensure successful transaction cannot trick TransactionFailed rule into firing
     let raw = dummy_tx("success_tx", true, None);
-    let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
+    let enriched = EnrichedTransaction::from_horizon(
+        raw,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        vec![],
+        None,
+        None,
+    )
+    .unwrap();
 
     let rules = vec![RuleConfig { enabled: true, webhook_url: None, webhook_secret: None, severity: None,
         rule: AlertRule::TransactionFailed,
@@ -200,8 +231,14 @@ fn test_attack_status_spoofing_transaction_failed() {
 fn test_attack_contract_upgraded_reports_wasm_hashes() {
     // An executable change must fire ContractUpgraded with old/new hashes.
     let raw = dummy_tx("upgrade_tx", true, None);
-    let mut enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
-    enriched.watched_contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+    let mut enriched = EnrichedTransaction::from_horizon(
+        raw,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        vec![],
+        None,
+        None,
+    )
+    .unwrap();
     enriched.wasm_upgrade = Some(txwatch_rules::WasmUpgrade {
         contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
         old_wasm_hash: Some(
@@ -244,7 +281,14 @@ fn test_attack_rule_level_webhook_secret_only_override() {
     // its secret applied to the relevant destination(s) rather than being
     // silently discarded by the `(None, _)` match arm.
     let raw = dummy_tx("secret_only_tx", false, None);
-    let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
+    let enriched = EnrichedTransaction::from_horizon(
+        raw,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        vec![],
+        None,
+        None,
+    )
+    .unwrap();
 
     let rule_secret = "rule-level-signing-key";
     let rules = vec![RuleEntry {
@@ -292,7 +336,13 @@ fn function_called(args: Vec<ArgMatcher>) -> RuleConfig {
 
 fn enriched_with_args(hash: &str, function: &str, args: Vec<serde_json::Value>) -> EnrichedTransaction {
     let raw = dummy_tx(hash, true, None);
-    EnrichedTransaction::from_horizon(raw, vec![function.into()], None, None)
+    EnrichedTransaction::from_horizon(
+        raw,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        vec![function.into()],
+        None,
+        None,
+    )
         .unwrap()
         .with_invocations(vec![FunctionInvocation::from_parameters(
             function.into(),
@@ -375,7 +425,14 @@ fn test_function_called_arg_requires_decoded_invocation() {
         eq: "admin".into(),
     }])];
     let raw = dummy_tx("no_params", true, None);
-    let tx = EnrichedTransaction::from_horizon(raw, vec!["transfer".into()], None, None).unwrap();
+    let tx = EnrichedTransaction::from_horizon(
+        raw,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        vec!["transfer".into()],
+        None,
+        None,
+    )
+    .unwrap();
     assert!(evaluate(&ctx, &rules, &tx, None).is_empty());
 
     let missing_index = enriched_with_args("short_args", "transfer", vec![]);
@@ -402,7 +459,14 @@ fn rate_rule(count: u64, window_seconds: u64) -> Vec<RuleConfig> {
 }
 
 fn failed(hash: &str) -> EnrichedTransaction {
-    EnrichedTransaction::from_horizon(dummy_tx(hash, false, None), vec![], None, None).unwrap()
+    EnrichedTransaction::from_horizon(
+        dummy_tx(hash, false, None),
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        vec![],
+        None,
+        None,
+    )
+    .unwrap()
 }
 
 fn t0() -> DateTime<Utc> {
@@ -430,8 +494,14 @@ fn test_rate_rule_threshold_and_window_expiry() {
     assert_eq!(payloads[0].rule_type, "Rate");
 
     // A successful transaction does not count toward the rate.
-    let ok = EnrichedTransaction::from_horizon(dummy_tx("ok1", true, None), vec![], None, None)
-        .unwrap();
+    let ok = EnrichedTransaction::from_horizon(
+        dummy_tx("ok1", true, None),
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        vec![],
+        None,
+        None,
+    )
+    .unwrap();
     assert!(rates
         .evaluate(&ctx, &rules, &ok, now + Duration::seconds(10))
         .is_empty());
@@ -483,9 +553,14 @@ fn memo_rule(memo_type: Option<&str>, equals: Option<&str>, prefix: Option<&str>
 #[test]
 fn test_memo_rule_exact_and_prefix() {
     let ctx = test_ctx();
-    let mut matching =
-        EnrichedTransaction::from_horizon(dummy_tx("memo_exact", true, None), vec![], None, None)
-            .unwrap();
+    let mut matching = EnrichedTransaction::from_horizon(
+        dummy_tx("memo_exact", true, None),
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        vec![],
+        None,
+        None,
+    )
+    .unwrap();
     matching.memo = Some("EXCHANGE-123".into());
     matching.memo_type = Some("text".into());
 

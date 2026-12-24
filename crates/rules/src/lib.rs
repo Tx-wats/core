@@ -547,10 +547,13 @@ pub struct EnrichedTransaction {
 }
 
 /// A native (XLM) balance movement between two addresses in a transaction.
+///
+/// An unknown counterparty is represented as `None` rather than an empty
+/// string so it can never accidentally match an empty `watched_contract_id`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractTransfer {
-    pub from: String,
-    pub to: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
     pub amount_stroops: u64,
 }
 
@@ -563,9 +566,11 @@ pub struct WasmUpgrade {
 }
 
 impl EnrichedTransaction {
-    /// Build from a raw Horizon record plus optional Soroban operation details.
+    /// Build from a raw Horizon record plus the watched contract ID and
+    /// optional Soroban operation details.
     pub fn from_horizon(
         tx: HorizonTransaction,
+        watched_contract_id: impl Into<String>,
         function_names: Vec<String>,
         amount_stroops: Option<u64>,
         fee_charged_stroops: Option<u64>,
@@ -602,7 +607,7 @@ impl EnrichedTransaction {
             memo: tx.memo,
             memo_type: tx.memo_type,
             operation_count: tx.operation_count,
-            watched_contract_id: String::new(),
+            watched_contract_id: watched_contract_id.into(),
             events: Vec::new(),
             contract_transfers: Vec::new(),
             wasm_upgrade: None,
@@ -629,13 +634,18 @@ impl EnrichedTransaction {
     /// filtered by `direction` (`"in"`, `"out"` or `"any"`). Returns `None`
     /// when no matching transfer exists (issue #264).
     pub fn contract_amount_stroops(&self, contract_id: &str, direction: &str) -> Option<u64> {
+        if contract_id.is_empty() {
+            return None;
+        }
         let mut total: u64 = 0;
         let mut matched = false;
         for t in &self.contract_transfers {
             let counts = match direction {
-                "in" => t.to == contract_id,
-                "out" => t.from == contract_id,
-                _ => t.from == contract_id || t.to == contract_id,
+                "in" => t.to.as_deref() == Some(contract_id),
+                "out" => t.from.as_deref() == Some(contract_id),
+                _ => {
+                    t.from.as_deref() == Some(contract_id) || t.to.as_deref() == Some(contract_id)
+                }
             };
             if counts {
                 matched = true;
@@ -647,10 +657,13 @@ impl EnrichedTransaction {
 
     /// Total stroops moved **into** `contract_id` (issue #565).
     pub fn contract_inflow_stroops(&self, contract_id: &str) -> Option<u64> {
+        if contract_id.is_empty() {
+            return None;
+        }
         let mut total: u64 = 0;
         let mut matched = false;
         for t in &self.contract_transfers {
-            if t.to == contract_id {
+            if t.to.as_deref() == Some(contract_id) {
                 matched = true;
                 total = total.saturating_add(t.amount_stroops);
             }
@@ -660,10 +673,13 @@ impl EnrichedTransaction {
 
     /// Total stroops moved **out of** `contract_id` (issue #565).
     pub fn contract_outflow_stroops(&self, contract_id: &str) -> Option<u64> {
+        if contract_id.is_empty() {
+            return None;
+        }
         let mut total: u64 = 0;
         let mut matched = false;
         for t in &self.contract_transfers {
-            if t.from == contract_id {
+            if t.from.as_deref() == Some(contract_id) {
                 matched = true;
                 total = total.saturating_add(t.amount_stroops);
             }
@@ -1265,10 +1281,13 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
             .iter()
             .any(|e| e.matches(topic, topics, data.as_slice())),
 
-        AlertRule::ContractUpgraded => tx
-            .wasm_upgrade
-            .as_ref()
-            .is_some_and(|u| u.contract_id == tx.watched_contract_id),
+        AlertRule::ContractUpgraded => {
+            !tx.watched_contract_id.is_empty()
+                && tx
+                    .wasm_upgrade
+                    .as_ref()
+                    .is_some_and(|u| u.contract_id == tx.watched_contract_id)
+        }
 
         AlertRule::Rate { .. } => false,
     })
@@ -1283,7 +1302,9 @@ fn upgrade_hashes(
         AlertRule::ContractUpgraded => tx
             .wasm_upgrade
             .as_ref()
-            .filter(|u| u.contract_id == tx.watched_contract_id)
+            .filter(|u| {
+                !tx.watched_contract_id.is_empty() && u.contract_id == tx.watched_contract_id
+            })
             .map(|u| (u.old_wasm_hash.clone(), u.new_wasm_hash.clone())),
         AlertRule::All { rules } | AlertRule::Any { rules } => {
             for entry in rules {
@@ -2255,8 +2276,8 @@ mod tests {
             watched_contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
             events: vec![],
             contract_transfers: vec![ContractTransfer {
-                from: "GSENDER".into(),
-                to: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                from: Some("GSENDER".into()),
+                to: Some("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()),
                 amount_stroops: 100_000_000_000_000,
             }],
             wasm_upgrade: None,
@@ -2575,7 +2596,14 @@ mod tests {
             ledger: None,
             ..Default::default()
         };
-        let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
+        let enriched = EnrichedTransaction::from_horizon(
+            raw,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(enriched.timestamp.year(), 2024);
     }
 
@@ -2594,7 +2622,13 @@ mod tests {
             ledger: None,
             ..Default::default()
         };
-        let result = EnrichedTransaction::from_horizon(raw, vec![], None, None);
+        let result = EnrichedTransaction::from_horizon(
+            raw,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+            vec![],
+            None,
+            None,
+        );
         assert!(result.is_err());
     }
 
@@ -2606,13 +2640,13 @@ mod tests {
         tx.watched_contract_id = "CWATCHED".into();
         tx.contract_transfers = vec![
             ContractTransfer {
-                from: "GUSER".into(),
-                to: "CWATCHED".into(),
+                from: Some("GUSER".into()),
+                to: Some("CWATCHED".into()),
                 amount_stroops: 10_000_000_000,
             },
             ContractTransfer {
-                from: "CWATCHED".into(),
-                to: "GOTHER".into(),
+                from: Some("CWATCHED".into()),
+                to: Some("GOTHER".into()),
                 amount_stroops: 9_000_000_000,
             },
         ];
@@ -2671,13 +2705,13 @@ mod tests {
         tx.watched_contract_id = "CWATCHED".into();
         tx.contract_transfers = vec![
             ContractTransfer {
-                from: "GUSER".into(),
-                to: "CWATCHED".into(),
+                from: Some("GUSER".into()),
+                to: Some("CWATCHED".into()),
                 amount_stroops: 10_000_000_000,
             },
             ContractTransfer {
-                from: "CWATCHED".into(),
-                to: "GOTHER".into(),
+                from: Some("CWATCHED".into()),
+                to: Some("GOTHER".into()),
                 amount_stroops: 9_000_000_000,
             },
         ];
@@ -3578,6 +3612,39 @@ mod tests {
     }
 
     #[test]
+    fn from_horizon_sets_watched_contract_id_and_none_counterparty_never_matches_empty() {
+        let raw = HorizonTransaction {
+            hash: "h_empty".into(),
+            created_at: "2024-06-01T00:00:00Z".into(),
+            successful: true,
+            paging_token: "1".into(),
+            ..Default::default()
+        };
+        let tx = EnrichedTransaction::from_horizon(raw.clone(), "CWATCHED", vec![], None, None)
+            .unwrap()
+            .with_contract_transfers(vec![ContractTransfer {
+                from: None,
+                to: Some("CWATCHED".into()),
+                amount_stroops: 50_000_000_000,
+            }]);
+        assert_eq!(tx.watched_contract_id, "CWATCHED");
+        assert_eq!(tx.contract_amount_stroops("CWATCHED", "in"), Some(50_000_000_000));
+        assert_eq!(tx.contract_amount_stroops("CWATCHED", "out"), None);
+
+        // Even if watched_contract_id were empty, a `None` counterparty must never match it.
+        let empty_tx = EnrichedTransaction::from_horizon(raw, "", vec![], None, None)
+            .unwrap()
+            .with_contract_transfers(vec![ContractTransfer {
+                from: None,
+                to: Some("CWATCHED".into()),
+                amount_stroops: 50_000_000_000,
+            }]);
+        assert_eq!(empty_tx.contract_amount_stroops("", "out"), None);
+        assert_eq!(empty_tx.contract_amount_stroops("", "in"), None);
+        assert_eq!(empty_tx.contract_amount_stroops("", "any"), None);
+    }
+
+    #[test]
     fn from_horizon_defaults_enrichment_incomplete_to_false() {
         let raw = HorizonTransaction {
             hash: "h1".into(),
@@ -3586,7 +3653,14 @@ mod tests {
             paging_token: "1".into(),
             ..Default::default()
         };
-        let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
+        let enriched = EnrichedTransaction::from_horizon(
+            raw,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
         assert!(!enriched.enrichment_incomplete);
     }
 
@@ -3670,8 +3744,8 @@ mod prop_tests {
             // contract (#264), as the poller records them.
             contract_transfers: amount_stroops
                 .map(|amount_stroops| ContractTransfer {
-                    from: "GSENDER".into(),
-                    to: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    from: Some("GSENDER".into()),
+                    to: Some("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into()),
                     amount_stroops,
                 })
                 .into_iter()
@@ -4159,8 +4233,8 @@ mod suppressor_tests {
             watched_contract_id: "CAAA".into(),
             events: vec![],
             contract_transfers: vec![ContractTransfer {
-                from: "CAAA".into(),
-                to: "GBUYER".into(),
+                from: Some("CAAA".into()),
+                to: Some("GBUYER".into()),
                 amount_stroops: 500_000_000_000,
             }],
             wasm_upgrade: None,
@@ -4287,6 +4361,7 @@ mod suppressor_tests {
     fn from_horizon_discards_amount_above_total_supply() {
         let enriched = EnrichedTransaction::from_horizon(
             raw_tx(None),
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             vec![],
             Some(MAX_XLM_SUPPLY_STROOPS + 1),
             None,
@@ -4299,6 +4374,7 @@ mod suppressor_tests {
     fn from_horizon_keeps_amount_at_total_supply() {
         let enriched = EnrichedTransaction::from_horizon(
             raw_tx(None),
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             vec![],
             Some(MAX_XLM_SUPPLY_STROOPS),
             None,
@@ -4310,8 +4386,14 @@ mod suppressor_tests {
     #[test]
     fn from_horizon_discards_fee_above_total_supply() {
         let fee = (MAX_XLM_SUPPLY_STROOPS + 1).to_string();
-        let enriched =
-            EnrichedTransaction::from_horizon(raw_tx(Some(&fee)), vec![], None, None).unwrap();
+        let enriched = EnrichedTransaction::from_horizon(
+            raw_tx(Some(&fee)),
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+            vec![],
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(enriched.fee_charged_stroops, None);
     }
 
@@ -4323,8 +4405,8 @@ mod suppressor_tests {
     fn inbound_transfer(amount: Option<u64>) -> Vec<ContractTransfer> {
         amount
             .map(|amount_stroops| ContractTransfer {
-                from: "GSENDER".into(),
-                to: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
+                from: Some("GSENDER".into()),
+                to: Some("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into()),
                 amount_stroops,
             })
             .into_iter()
@@ -4535,13 +4617,13 @@ mod suppressor_tests {
         tx.watched_contract_id = "CWATCHED".into();
         tx.contract_transfers = vec![
             ContractTransfer {
-                from: "GUSER".into(),
-                to: "CWATCHED".into(),
+                from: Some("GUSER".into()),
+                to: Some("CWATCHED".into()),
                 amount_stroops: 10_000_000_000,
             },
             ContractTransfer {
-                from: "CWATCHED".into(),
-                to: "GOTHER".into(),
+                from: Some("CWATCHED".into()),
+                to: Some("GOTHER".into()),
                 amount_stroops: 9_000_000_000,
             },
         ];
@@ -4580,13 +4662,13 @@ mod suppressor_tests {
         tx.watched_contract_id = "CWATCHED".into();
         tx.contract_transfers = vec![
             ContractTransfer {
-                from: "GUNRELATED".into(),
-                to: "GOTHER".into(),
+                from: Some("GUNRELATED".into()),
+                to: Some("GOTHER".into()),
                 amount_stroops: 1_000_000_000_000,
             },
             ContractTransfer {
-                from: "GUSER".into(),
-                to: "CWATCHED".into(),
+                from: Some("GUSER".into()),
+                to: Some("CWATCHED".into()),
                 amount_stroops: 50_000_000,
             },
         ];

@@ -270,7 +270,9 @@ async fn any_transaction_fires_webhook() {
             .await
             .unwrap();
 
-        let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
+        let enriched =
+            EnrichedTransaction::from_horizon(raw, &contract.contract_id, vec![], None, None)
+                .unwrap();
         let ctx = EvalContext {
             label: &contract.label,
             contract_id: &contract.contract_id,
@@ -350,6 +352,7 @@ async fn transaction_failed_rule_fires_only_on_failure() {
                 ledger: None,
                 ..Default::default()
             },
+            &contract.contract_id,
             vec![],
             None,
             None,
@@ -369,6 +372,7 @@ async fn transaction_failed_rule_fires_only_on_failure() {
                 ledger: None,
                 ..Default::default()
             },
+            &contract.contract_id,
             vec![],
             None,
             None,
@@ -433,6 +437,7 @@ async fn large_transfer_fires_above_threshold() {
             ledger: None,
             ..Default::default()
         },
+        &contract.contract_id,
         vec![],
         Some(100_000_000_000),
         None,
@@ -501,6 +506,7 @@ async fn function_called_rule_fires_on_exact_match() {
                 ledger: None,
                 ..Default::default()
             },
+            &contract.contract_id,
             vec!["deposit".into()],
             None,
             None,
@@ -520,6 +526,7 @@ async fn function_called_rule_fires_on_exact_match() {
                 ledger: None,
                 ..Default::default()
             },
+            &contract.contract_id,
             vec!["withdraw".into()],
             None,
             None,
@@ -601,6 +608,7 @@ async fn function_called_rule_matches_on_argument() {
                 ledger: None,
                 ..Default::default()
             },
+            &contract.contract_id,
             vec!["transfer".into()],
             None,
             None,
@@ -733,6 +741,7 @@ async fn high_fee_rule_fires_on_fee_charged() {
             ledger: None,
             ..Default::default()
         },
+        &contract.contract_id,
         vec![],
         None,
         Some(50_000),
@@ -1909,6 +1918,7 @@ async fn large_transfer_only_counts_transfers_involving_the_contract() {
             ledger: None,
             ..Default::default()
         },
+        &contract.contract_id,
         vec![],
         None,
         None,
@@ -1987,6 +1997,7 @@ async fn large_transfer_respects_direction_option() {
             ledger: None,
             ..Default::default()
         },
+        &contract.contract_id,
         vec![],
         None,
         None,
@@ -2059,6 +2070,7 @@ async fn contract_upgraded_rule_fires_with_wasm_hashes() {
             ledger: None,
             ..Default::default()
         },
+        &contract.contract_id,
         vec!["migrate".into()],
         None,
         None,

@@ -1536,8 +1536,9 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
             if ledger.is_some() {
                 state.last_ledger = ledger;
             }
-            let mut enriched = match EnrichedTransaction::from_horizon(
+            let enriched = match EnrichedTransaction::from_horizon(
                 record.tx,
+                &contract.contract_id,
                 details.function_names,
                 amount_stroops,
                 None,
@@ -1549,30 +1550,23 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                     skipped += 1;
                     continue;
                 }
-            };
-            enriched.contract_transfers = details
-                .contract_transfers
-                .into_iter()
-                .map(|t| txwatch_rules::ContractTransfer {
-                    from: if t.direction == "out" {
-                        contract.contract_id.clone()
-                    } else {
-                        String::new()
-                    },
-                    to: if t.direction == "in" {
-                        contract.contract_id.clone()
-                    } else {
-                        String::new()
-                    },
-                    amount_stroops: t.stroops,
-                })
-                .collect();
-            enriched.wasm_upgrade = details.wasm_upgrade.map(|u| txwatch_rules::WasmUpgrade {
+            }
+            .with_contract_transfers(
+                details
+                    .contract_transfers
+                    .into_iter()
+                    .map(|t| txwatch_rules::ContractTransfer {
+                        from: (t.direction == "out").then(|| contract.contract_id.clone()),
+                        to: (t.direction == "in").then(|| contract.contract_id.clone()),
+                        amount_stroops: t.stroops,
+                    })
+                    .collect(),
+            )
+            .with_wasm_upgrade(details.wasm_upgrade.map(|u| txwatch_rules::WasmUpgrade {
                 contract_id: contract.contract_id.clone(),
                 old_wasm_hash: u.old_wasm_hash,
                 new_wasm_hash: u.new_wasm_hash,
-            });
-            enriched.watched_contract_id = contract.contract_id.clone();
+            }));
 
             state.last_seen = Some(
                 state
@@ -1941,31 +1935,29 @@ pub async fn replay_transaction(
         .map(|t| t.stroops)
         .reduce(|a, b| a.saturating_add(b));
     let ledger = tx.ledger;
-    let mut enriched =
-        EnrichedTransaction::from_horizon(tx, details.function_names, amount_stroops, None)?;
-    enriched.contract_transfers = details
-        .contract_transfers
-        .into_iter()
-        .map(|t| txwatch_rules::ContractTransfer {
-            from: if t.direction == "out" {
-                contract.contract_id.clone()
-            } else {
-                String::new()
-            },
-            to: if t.direction == "in" {
-                contract.contract_id.clone()
-            } else {
-                String::new()
-            },
-            amount_stroops: t.stroops,
-        })
-        .collect();
-    enriched.wasm_upgrade = details.wasm_upgrade.map(|u| txwatch_rules::WasmUpgrade {
+    let mut enriched = EnrichedTransaction::from_horizon(
+        tx,
+        &contract.contract_id,
+        details.function_names,
+        amount_stroops,
+        None,
+    )?
+    .with_contract_transfers(
+        details
+            .contract_transfers
+            .into_iter()
+            .map(|t| txwatch_rules::ContractTransfer {
+                from: (t.direction == "out").then(|| contract.contract_id.clone()),
+                to: (t.direction == "in").then(|| contract.contract_id.clone()),
+                amount_stroops: t.stroops,
+            })
+            .collect(),
+    )
+    .with_wasm_upgrade(details.wasm_upgrade.map(|u| txwatch_rules::WasmUpgrade {
         contract_id: contract.contract_id.clone(),
         old_wasm_hash: u.old_wasm_hash,
         new_wasm_hash: u.new_wasm_hash,
-    });
-    enriched.watched_contract_id = contract.contract_id.clone();
+    }));
     if contract.needs_events() {
         let events =
             transaction_events(client, contract, tx_hash, ledger, &mut HashMap::new()).await;
