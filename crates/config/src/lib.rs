@@ -497,11 +497,95 @@ const MEMO_TYPES: &[&str] = &["none", "text", "id", "hash", "return"];
 
 /// Unknown keys in a rule table are rejected (e.g. `threshold_xml` on a
 /// `HighFee` rule, or `function_name` on an `AnyTransaction` rule).
+/// Soroban contract storage durability tier for [`AlertRule::StorageChanged`] (issue #576).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageDurability {
+    #[default]
+    Persistent,
+    Temporary,
+    Instance,
+}
+
+impl std::fmt::Display for StorageDurability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StorageDurability::Persistent => f.write_str("persistent"),
+            StorageDurability::Temporary => f.write_str("temporary"),
+            StorageDurability::Instance => f.write_str("instance"),
+        }
+    }
+}
+
+fn default_ttl_check_every_n_cycles() -> u32 {
+    12
+}
+
+/// Validates a contract storage key specification for `StorageChanged` (issue #576).
+///
+/// Supported formats:
+/// - `symbol:<name>` or bare `<name>`: Soroban `ScVal::Symbol` (1..=32 ASCII `[A-Za-z0-9_]`)
+/// - `string:<text>`: Soroban `ScVal::String` (non-empty)
+/// - `xdr:<base64>`: raw base64-encoded `ScVal` XDR (non-empty valid base64)
+pub fn validate_storage_key(key: &str, contract_label: &str) -> Result<()> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        bail!(
+            "contract '{}': StorageChanged key must not be empty",
+            contract_label
+        );
+    }
+    if let Some(b64) = trimmed.strip_prefix("xdr:") {
+        if b64.is_empty()
+            || b64.len() % 4 != 0
+            || !b64
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+        {
+            bail!(
+                "contract '{}': StorageChanged xdr key '{}' is not valid base64",
+                contract_label,
+                key
+            );
+        }
+        return Ok(());
+    }
+    if let Some(s) = trimmed.strip_prefix("string:") {
+        if s.is_empty() {
+            bail!(
+                "contract '{}': StorageChanged string key must not be empty",
+                contract_label
+            );
+        }
+        return Ok(());
+    }
+    let sym = trimmed.strip_prefix("symbol:").unwrap_or(trimmed);
+    if sym.is_empty()
+        || sym.len() > 32
+        || !sym.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        bail!(
+            "contract '{}': StorageChanged symbol key '{}' must be 1..=32 ASCII [A-Za-z0-9_] characters (or use 'string:' / 'xdr:' prefix)",
+            contract_label,
+            key
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, JsonSchema)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum AlertRule {
     AnyTransaction,
-    TransactionFailed,
+    TransactionFailed {
+        /// Optional allowlist of transaction or operation result codes to match
+        /// (e.g. `["invoke_host_function_trapped", "tx_soroban_invalid"]`; issue #577).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        codes: Vec<String>,
+        /// Optional denylist of result codes to ignore (e.g. `["tx_bad_seq", "tx_insufficient_fee"]`; issue #577).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exclude_codes: Vec<String>,
+    },
     #[serde(rename = "LargeTransfer", alias = "large_transfer")]
     LargeTransfer {
         threshold_xlm: u64,
@@ -679,6 +763,7 @@ pub enum AlertRule {
         min_write_bytes: Option<u64>,
         #[serde(default)]
         min_memory_bytes: Option<u64>,
+    },
     /// Fires when a source account calls the contract (or a specific function)
     /// for the first time (issue #580).
     #[serde(rename = "NewCaller", alias = "new_caller")]
@@ -696,6 +781,28 @@ pub enum AlertRule {
         /// [`DEFAULT_MAX_KNOWN_CALLERS`].
         #[serde(default = "default_max_known_callers")]
         max_known_callers: usize,
+    },
+    /// Fires when a watched Soroban contract storage entry changes value
+    /// between polls (issue #576).
+    #[serde(rename = "StorageChanged", alias = "storage_changed")]
+    StorageChanged {
+        /// Storage key specification: `symbol:<name>` (or bare `<name>`),
+        /// `string:<value>`, or `xdr:<base64-scval>`.
+        key: String,
+        /// Storage durability tier (`persistent`, `temporary`, or `instance`).
+        #[serde(default)]
+        durability: StorageDurability,
+    },
+    /// Fires when a Soroban contract's TTL (`liveUntilLedgerSeq`) is within
+    /// `within_ledgers` of the latest ledger (issue #574).
+    #[serde(rename = "TtlExpiring", alias = "ttl_expiring")]
+    TtlExpiring {
+        /// Warn when `liveUntilLedgerSeq - latestLedger <= within_ledgers`.
+        within_ledgers: u32,
+        /// How often (in poll cycles) to query `getLedgerEntries` for TTL
+        /// checks (defaults to 12 cycles for a slow schedule).
+        #[serde(default = "default_ttl_check_every_n_cycles")]
+        check_every_n_cycles: u32,
     },
 }
 
@@ -734,7 +841,12 @@ enum AlertRuleRepr {
     #[serde(rename = "AnyTransaction", alias = "any_transaction")]
     AnyTransaction {},
     #[serde(rename = "TransactionFailed", alias = "transaction_failed")]
-    TransactionFailed {},
+    TransactionFailed {
+        #[serde(default)]
+        codes: Vec<String>,
+        #[serde(default)]
+        exclude_codes: Vec<String>,
+    },
     #[serde(rename = "LargeTransfer", alias = "large_transfer")]
     LargeTransfer {
         #[serde(default)]
@@ -855,13 +967,31 @@ enum AlertRuleRepr {
         #[serde(default = "default_max_known_callers")]
         max_known_callers: usize,
     },
+    #[serde(rename = "StorageChanged", alias = "storage_changed")]
+    StorageChanged {
+        key: String,
+        #[serde(default)]
+        durability: StorageDurability,
+    },
+    #[serde(rename = "TtlExpiring", alias = "ttl_expiring")]
+    TtlExpiring {
+        within_ledgers: u32,
+        #[serde(default = "default_ttl_check_every_n_cycles")]
+        check_every_n_cycles: u32,
+    },
 }
 
 impl<'de> Deserialize<'de> for AlertRule {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(match AlertRuleRepr::deserialize(deserializer)? {
             AlertRuleRepr::AnyTransaction {} => AlertRule::AnyTransaction,
-            AlertRuleRepr::TransactionFailed {} => AlertRule::TransactionFailed,
+            AlertRuleRepr::TransactionFailed {
+                codes,
+                exclude_codes,
+            } => AlertRule::TransactionFailed {
+                codes,
+                exclude_codes,
+            },
             AlertRuleRepr::LargeTransfer {
                 threshold_xlm,
                 threshold_stroops,
@@ -1039,7 +1169,12 @@ impl<'de> Deserialize<'de> for AlertRule {
 #[serde(tag = "type")]
 enum AlertRuleSer<'a> {
     AnyTransaction,
-    TransactionFailed,
+    TransactionFailed {
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        codes: &'a [String],
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        exclude_codes: &'a [String],
+    },
     LargeTransfer {
         #[serde(skip_serializing_if = "Option::is_none")]
         threshold_xlm: Option<u64>,
@@ -1096,13 +1231,27 @@ enum AlertRuleSer<'a> {
         equals: &'a Option<String>,
         prefix: &'a Option<String>,
     },
+    StorageChanged {
+        key: &'a str,
+        durability: StorageDurability,
+    },
+    TtlExpiring {
+        within_ledgers: u32,
+        check_every_n_cycles: u32,
+    },
 }
 
 impl Serialize for AlertRule {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let repr = match self {
             AlertRule::AnyTransaction => AlertRuleSer::AnyTransaction,
-            AlertRule::TransactionFailed => AlertRuleSer::TransactionFailed,
+            AlertRule::TransactionFailed {
+                codes,
+                exclude_codes,
+            } => AlertRuleSer::TransactionFailed {
+                codes,
+                exclude_codes,
+            },
             AlertRule::LargeTransfer {
                 threshold_xlm,
                 direction,
@@ -1189,6 +1338,26 @@ impl Serialize for AlertRule {
                 equals,
                 prefix,
             },
+            AlertRule::StorageChanged { key, durability } => AlertRuleSer::StorageChanged {
+                key,
+                durability: *durability,
+            },
+            AlertRule::TtlExpiring {
+                within_ledgers,
+                check_every_n_cycles,
+            } => AlertRuleSer::TtlExpiring {
+                within_ledgers: *within_ledgers,
+                check_every_n_cycles: *check_every_n_cycles,
+            },
+            AlertRule::BalanceBelow { .. }
+            | AlertRule::BalanceAbove { .. }
+            | AlertRule::FailureRatio { .. }
+            | AlertRule::ResourceUsage { .. }
+            | AlertRule::NewCaller { .. } => {
+                return Err(serde::ser::Error::custom(
+                    "serialization not implemented for this rule variant",
+                ));
+            }
         };
         repr.serialize(serializer)
     }
@@ -1336,7 +1505,32 @@ impl AlertRule {
                     *name = name.to_lowercase();
                 }
             }
-            AlertRule::AnyTransaction | AlertRule::TransactionFailed => {}
+            AlertRule::AnyTransaction => {}
+            AlertRule::TransactionFailed {
+                codes,
+                exclude_codes,
+            } => {
+                for code in codes.iter_mut() {
+                    let trimmed = code.trim().to_ascii_lowercase();
+                    if trimmed.is_empty() {
+                        bail!(
+                            "contract '{}': TransactionFailed codes must not contain blank entries",
+                            contract_label
+                        );
+                    }
+                    *code = trimmed;
+                }
+                for code in exclude_codes.iter_mut() {
+                    let trimmed = code.trim().to_ascii_lowercase();
+                    if trimmed.is_empty() {
+                        bail!(
+                            "contract '{}': TransactionFailed exclude_codes must not contain blank entries",
+                            contract_label
+                        );
+                    }
+                    *code = trimmed;
+                }
+            }
             AlertRule::HighFee {
                 threshold_stroops,
                 threshold_xlm,
@@ -1642,6 +1836,9 @@ impl AlertRule {
                         "contract '{}': ResourceUsage requires at least one threshold \
                          (min_cpu_instructions, min_read_bytes, min_write_bytes, or min_memory_bytes)",
                         contract_label
+                    );
+                }
+            }
             AlertRule::NewCaller {
                 function_name,
                 learning_period_seconds,
@@ -1666,12 +1863,30 @@ impl AlertRule {
                     );
                 }
             }
+            AlertRule::StorageChanged { key, .. } => {
+                validate_storage_key(key, contract_label)?;
+            }
+            AlertRule::TtlExpiring {
+                within_ledgers,
+                check_every_n_cycles,
+            } => {
+                if *within_ledgers == 0 {
+                    bail!(
+                        "contract '{}': TtlExpiring within_ledgers must be > 0",
+                        contract_label
+                    );
+                }
+                if *check_every_n_cycles == 0 {
+                    bail!(
+                        "contract '{}': TtlExpiring check_every_n_cycles must be > 0",
+                        contract_label
+                    );
+                }
+            }
         }
         Ok(())
     }
 
-    /// Human-readable rule label, e.g. `"LargeTransfer(>=10000XLM)"`.
-    /// Used in CLI `validate` output and in the `rule_triggered` webhook field.
     /// True for rules that need the transaction's contract events (fetched from Soroban RPC).
     pub fn needs_events(&self) -> bool {
         match self {
@@ -1684,10 +1899,41 @@ impl AlertRule {
         }
     }
 
+    /// True for rules that require a Soroban RPC endpoint (`EventEmitted`,
+    /// `StorageChanged`, `TtlExpiring`).
+    pub fn needs_soroban_rpc(&self) -> bool {
+        match self {
+            AlertRule::EventEmitted { .. }
+            | AlertRule::StorageChanged { .. }
+            | AlertRule::TtlExpiring { .. } => true,
+            AlertRule::All { rules } | AlertRule::Any { rules } => {
+                rules.iter().any(|r| r.rule.needs_soroban_rpc())
+            }
+            AlertRule::Not { rule } | AlertRule::Rate { rule, .. } => rule.rule.needs_soroban_rpc(),
+            _ => false,
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             AlertRule::AnyTransaction => "AnyTransaction".into(),
-            AlertRule::TransactionFailed => "TransactionFailed".into(),
+            AlertRule::TransactionFailed {
+                codes,
+                exclude_codes,
+            } => {
+                if codes.is_empty() && exclude_codes.is_empty() {
+                    "TransactionFailed".into()
+                } else {
+                    let mut parts = Vec::new();
+                    if !codes.is_empty() {
+                        parts.push(format!("codes=[{}]", codes.join(",")));
+                    }
+                    if !exclude_codes.is_empty() {
+                        parts.push(format!("exclude=[{}]", exclude_codes.join(",")));
+                    }
+                    format!("TransactionFailed({})", parts.join(", "))
+                }
+            }
             AlertRule::LargeTransfer {
                 threshold_xlm,
                 direction,
@@ -1885,6 +2131,12 @@ impl AlertRule {
                 Some(f) => format!("NewCaller({})", f),
                 None => "NewCaller".into(),
             },
+            AlertRule::StorageChanged { key, durability } => {
+                format!("StorageChanged({}:{})", durability, key)
+            }
+            AlertRule::TtlExpiring { within_ledgers, .. } => {
+                format!("TtlExpiring(<={} ledgers)", within_ledgers)
+            }
         }
     }
 
@@ -1893,7 +2145,7 @@ impl AlertRule {
     pub fn rule_type(&self) -> &'static str {
         match self {
             AlertRule::AnyTransaction => "AnyTransaction",
-            AlertRule::TransactionFailed => "TransactionFailed",
+            AlertRule::TransactionFailed { .. } => "TransactionFailed",
             AlertRule::LargeTransfer { .. } => "LargeTransfer",
             AlertRule::FunctionCalled { .. } => "FunctionCalled",
             AlertRule::AdminFunctionCalled { .. } => "AdminFunctionCalled",
@@ -1912,6 +2164,8 @@ impl AlertRule {
             AlertRule::FailureRatio { .. } => "FailureRatio",
             AlertRule::ResourceUsage { .. } => "ResourceUsage",
             AlertRule::NewCaller { .. } => "NewCaller",
+            AlertRule::StorageChanged { .. } => "StorageChanged",
+            AlertRule::TtlExpiring { .. } => "TtlExpiring",
         }
     }
 }
@@ -3043,33 +3297,76 @@ const SYNTHETIC_RULE_TYPES: &[&str] = &[
     "ContractUpgraded",
     "Rate",
     "Memo",
+    "BalanceBelow",
+    "BalanceAbove",
+    "FailureRatio",
+    "ResourceUsage",
+    "NewCaller",
+    "StorageChanged",
+    "TtlExpiring",
+    "CooldownSummary",
+    "TestWebhook",
 ];
 
-/// A payload with every optional field present (as `null` where the real
-/// payload would omit it), so templates referencing them still render.
+/// A synthetic payload matching the real `AlertPayload` schema (issue #589),
+/// with every optional field present as `null` (or empty array/map) so
+/// templates referencing valid `AlertPayload` fields pass validation and
+/// non-existent fields (e.g. `tx_hash`, `amount`, `asset`, `explorer_url`)
+/// are rejected.
 fn synthetic_payload(rule_type: &str) -> serde_json::Value {
     serde_json::json!({
-        "rule_type": rule_type,
-        "contract_id": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+        "schema_version": 1,
+        "alert_id": "00000000000000000000000000000000",
         "label": "synthetic",
+        "contract_id": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
         "network": "testnet",
-        "tx_hash": "0".repeat(64),
+        "rule_type": rule_type,
+        "rule_triggered": format!("{}(synthetic)", rule_type),
+        "transaction_hash": "0".repeat(64),
+        "function_name": null,
+        "function_names": [],
+        "function_args": [],
+        "amount_xlm": null,
+        "amount_stroops": null,
+        "amount_xlm_decimal": null,
+        "amount_in_stroops": null,
+        "amount_out_stroops": null,
+        "fee_charged_stroops": null,
         "source_account": null,
-        "severity": null,
-        "memo": null,
-        "ledger": null,
         "fee_account": null,
+        "severity": null,
+        "timestamp": 0,
+        "timestamp_iso": "1970-01-01T00:00:00Z",
+        "horizon_link": "https://horizon-testnet.stellar.org",
+        "explorer_link": "https://stellar.expert/explorer/testnet",
+        "ledger": null,
+        "memo": null,
+        "memo_type": null,
+        "operation_count": null,
+        "resolved": false,
+        "matched_events": [],
+        "suppressed_count": 0,
+        "observed_count": null,
+        "rate_group": null,
+        "contributing_transactions": [],
+        "test": false,
         "old_wasm_hash": null,
         "new_wasm_hash": null,
-        "function_name": null,
-        "amount": null,
-        "asset": null,
-        "topic": null,
-        "topics": [],
-        "data": null,
-        "suppressed_count": 0,
-        "timestamp": "1970-01-01T00:00:00Z",
-        "explorer_url": null,
+        "enrichment_incomplete": false,
+        "tags": {},
+        "token_transfer": null,
+        "escalated": false,
+        "escalated_from": null,
+        "escalation_count": null,
+        "failure_ratio_percent": null,
+        "soroban_resources": null,
+        "result_code": null,
+        "operation_result_codes": [],
+        "storage_key": null,
+        "storage_old_value": null,
+        "storage_new_value": null,
+        "ttl_live_until_ledger": null,
+        "ttl_remaining_ledgers": null,
     })
 }
 
@@ -3405,9 +3702,11 @@ impl WatchedContract {
                 ));
             }
         }
-        if self.needs_events() && self.effective_soroban_rpc_url().is_none() {
+        if (self.needs_events() || self.rules.iter().any(|r| r.rule.needs_soroban_rpc()))
+            && self.effective_soroban_rpc_url().is_none()
+        {
             errors.push(format!(
-                "contract '{}': EventEmitted rules need a Soroban RPC endpoint; \
+                "contract '{}': EventEmitted/StorageChanged/TtlExpiring rules need a Soroban RPC endpoint; \
                  set soroban_rpc_url (network '{}' has no default)",
                 self.label,
                 self.network.as_str()
@@ -3436,7 +3735,6 @@ pub const MAX_CONTRACTS_CEILING: usize = 10_000;
 pub const DEFAULT_MAX_PAGES_PER_CYCLE: usize = 10;
 
 /// Upper bound for the `max_pages_per_cycle` override.
-pub const MAX_PAGES_PER_CYCLE_CEILING: usize = 1_000;
 pub const MAX_PAGES_PER_CYCLE_CEILING: usize = 1_000;
 
 /// Key under which a contract's poll cursor is stored, in memory and in

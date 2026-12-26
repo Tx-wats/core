@@ -664,3 +664,71 @@ alerts will never be delivered.
 | `suppressed_count` | u64 | yes | Matches suppressed by this rule's `cooldown_seconds` since the previous alert; `0` otherwise |
 
 `horizon_link` and `explorer_link` are always present in every alert payload, even when `function_name` is `null` for a non-Soroban transaction.
+
+---
+
+## Filtering `TransactionFailed` by Result Code
+
+`TransactionFailed` accepts optional `codes` (allowlist) and `exclude_codes` (denylist) lists to match or ignore specific Stellar transaction and operation result codes decoded from `result_xdr`:
+
+```toml
+[[contracts.rules]]
+type = "TransactionFailed"
+codes = ["invoke_host_function_trapped", "invoke_host_function_resource_limit_exceeded"]
+exclude_codes = ["tx_bad_seq", "tx_insufficient_fee"]
+```
+
+When a transaction fails, the alert payload includes:
+- `result_code`: the decoded transaction-level result code (e.g. `"tx_failed"`, `"tx_soroban_invalid"`).
+- `operation_result_codes`: list of decoded operation-level result codes (e.g. `["invoke_host_function_trapped"]`).
+
+### Common Result Codes
+
+| Code | Scope | Meaning |
+|---|---|---|
+| `tx_failed` | Transaction | One or more operations failed |
+| `tx_bad_seq` | Transaction | Sequence number did not match |
+| `tx_bad_auth` | Transaction | Invalid or missing signature |
+| `tx_insufficient_balance` | Transaction | Source account cannot pay fee |
+| `tx_insufficient_fee` | Transaction | Fee too small for ledger |
+| `tx_soroban_invalid` | Transaction | Invalid Soroban transaction data |
+| `op_bad_auth` | Operation | Operation authorization failed |
+| `op_exceeded_work_limit` | Operation | Operation exceeded work limit |
+| `invoke_host_function_trapped` | Soroban Op | Contract panicked or trapped |
+| `invoke_host_function_resource_limit_exceeded` | Soroban Op | CPU/memory/ledger resource limit exceeded |
+| `invoke_host_function_entry_archived` | Soroban Op | Referenced ledger entry is archived |
+| `invoke_host_function_insufficient_refundable_fee` | Soroban Op | Refundable fee too low |
+
+---
+
+## `StorageChanged` (Contract Storage Monitoring)
+
+Watches a Soroban contract storage entry via Soroban RPC `getLedgerEntries` and fires whenever its value changes between polls. The last observed value is persisted across restarts.
+
+> **RPC Requirement:** `StorageChanged` requires a Soroban RPC endpoint (`soroban_rpc_url`). Testnet and Futurenet have built-in defaults; Mainnet requires setting `soroban_rpc_url`.
+
+```toml
+[[contracts.rules]]
+type = "StorageChanged"
+key = "symbol:Admin"       # or "string:paused" or "xdr:<base64>"
+durability = "instance"    # "persistent" (default), "temporary", or "instance"
+```
+
+The alert payload includes `storage_key`, `storage_old_value`, and `storage_new_value`.
+
+---
+
+## `TtlExpiring` (Contract TTL and Archival Expiry)
+
+Monitors a Soroban contract's `liveUntilLedgerSeq` via Soroban RPC `getLedgerEntries` on a slow schedule (`check_every_n_cycles`, default `12`) and alerts when the contract is within `within_ledgers` of archival. Fires once per expiry window and emits a `resolved = true` alert when the TTL is extended.
+
+> **RPC Requirement:** `TtlExpiring` requires a Soroban RPC endpoint (`soroban_rpc_url`). Testnet and Futurenet have built-in defaults; Mainnet requires setting `soroban_rpc_url`.
+
+```toml
+[[contracts.rules]]
+type = "TtlExpiring"
+within_ledgers = 17280     # ~24 hours at 5s/ledger
+check_every_n_cycles = 12  # optional slow schedule cadence
+```
+
+The alert payload includes `ttl_live_until_ledger` and `ttl_remaining_ledgers`.
