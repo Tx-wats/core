@@ -1198,6 +1198,27 @@ pub struct AlertPayload {
     /// Soroban resource usage for a `ResourceUsage` rule match (issue #579).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soroban_resources: Option<SorobanResources>,
+    /// Decoded Stellar transaction result code (e.g. `tx_failed`, `tx_bad_seq`; issue #577).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_code: Option<String>,
+    /// Decoded Stellar operation result codes (e.g. `invoke_host_function_trapped`; issue #577).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operation_result_codes: Vec<String>,
+    /// Watched storage key for a `StorageChanged` alert (issue #576).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_key: Option<String>,
+    /// Previous decoded storage value for a `StorageChanged` alert (issue #576).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_old_value: Option<String>,
+    /// New decoded storage value for a `StorageChanged` alert (issue #576).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_new_value: Option<String>,
+    /// Contract `liveUntilLedgerSeq` for a `TtlExpiring` alert (issue #574).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_live_until_ledger: Option<u32>,
+    /// Remaining ledgers until archival for a `TtlExpiring` alert (issue #574).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_remaining_ledgers: Option<u32>,
 }
 
 impl Default for AlertPayload {
@@ -1248,6 +1269,15 @@ impl Default for AlertPayload {
             escalated: false,
             escalated_from: None,
             escalation_count: None,
+            failure_ratio_percent: None,
+            soroban_resources: None,
+            result_code: None,
+            operation_result_codes: Vec::new(),
+            storage_key: None,
+            storage_old_value: None,
+            storage_new_value: None,
+            ttl_live_until_ledger: None,
+            ttl_remaining_ledgers: None,
         }
     }
 }
@@ -1258,8 +1288,6 @@ impl AlertPayload {
     pub fn merge_contract_tags(&mut self, contract_tags: &BTreeMap<String, String>) {
         for (k, v) in contract_tags {
             self.tags.entry(k.clone()).or_insert_with(|| v.clone());
-            failure_ratio_percent: None,
-            soroban_resources: None,
         }
     }
 }
@@ -1422,6 +1450,10 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                     let token_transfer = events
                         .iter()
                         .find_map(|e| decode_sep41_event(e, None));
+                    let decoded_codes = tx
+                        .result_xdr
+                        .as_deref()
+                        .and_then(decode_transaction_result_codes);
                     Some(AlertPayload {
                         schema_version: 1,
                         alert_id: alert_id(
@@ -1479,6 +1511,11 @@ pub fn evaluate<R: AsRef<AlertRule> + RuleOverrides>(
                         escalation_count: None,
                         failure_ratio_percent: None,
                         soroban_resources: tx.soroban_resources.clone(),
+                        result_code: decoded_codes.as_ref().map(|d| d.tx_code.clone()),
+                        operation_result_codes: decoded_codes
+                            .map(|d| d.op_codes)
+                            .unwrap_or_default(),
+                        ..AlertPayload::default()
                     })
                 }
                 Ok(false) => None,
@@ -1578,7 +1615,41 @@ fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> Result<bool> {
     Ok(match rule {
         AlertRule::AnyTransaction => true,
 
-        AlertRule::TransactionFailed => !tx.successful,
+        AlertRule::TransactionFailed {
+            codes,
+            exclude_codes,
+        } => {
+            if tx.successful {
+                false
+            } else if codes.is_empty() && exclude_codes.is_empty() {
+                true
+            } else {
+                let decoded = tx
+                    .result_xdr
+                    .as_deref()
+                    .and_then(decode_transaction_result_codes);
+                match decoded {
+                    Some(d) => {
+                        let all_codes = d.all_codes();
+                        let excluded = !exclude_codes.is_empty()
+                            && all_codes
+                                .iter()
+                                .any(|c| exclude_codes.iter().any(|e| e.eq_ignore_ascii_case(c)));
+                        if excluded {
+                            false
+                        } else if codes.is_empty() {
+                            true
+                        } else {
+                            all_codes
+                                .iter()
+                                .any(|c| codes.iter().any(|w| w.eq_ignore_ascii_case(c)))
+                        }
+                    }
+                    // When result_xdr is absent, only match if no explicit allowlist was set.
+                    None => codes.is_empty(),
+                }
+            }
+        }
 
         AlertRule::LargeTransfer {
             threshold_stroops,
@@ -1909,7 +1980,7 @@ fn tree_contains_large_transfer(rule: &AlertRule) -> bool {
 fn rule_label(rule: &AlertRule) -> String {
     match rule {
         AlertRule::AnyTransaction => "AnyTransaction".into(),
-        AlertRule::TransactionFailed => "TransactionFailed".into(),
+        AlertRule::TransactionFailed { .. } => rule.label(),
         AlertRule::LargeTransfer {
             threshold_xlm,
             direction,
@@ -2067,6 +2138,291 @@ fn synthetic_payload(
         escalation_count: None,
         failure_ratio_percent: None,
         soroban_resources: None,
+        ..AlertPayload::default()
+    }
+}
+
+// ── Transaction & operation result code decoding (issue #577) ────────────────
+
+/// Decoded Stellar transaction and operation result codes extracted from
+/// `result_xdr` (issue #577).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedResultCodes {
+    /// Transaction-level result code (e.g. `tx_failed`, `tx_bad_seq`, `tx_soroban_invalid`).
+    pub tx_code: String,
+    /// Operation-level result codes (e.g. `invoke_host_function_trapped`, `op_bad_auth`).
+    pub op_codes: Vec<String>,
+}
+
+impl DecodedResultCodes {
+    /// Returns all decoded codes (transaction code followed by operation codes).
+    pub fn all_codes(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(1 + self.op_codes.len());
+        out.push(self.tx_code.as_str());
+        for op in &self.op_codes {
+            out.push(op.as_str());
+        }
+        out
+    }
+}
+
+fn read_xdr_i32(bytes: &[u8], offset: &mut usize) -> Option<i32> {
+    if *offset + 4 > bytes.len() {
+        return None;
+    }
+    let val = i32::from_be_bytes([
+        bytes[*offset],
+        bytes[*offset + 1],
+        bytes[*offset + 2],
+        bytes[*offset + 3],
+    ]);
+    *offset += 4;
+    Some(val)
+}
+
+fn tx_result_code_name(disc: i32) -> &'static str {
+    match disc {
+        0 => "tx_fee_bump_inner_success",
+        1 => "tx_success",
+        -1 => "tx_failed",
+        -2 => "tx_too_early",
+        -3 => "tx_too_late",
+        -4 => "tx_missing_operation",
+        -5 => "tx_bad_seq",
+        -6 => "tx_bad_auth",
+        -7 => "tx_insufficient_balance",
+        -8 => "tx_no_account",
+        -9 => "tx_insufficient_fee",
+        -10 => "tx_bad_auth_extra",
+        -11 => "tx_internal_error",
+        -12 => "tx_not_supported",
+        -13 => "tx_fee_bump_inner_failed",
+        -14 => "tx_bad_sponsorship",
+        -15 => "tx_bad_min_seq_age_or_gap",
+        -16 => "tx_malformed",
+        -17 => "tx_soroban_invalid",
+        _ => "tx_unknown",
+    }
+}
+
+fn op_inner_code_name(op_type: i32, code: i32) -> String {
+    match (op_type, code) {
+        // InvokeHostFunction (24) — Soroban contract invocations
+        (24, 0) => "invoke_host_function_success".into(),
+        (24, -1) => "invoke_host_function_malformed".into(),
+        (24, -2) => "invoke_host_function_trapped".into(),
+        (24, -3) => "invoke_host_function_resource_limit_exceeded".into(),
+        (24, -4) => "invoke_host_function_entry_archived".into(),
+        (24, -5) => "invoke_host_function_insufficient_refundable_fee".into(),
+        // ExtendFootprintTTL (25)
+        (25, 0) => "extend_footprint_ttl_success".into(),
+        (25, -1) => "extend_footprint_ttl_malformed".into(),
+        (25, -2) => "extend_footprint_ttl_resource_limit_exceeded".into(),
+        (25, -3) => "extend_footprint_ttl_insufficient_refundable_fee".into(),
+        // RestoreFootprint (26)
+        (26, 0) => "restore_footprint_success".into(),
+        (26, -1) => "restore_footprint_malformed".into(),
+        (26, -2) => "restore_footprint_resource_limit_exceeded".into(),
+        (26, -3) => "restore_footprint_insufficient_refundable_fee".into(),
+        // Payment (1)
+        (1, 0) => "payment_success".into(),
+        (1, -1) => "payment_malformed".into(),
+        (1, -2) => "payment_underfunded".into(),
+        (1, -3) => "payment_src_no_trust".into(),
+        (1, -4) => "payment_src_not_authorized".into(),
+        (1, -5) => "payment_no_destination".into(),
+        (1, -6) => "payment_no_trust".into(),
+        (1, -7) => "payment_not_authorized".into(),
+        (1, -8) => "payment_line_full".into(),
+        (1, -9) => "payment_no_issuer".into(),
+        (_, 0) => "op_success".into(),
+        (t, c) => format!("op_{}_code_{}", t, c),
+    }
+}
+
+fn decode_op_results(bytes: &[u8], offset: &mut usize) -> Vec<String> {
+    let mut op_codes = Vec::new();
+    let Some(count) = read_xdr_i32(bytes, offset) else {
+        return op_codes;
+    };
+    if count <= 0 || count > 200 {
+        return op_codes;
+    }
+    for _ in 0..count {
+        let Some(op_tr) = read_xdr_i32(bytes, offset) else {
+            break;
+        };
+        match op_tr {
+            0 => {
+                // opINNER: OperationType (i32) + operation result code (i32)
+                let Some(op_type) = read_xdr_i32(bytes, offset) else {
+                    break;
+                };
+                let Some(inner_code) = read_xdr_i32(bytes, offset) else {
+                    break;
+                };
+                op_codes.push(op_inner_code_name(op_type, inner_code));
+                // Note: variable-length success payloads for InvokeHostFunction
+                // (32-byte hash) or other ops may follow, so if there are
+                // multiple ops and we can't skip variable payloads safely,
+                // handle single-op and non-zero failure arms cleanly.
+                if op_type == 24 && inner_code == 0 {
+                    // InvokeHostFunctionResult::Success carries a 32-byte Hash
+                    if *offset + 32 <= bytes.len() {
+                        *offset += 32;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            -1 => op_codes.push("op_bad_auth".into()),
+            -2 => op_codes.push("op_no_account".into()),
+            -3 => op_codes.push("op_not_supported".into()),
+            -4 => op_codes.push("op_too_many_subentries".into()),
+            -5 => op_codes.push("op_exceeded_work_limit".into()),
+            -6 => op_codes.push("op_too_many_sponsoring".into()),
+            other => op_codes.push(format!("op_unknown_{}", other)),
+        }
+    }
+    op_codes
+}
+
+/// Decodes a base64-encoded Stellar `TransactionResult` XDR into its
+/// transaction-level and operation-level result codes (issue #577).
+pub fn decode_transaction_result_codes(result_xdr: &str) -> Option<DecodedResultCodes> {
+    let bytes = decode_base64_xdr(result_xdr)?;
+    // TransactionResult starts with feeCharged: i64 (8 bytes) + result discriminant: i32 (4 bytes).
+    if bytes.len() < 12 {
+        return None;
+    }
+    let mut offset = 8usize;
+    let disc = read_xdr_i32(&bytes, &mut offset)?;
+    let tx_code = tx_result_code_name(disc).to_string();
+    let mut op_codes = Vec::new();
+    match disc {
+        1 | -1 => {
+            op_codes = decode_op_results(&bytes, &mut offset);
+        }
+        0 | -13 => {
+            // FeeBump inner result: 32-byte inner tx hash + feeCharged (8 bytes) + inner disc (4 bytes)
+            if offset + 32 + 8 + 4 <= bytes.len() {
+                offset += 32 + 8;
+                if let Some(inner_disc) = read_xdr_i32(&bytes, &mut offset) {
+                    op_codes.push(tx_result_code_name(inner_disc).to_string());
+                    if inner_disc == 1 || inner_disc == -1 {
+                        op_codes.extend(decode_op_results(&bytes, &mut offset));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(DecodedResultCodes { tx_code, op_codes })
+}
+
+// ── StorageChanged & TtlExpiring payload builders (issues #576, #574) ────────
+
+/// Builds an [`AlertPayload`] for a `StorageChanged` rule match (issue #576).
+#[allow(clippy::too_many_arguments)]
+pub fn build_storage_changed_payload(
+    rule: &AlertRule,
+    rule_index: usize,
+    key: &str,
+    old_value: &str,
+    new_value: &str,
+    ledger: Option<u32>,
+    now: DateTime<Utc>,
+    ctx: &EvalContext<'_>,
+) -> AlertPayload {
+    let rule_type = "StorageChanged".to_string();
+    let rule_triggered = rule.label();
+    let synthetic_tx_hash = format!(
+        "storage:{}:{}",
+        key,
+        ledger.map(|l| l.to_string()).unwrap_or_else(|| now.timestamp().to_string())
+    );
+    let horizon_base = ctx.horizon_base.trim_end_matches('/');
+    let explorer_base = ctx.explorer_base.map(|b| b.trim_end_matches('/'));
+    let horizon_link = format!("{}/accounts/{}", horizon_base, ctx.contract_id);
+    let explorer_link = match explorer_base {
+        Some(base) => format!("{}/contract/{}", base, ctx.contract_id),
+        None => horizon_link.clone(),
+    };
+    AlertPayload {
+        schema_version: 1,
+        alert_id: alert_id(
+            &ctx.network_id,
+            ctx.contract_id,
+            &synthetic_tx_hash,
+            &rule_type,
+            &rule_triggered,
+            rule_index,
+        ),
+        label: ctx.label.to_string(),
+        contract_id: ctx.contract_id.to_string(),
+        network: ctx.network.to_string(),
+        rule_type,
+        rule_triggered,
+        transaction_hash: synthetic_tx_hash,
+        timestamp: now.timestamp(),
+        timestamp_iso: now.to_rfc3339(),
+        horizon_link,
+        explorer_link,
+        ledger,
+        storage_key: Some(key.to_string()),
+        storage_old_value: Some(old_value.to_string()),
+        storage_new_value: Some(new_value.to_string()),
+        ..AlertPayload::default()
+    }
+}
+
+/// Builds an [`AlertPayload`] for a `TtlExpiring` alert or recovery (issue #574).
+#[allow(clippy::too_many_arguments)]
+pub fn build_ttl_expiring_payload(
+    rule: &AlertRule,
+    rule_index: usize,
+    live_until_ledger: u32,
+    latest_ledger: u32,
+    resolved: bool,
+    now: DateTime<Utc>,
+    ctx: &EvalContext<'_>,
+) -> AlertPayload {
+    let rule_type = "TtlExpiring".to_string();
+    let rule_triggered = rule.label();
+    let remaining = live_until_ledger.saturating_sub(latest_ledger);
+    let synthetic_tx_hash = format!("ttl:{}:{}", ctx.contract_id, live_until_ledger);
+    let horizon_base = ctx.horizon_base.trim_end_matches('/');
+    let explorer_base = ctx.explorer_base.map(|b| b.trim_end_matches('/'));
+    let horizon_link = format!("{}/accounts/{}", horizon_base, ctx.contract_id);
+    let explorer_link = match explorer_base {
+        Some(base) => format!("{}/contract/{}", base, ctx.contract_id),
+        None => horizon_link.clone(),
+    };
+    AlertPayload {
+        schema_version: 1,
+        alert_id: alert_id(
+            &ctx.network_id,
+            ctx.contract_id,
+            &synthetic_tx_hash,
+            &rule_type,
+            &rule_triggered,
+            rule_index,
+        ),
+        label: ctx.label.to_string(),
+        contract_id: ctx.contract_id.to_string(),
+        network: ctx.network.to_string(),
+        rule_type,
+        rule_triggered,
+        transaction_hash: synthetic_tx_hash,
+        timestamp: now.timestamp(),
+        timestamp_iso: now.to_rfc3339(),
+        horizon_link,
+        explorer_link,
+        ledger: Some(latest_ledger),
+        resolved,
+        ttl_live_until_ledger: Some(live_until_ledger),
+        ttl_remaining_ledgers: Some(remaining),
+        ..AlertPayload::default()
     }
 }
 

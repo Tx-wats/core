@@ -1478,6 +1478,191 @@ async fn fetch_balance_stroops(
         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
 }
 
+/// Result of a Soroban RPC `getLedgerEntries` lookup for a single entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerEntryInfo {
+    /// Base64-encoded `LedgerEntryData` XDR returned by Soroban RPC.
+    pub xdr: String,
+    /// `liveUntilLedgerSeq` for the entry, if present.
+    pub live_until_ledger_seq: Option<u32>,
+    /// `latestLedger` reported by the Soroban RPC response.
+    pub latest_ledger: u32,
+}
+
+/// Queries Soroban RPC `getLedgerEntries` for a single ledger key and returns
+/// its XDR value, `liveUntilLedgerSeq`, and `latestLedger` (issues #574, #576).
+pub async fn fetch_ledger_entry(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    ledger_key: &str,
+) -> Option<LedgerEntryInfo> {
+    let rpc_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getLedgerEntries",
+        "params": {
+            "keys": [ledger_key]
+        }
+    });
+    let resp = client.post(rpc_url).json(&rpc_body).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let result = body.get("result")?;
+    let latest_ledger = result
+        .get("latestLedger")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let entry = result.get("entries")?.as_array()?.first()?;
+    let xdr = entry.get("xdr")?.as_str()?.to_string();
+    let live_until_ledger_seq = entry
+        .get("liveUntilLedgerSeq")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    Some(LedgerEntryInfo {
+        xdr,
+        live_until_ledger_seq,
+        latest_ledger,
+    })
+}
+
+/// Evaluates all enabled `StorageChanged` rules for a contract by querying
+/// Soroban RPC `getLedgerEntries`, comparing against persisted values in
+/// `storage_values`, and returning any triggered alerts (issue #576).
+pub async fn evaluate_storage_changed_rules(
+    client: &reqwest::Client,
+    contract: &txwatch_config::WatchedContract,
+    storage_values: &mut std::collections::HashMap<String, String>,
+    ctx: &txwatch_rules::EvalContext<'_>,
+) -> Vec<txwatch_rules::AlertPayload> {
+    let Some(rpc_url) = contract.effective_soroban_rpc_url() else {
+        return Vec::new();
+    };
+    let mut alerts = Vec::new();
+    let now = chrono::Utc::now();
+    for (rule_index, entry) in contract.rules.iter().enumerate() {
+        if !entry.enabled {
+            continue;
+        }
+        let txwatch_config::AlertRule::StorageChanged { key, durability } = &entry.rule else {
+            continue;
+        };
+        let state_key = format!("{}:{}:{}", contract.contract_id, durability, key);
+        let rpc_key = format!("{}:{}:{}", contract.contract_id, durability, key);
+        let Some(info) = fetch_ledger_entry(client, rpc_url, &rpc_key).await else {
+            continue;
+        };
+        match storage_values.get(&state_key).cloned() {
+            None => {
+                // First observation: record baseline without firing.
+                storage_values.insert(state_key, info.xdr);
+            }
+            Some(old_val) if old_val != info.xdr => {
+                let mut payload = txwatch_rules::build_storage_changed_payload(
+                    &entry.rule,
+                    rule_index,
+                    key,
+                    &old_val,
+                    &info.xdr,
+                    Some(info.latest_ledger),
+                    now,
+                    ctx,
+                );
+                payload.severity = entry.severity.clone();
+                payload.effective_webhook_url = entry.webhook_url.clone();
+                payload.effective_webhook_secret = entry.webhook_secret.clone();
+                payload.tags = entry.tags.clone();
+                payload.merge_contract_tags(&contract.tags);
+                storage_values.insert(state_key, info.xdr);
+                alerts.push(payload);
+            }
+            Some(_) => {}
+        }
+    }
+    alerts
+}
+
+/// Evaluates all enabled `TtlExpiring` rules for a contract on a slow schedule
+/// (`cycle % check_every_n_cycles == 0`), reading `liveUntilLedgerSeq` via
+/// Soroban RPC `getLedgerEntries`, firing once per expiry window, and emitting
+/// a resolved alert when the TTL is extended (issue #574).
+pub async fn evaluate_ttl_expiring_rules(
+    client: &reqwest::Client,
+    contract: &txwatch_config::WatchedContract,
+    cycle: u64,
+    ttl_alert_state: &mut std::collections::HashMap<String, u32>,
+    ctx: &txwatch_rules::EvalContext<'_>,
+) -> Vec<txwatch_rules::AlertPayload> {
+    let Some(rpc_url) = contract.effective_soroban_rpc_url() else {
+        return Vec::new();
+    };
+    let mut alerts = Vec::new();
+    let now = chrono::Utc::now();
+    for (rule_index, entry) in contract.rules.iter().enumerate() {
+        if !entry.enabled {
+            continue;
+        }
+        let txwatch_config::AlertRule::TtlExpiring {
+            within_ledgers,
+            check_every_n_cycles,
+        } = &entry.rule
+        else {
+            continue;
+        };
+        let cadence = (*check_every_n_cycles).max(1) as u64;
+        if cycle % cadence != 0 {
+            continue;
+        }
+        let Some(info) = fetch_ledger_entry(client, rpc_url, &contract.contract_id).await else {
+            continue;
+        };
+        let Some(live_until) = info.live_until_ledger_seq else {
+            continue;
+        };
+        let remaining = live_until.saturating_sub(info.latest_ledger);
+        let state_key = format!("{}:{}", contract.contract_id, rule_index);
+        if remaining <= *within_ledgers {
+            let already_alerted = ttl_alert_state.get(&state_key).copied() == Some(live_until);
+            if !already_alerted {
+                let mut payload = txwatch_rules::build_ttl_expiring_payload(
+                    &entry.rule,
+                    rule_index,
+                    live_until,
+                    info.latest_ledger,
+                    false,
+                    now,
+                    ctx,
+                );
+                payload.severity = entry.severity.clone();
+                payload.effective_webhook_url = entry.webhook_url.clone();
+                payload.effective_webhook_secret = entry.webhook_secret.clone();
+                payload.tags = entry.tags.clone();
+                payload.merge_contract_tags(&contract.tags);
+                ttl_alert_state.insert(state_key, live_until);
+                alerts.push(payload);
+            }
+        } else if ttl_alert_state.remove(&state_key).is_some() {
+            let mut payload = txwatch_rules::build_ttl_expiring_payload(
+                &entry.rule,
+                rule_index,
+                live_until,
+                info.latest_ledger,
+                true,
+                now,
+                ctx,
+            );
+            payload.severity = entry.severity.clone();
+            payload.effective_webhook_url = entry.webhook_url.clone();
+            payload.effective_webhook_secret = entry.webhook_secret.clone();
+            payload.tags = entry.tags.clone();
+            payload.merge_contract_tags(&contract.tags);
+            alerts.push(payload);
+        }
+    }
+    alerts
+}
+
 /// Parse a Horizon decimal XLM string (e.g. `"123.4500000"`) into stroops.
 fn parse_xlm_to_stroops(s: &str) -> Option<u64> {
     let mut parts = s.trim().split('.');

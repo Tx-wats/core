@@ -5,8 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use txwatch_config::AppConfig;
-use txwatch_rules::{CooldownTracker, EscalationTracker, NoActivityState};
-use txwatch_rules::{CooldownTracker, NewCallerTracker, NoActivityState};
+use txwatch_rules::{CooldownTracker, EscalationTracker, NewCallerTracker, NoActivityState};
 
 /// Persisted state document containing cursors, cooldowns, escalations, and NoActivity states.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
@@ -29,6 +28,14 @@ pub struct StateDocument {
     /// read by `txwatch status` (#638).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub polled_at: HashMap<String, i64>,
+    /// Last observed decoded/XDR storage values for `StorageChanged` rules,
+    /// keyed by `<contract_id>:<durability>:<key>` (issue #576).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub storage_values: HashMap<String, String>,
+    /// Active `TtlExpiring` alert state mapping `<contract_id>:<rule_index>`
+    /// to the `liveUntilLedgerSeq` for which an alert was already emitted (issue #574).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub ttl_alert_state: HashMap<String, u32>,
 }
 
 /// How often a contract's `polled_at` is written to disk while nothing else
@@ -56,6 +63,8 @@ impl StateDocument {
             no_activity,
             known_callers: HashMap::new(),
             polled_at: HashMap::new(),
+            storage_values: HashMap::new(),
+            ttl_alert_state: HashMap::new(),
         }
     }
 

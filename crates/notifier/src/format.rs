@@ -257,6 +257,8 @@ fn cloudevent(payload: &AlertPayload) -> Value {
 
 fn html_escape(value: &str) -> String {
     value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
 fn opsgenie(payload: &AlertPayload) -> Value {
     let priority = match payload.severity.as_deref().unwrap_or("info").to_ascii_lowercase().as_str() {
         "critical" | "high" => "P1",
@@ -329,6 +331,7 @@ const OPTIONAL_TEMPLATE_FIELDS: &[&str] = &[
     "memo_type",
     "operation_count",
     "observed_count",
+    "rate_group",
     "old_wasm_hash",
     "new_wasm_hash",
     "effective_webhook_url",
@@ -338,9 +341,23 @@ const OPTIONAL_TEMPLATE_FIELDS: &[&str] = &[
     // contract. Keep them here so one template is valid for every rule type.
     "amount_in_stroops",
     "amount_out_stroops",
-    "observed_count",
     "function_args",
     "enrichment_incomplete",
+    "tags",
+    "token_transfer",
+    "escalated",
+    "escalated_from",
+    "escalation_count",
+    "failure_ratio_percent",
+    "soroban_resources",
+    "result_code",
+    "operation_result_codes",
+    "storage_key",
+    "storage_old_value",
+    "storage_new_value",
+    "ttl_live_until_ledger",
+    "ttl_remaining_ledgers",
+    "test",
 ];
 
 /// Validates a user-defined template at load time by rendering it against a
@@ -351,15 +368,6 @@ const OPTIONAL_TEMPLATE_FIELDS: &[&str] = &[
 pub fn validate_template(template: &str) -> Result<()> {
     let cache = TemplateCache::new();
     for payload in synthetic_payloads() {
-        render_template(template, &payload, DEFAULT_CONTENT_TYPE, fallback_cache()).map_err(
-            |err| {
-                anyhow!(
-                    "template failed to render for rule type {}: {}",
-                    payload.rule_type,
-                    err
-                )
-            },
-        )?;
         render_template(template, &payload, DEFAULT_CONTENT_TYPE, &cache).map_err(|err| {
             anyhow!(
                 "template failed to render for rule type {}: {}",
@@ -382,6 +390,13 @@ fn synthetic_payloads() -> Vec<AlertPayload> {
         "NoActivity",
         "CooldownSummary",
         "TestWebhook",
+        "StorageChanged",
+        "TtlExpiring",
+        "BalanceBelow",
+        "BalanceAbove",
+        "FailureRatio",
+        "ResourceUsage",
+        "NewCaller",
     ];
     rule_types
         .iter()
@@ -394,41 +409,11 @@ fn synthetic_payloads() -> Vec<AlertPayload> {
             rule_type: (*rule_type).into(),
             rule_triggered: format!("{}(synthetic)", rule_type),
             transaction_hash: "0".repeat(64),
-            function_name: None,
-            function_names: vec![],
-            function_args: vec![],
-            observed_count: None,
-            rate_group: None,
-            contributing_transactions: vec![],
-            amount_xlm: None,
-            amount_stroops: None,
-            amount_in_stroops: None,
-            amount_out_stroops: None,
-            amount_xlm_decimal: None,
-            fee_charged_stroops: None,
-            source_account: None,
-            fee_account: None,
-            severity: None,
             timestamp: 0,
             timestamp_iso: "1970-01-01T00:00:00Z".into(),
             explorer_link: "https://stellar.expert/explorer/testnet".into(),
             horizon_link: "https://horizon-testnet.stellar.org".into(),
-            effective_webhook_url: None,
-            effective_webhook_secret: None,
-            ledger: None,
-            memo: None,
-            memo_type: None,
-            operation_count: None,
-            resolved: false,
-            matched_events: vec![],
-            suppressed_count: 0,
-            test: false,
-            old_wasm_hash: None,
-            new_wasm_hash: None,
-            enrichment_incomplete: false,
             ..AlertPayload::default()
-            failure_ratio_percent: None,
-            soroban_resources: None,
         })
         .collect()
 }
@@ -1660,6 +1645,42 @@ mod tests {
     fn validate_template_rejects_unknown_variables() {
         let err = validate_template("{{ nope }}").unwrap_err();
         assert!(err.to_string().contains("undefined"), "got: {}", err);
+    }
+
+    #[test]
+    fn validate_template_accepts_real_payload_fields_and_rejects_nonexistent_ones() {
+        // Real AlertPayload fields must pass (#589)
+        validate_template(
+            r#"{"rule": {{ rule_triggered }}, "hash": {{ transaction_hash }}, "id": {{ alert_id }}, "link": {{ horizon_link }}}"#,
+        )
+        .unwrap();
+        // Non-existent fields that the old synthetic payload mistakenly accepted must fail (#589)
+        for bad in ["{{ tx_hash }}", "{{ amount }}", "{{ asset }}", "{{ explorer_url }}"] {
+            assert!(
+                validate_template(bad).is_err(),
+                "expected '{}' to be rejected",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn validate_all_documented_templates_in_docs() {
+        let docs_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/configuration.md");
+        if let Ok(contents) = std::fs::read_to_string(&docs_path) {
+            for line in contents.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("template = ") {
+                    let tmpl = rest.trim().trim_matches('\'').trim_matches('"');
+                    if tmpl.contains("{{") {
+                        validate_template(tmpl).unwrap_or_else(|e| {
+                            panic!("documented template '{}' failed validation: {}", tmpl, e)
+                        });
+                    }
+                }
+            }
+        }
     }
 
     #[test]
